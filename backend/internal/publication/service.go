@@ -63,6 +63,15 @@ type Result struct {
 	URL         string
 }
 
+// Built is the rendered stand of a board plus the cleaned derivatives it
+// shows. Building has no side effects: Publish persists it, the owner preview
+// only renders it.
+type Built struct {
+	Snapshot    Snapshot
+	Derivatives map[string]string
+	Paths       map[string]string
+}
+
 func NewToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -78,24 +87,24 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Publish freezes the board, copies every shown derivative and creates the
-// share link. The returned token is shown once and never stored.
-func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string, expiresAt time.Time) (Result, error) {
-	if len(password) > 72 {
-		return Result{}, ErrPasswordTooLong
-	}
+// Build renders the current board into an immutable snapshot without writing
+// anything. Publish and the owner preview share it, so the preview shows
+// exactly what a later publication would contain.
+func (s *Service) Build(ctx context.Context, ownerID, boardID string) (Built, error) {
 	board, err := s.Store.Board(ctx, ownerID, boardID)
 	if err != nil {
-		return Result{}, err
+		return Built{}, err
 	}
-	snapshot := Snapshot{
-		Version:   1,
-		Title:     board.Title,
-		Template:  board.Template,
-		CreatedAt: store.Now(),
+	built := Built{
+		Snapshot: Snapshot{
+			Version:   1,
+			Title:     board.Title,
+			Template:  board.Template,
+			CreatedAt: store.Now(),
+		},
+		Derivatives: map[string]string{},
+		Paths:       map[string]string{},
 	}
-	derivatives := map[string]string{}
-	paths := map[string]string{}
 	for _, sec := range board.Sections {
 		out := Section{Title: sec.Title, Kind: sec.Kind}
 		for _, b := range sec.Blocks {
@@ -117,7 +126,7 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 					continue
 				}
 				if a.Red {
-					return Result{}, ErrRedAsset
+					return Built{}, ErrRedAsset
 				}
 				derivative := media.PreviewName(a.StoredName)
 				src := media.PreviewPath(s.DataDir, a.StoredName)
@@ -125,12 +134,28 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 					continue
 				}
 				out.Blocks = append(out.Blocks, Block{Kind: "image", AssetID: a.ID, Text: b.Text})
-				derivatives[a.ID] = derivative
-				paths[a.ID] = src
+				built.Derivatives[a.ID] = derivative
+				built.Paths[a.ID] = src
 			}
 		}
-		snapshot.Sections = append(snapshot.Sections, out)
+		built.Snapshot.Sections = append(built.Snapshot.Sections, out)
 	}
+	return built, nil
+}
+
+// Publish freezes the board, copies every shown derivative and creates the
+// share link. The returned token is shown once and never stored.
+func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string, expiresAt time.Time) (Result, error) {
+	if len(password) > 72 {
+		return Result{}, ErrPasswordTooLong
+	}
+	built, err := s.Build(ctx, ownerID, boardID)
+	if err != nil {
+		return Result{}, err
+	}
+	snapshot := built.Snapshot
+	derivatives := built.Derivatives
+	paths := built.Paths
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return Result{}, err
@@ -165,6 +190,9 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 	p, err := s.Store.CreatePublication(ctx, pubID, ownerID, boardID, string(raw), passwordHash, expires, derivatives)
 	if err != nil {
 		cleanup()
+		if errors.Is(err, store.ErrRedAsset) {
+			return Result{}, ErrRedAsset
+		}
 		return Result{}, err
 	}
 	// Race check: a red mark may have landed between the check above and the
@@ -232,6 +260,29 @@ func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) (
 	for _, row := range rows {
 		derivative[row.AssetID] = row.DerivativeName
 	}
+	return renderPDF(snap, func(assetID string) (string, bool) {
+		name, ok := derivative[assetID]
+		if !ok {
+			return "", false
+		}
+		path, err := s.MediaPath(p.ID, name)
+		if err != nil {
+			return "", false
+		}
+		return path, true
+	})
+}
+
+// PreviewPDF renders a built stand straight from the owner's cleaned preview
+// files. Nothing is persisted and no publication directory is involved.
+func (s *Service) PreviewPDF(b Built) ([]byte, error) {
+	return renderPDF(b.Snapshot, func(assetID string) (string, bool) {
+		path, ok := b.Paths[assetID]
+		return path, ok
+	})
+}
+
+func renderPDF(snap Snapshot, imagePath func(assetID string) (string, bool)) ([]byte, error) {
 	doc := pdf.Doc{Title: snap.Title, Subtitle: "Moodboard"}
 	for _, sec := range snap.Sections {
 		out := pdf.Section{Title: sec.Title}
@@ -243,12 +294,8 @@ func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) (
 				}
 				out.Blocks = append(out.Blocks, pdf.Block{Text: b.Text})
 			case "image":
-				name, ok := derivative[b.AssetID]
+				path, ok := imagePath(b.AssetID)
 				if !ok {
-					continue
-				}
-				path, err := s.MediaPath(p.ID, name)
-				if err != nil {
 					continue
 				}
 				out.Blocks = append(out.Blocks, pdf.Block{Image: &pdf.Image{Path: path, Caption: b.Text}})

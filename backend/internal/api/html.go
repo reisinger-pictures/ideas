@@ -57,7 +57,7 @@ const publicPageHTML = `<!doctype html>
 {{end}}
 </section>
 {{end}}
-<footer><a href="/p/{{.Token}}/pdf">Als PDF herunterladen</a></footer>
+<footer><a href="{{.PDFURL}}">Als PDF herunterladen</a></footer>
 </main>
 </body>
 </html>

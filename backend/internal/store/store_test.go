@@ -542,3 +542,51 @@ func TestPublicationTokenRevocationExpiryAndRed(t *testing.T) {
 		t.Fatalf("a later red mark must kill the stand, got %v", err)
 	}
 }
+
+func TestPublicationBlockedWhenAssetDeleted(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "deleted@example.test")
+	board, err := st.CreateBoard(ctx, u.ID, "", "Board", "")
+	if err != nil {
+		t.Fatalf("board: %v", err)
+	}
+	idea, err := st.CreateIdea(ctx, u.ID, "Bild", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	asset := Asset{
+		ID: "asset_gone", OwnerID: u.ID, IdeaID: idea.ID, Kind: "image",
+		OriginalName: "bild.jpg", StoredName: "gone.jpg", Mime: "image/jpeg",
+		Sha256: "gone", CreatedAt: Now(),
+	}
+	if _, _, err := st.CreateAsset(ctx, asset); err != nil {
+		t.Fatalf("asset: %v", err)
+	}
+	pub, err := st.CreatePublication(ctx, "pub_gone", u.ID, board.ID, `{}`, "", "",
+		map[string]string{asset.ID: "gone.jpg.jpg"})
+	if err != nil {
+		t.Fatalf("publication: %v", err)
+	}
+	if _, err := st.CreateShareLink(ctx, u.ID, pub.ID, tokenHash("tok-gone")); err != nil {
+		t.Fatalf("share link: %v", err)
+	}
+	if _, err := st.PublicationByToken(ctx, tokenHash("tok-gone")); err != nil {
+		t.Fatalf("resolve before deletion: %v", err)
+	}
+
+	if _, err := st.DeleteAsset(ctx, u.ID, asset.ID); err != nil {
+		t.Fatalf("delete asset: %v", err)
+	}
+	if blocked, err := st.PublicationBlocked(ctx, pub.ID); err != nil || !blocked {
+		t.Fatalf("a deleted asset must block its old stand: blocked=%v err=%v", blocked, err)
+	}
+	if _, err := st.PublicationByToken(ctx, tokenHash("tok-gone")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted asset must kill the token, got %v", err)
+	}
+	// The frozen dependency stays for the audit even after the asset row is gone.
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM publication_assets WHERE publication_id = ?`, pub.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("publication dependency = %d, err=%v", n, err)
+	}
+}

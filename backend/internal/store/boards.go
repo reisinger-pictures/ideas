@@ -47,6 +47,9 @@ type Publication struct {
 	CreatedAt    string `json:"created_at"`
 }
 
+// ErrRedAsset rejects a publication whose stand contains a red marked asset.
+var ErrRedAsset = errors.New("red asset cannot be published")
+
 func (s *Store) CreateBoard(ctx context.Context, ownerID, ideaID, title, template string) (Board, error) {
 	id := NewID("board_")
 	now := Now()
@@ -252,7 +255,7 @@ func (s *Store) CreatePublication(ctx context.Context, id, ownerID, boardID, sna
 			return Publication{}, ErrNotFound
 		}
 		if red == 1 {
-			return Publication{}, errors.New("red asset cannot be published")
+			return Publication{}, ErrRedAsset
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO publication_assets (publication_id, asset_id, derivative_name) VALUES (?, ?, ?)`,
@@ -316,13 +319,11 @@ func (s *Store) PublicationByToken(ctx context.Context, tokenHash string) (Publi
 	if p.RevokedAt != "" || PublicationExpired(p.ExpiresAt, time.Now()) {
 		return Publication{}, ErrNotFound
 	}
-	var blocked int
-	if err := s.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM publication_assets pa JOIN assets a ON a.id = pa.asset_id
-		WHERE pa.publication_id = ? AND a.red = 1`, p.ID).Scan(&blocked); err != nil {
+	blocked, err := s.PublicationBlocked(ctx, p.ID)
+	if err != nil {
 		return Publication{}, err
 	}
-	if blocked > 0 {
+	if blocked {
 		return Publication{}, ErrNotFound
 	}
 	return p, nil
