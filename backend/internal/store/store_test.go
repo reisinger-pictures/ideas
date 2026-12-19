@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -82,6 +83,61 @@ func TestCreateIdeaIdempotent(t *testing.T) {
 	}
 	if _, err := st.GetIdea(ctx, "user_other", first.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign owner must not read the idea, got %v", err)
+	}
+}
+
+func TestBackupRestoreIntoEmptyDirectory(t *testing.T) {
+	ctx := context.Background()
+	backupDir := t.TempDir()
+	st, err := Open(backupDir)
+	if err != nil {
+		t.Fatalf("open backup store: %v", err)
+	}
+	u := testUser(t, st, "restore@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Restore-Marker", "Notiz", "restore-1")
+	if err != nil {
+		t.Fatalf("create marker idea: %v", err)
+	}
+	// Media lives next to the database and belongs to the backup too.
+	mediaDir := filepath.Join(backupDir, "media", "orig")
+	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
+		t.Fatalf("create media dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mediaDir, "marker.jpg"), []byte("marker"), 0o600); err != nil {
+		t.Fatalf("write marker media: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close backup store: %v", err)
+	}
+
+	// Restore the whole data directory into an empty one, as the volume
+	// procedure in docs/betrieb.md does.
+	restoreDir := t.TempDir()
+	if err := os.CopyFS(restoreDir, os.DirFS(backupDir)); err != nil {
+		t.Fatalf("restore data dir: %v", err)
+	}
+	restored, err := Open(restoreDir)
+	if err != nil {
+		t.Fatalf("open restored store: %v", err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+
+	var integrity string
+	if err := restored.DB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatalf("integrity check: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity check = %q", integrity)
+	}
+	got, err := restored.GetIdea(ctx, u.ID, idea.ID)
+	if err != nil {
+		t.Fatalf("read restored idea: %v", err)
+	}
+	if got.Title != "Restore-Marker" {
+		t.Fatalf("restored title = %q", got.Title)
+	}
+	if _, err := os.Stat(filepath.Join(restoreDir, "media", "orig", "marker.jpg")); err != nil {
+		t.Fatalf("restored media missing: %v", err)
 	}
 }
 
