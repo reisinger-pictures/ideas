@@ -1,12 +1,14 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
+	"github.com/reisinger-pictures/ideas/backend/internal/transcribe"
 )
 
 func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +77,47 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"asset": a})
+}
+
+// transcribeAsset enqueues the local speech-to-text job for one audio asset.
+// The result lands in ai_results under the current idea revision and is
+// returned by GET /api/ideas/{id}.
+func (s *Server) transcribeAsset(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	ideaID, assetID := r.PathValue("id"), r.PathValue("assetID")
+	if s.cfg.Transcribe.Command == "" {
+		s.fail(w, r, http.StatusServiceUnavailable, "transcribe_disabled", "transcription is not configured")
+		return
+	}
+	if _, err := s.store.GetIdea(r.Context(), user.ID, ideaID); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	a, err := s.store.AssetAnyUser(r.Context(), assetID)
+	if err != nil || a.OwnerID != user.ID || a.IdeaID != ideaID {
+		s.notFound(w, r)
+		return
+	}
+	if a.Kind != "audio" {
+		s.fail(w, r, http.StatusUnprocessableEntity, "not_audio", "transcription needs an audio asset")
+		return
+	}
+	var req struct {
+		Retry bool `json:"retry"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	key := "transcribe:" + assetID
+	if req.Retry {
+		// A failed job keeps its dedupe key, so an explicit retry needs a
+		// fresh one; the handler still stores each transcript only once.
+		key += ":" + store.NewID("try_")
+	}
+	job, err := s.store.EnqueueJob(r.Context(), user.ID, "transcribe", key, transcribe.JobPayload{AssetID: assetID})
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
 // assetPreview serves the cleaned preview to the owner and to granted readers of
