@@ -37,7 +37,7 @@ func (s *Server) setUnlocked(w http.ResponseWriter, publicationID string) error 
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: pubCookieName, Value: sealed, Path: "/p/", HttpOnly: true,
-		Secure: s.cfg.SecureCookies, SameSite: http.SameSiteLaxMode, MaxAge: 3600,
+		Secure: s.cfg.CookiesSecure(), SameSite: http.SameSiteLaxMode, MaxAge: 3600,
 	})
 	return nil
 }

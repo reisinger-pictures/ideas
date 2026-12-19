@@ -154,7 +154,7 @@ func (m *Manager) Login(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: flowCookie, Value: sealed, Path: "/", HttpOnly: true,
-		Secure: m.cfg.SecureCookies, SameSite: http.SameSiteLaxMode, MaxAge: 600,
+		Secure: m.cfg.CookiesSecure(), SameSite: http.SameSiteLaxMode, MaxAge: 600,
 	})
 	challenge := sha256.Sum256([]byte(f.Verifier))
 	u := m.oauth.AuthCodeURL(f.State,
@@ -237,7 +237,10 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session failed", http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: flowCookie, Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{
+		Name: flowCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
+		Secure: m.cfg.CookiesSecure(), SameSite: http.SameSiteLaxMode,
+	})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -314,19 +317,51 @@ func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, u User) e
 	if err := m.store.CreateSession(r.Context(), id, u.ID, csrf, expires); err != nil {
 		return err
 	}
+	m.setSessionCookie(w, id, expires)
+	return nil
+}
+
+// setSessionCookie writes the session cookie with the attributes the security
+// model depends on: HttpOnly, SameSite=Lax and Secure whenever the public
+// origin is https (always the case in production, see config.Validate).
+func (m *Manager) setSessionCookie(w http.ResponseWriter, value string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: id, Path: "/", HttpOnly: true,
-		Secure: m.cfg.SecureCookies, SameSite: http.SameSiteLaxMode,
+		Name: sessionCookie, Value: value, Path: "/", HttpOnly: true,
+		Secure: m.cfg.CookiesSecure(), SameSite: http.SameSiteLaxMode,
 		Expires: expires,
 	})
-	return nil
+}
+
+func (m *Manager) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
+		Secure: m.cfg.CookiesSecure(), SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// renewSession slides a session forward once it is past half of its lifetime.
+// The store only extends a row that has not expired yet; an expired session is
+// never revived and gets no new cookie.
+func (m *Manager) renewSession(w http.ResponseWriter, r *http.Request, id string, rec store.SessionRecord) {
+	if m.cfg.SessionTTL <= 0 {
+		return
+	}
+	if time.Until(rec.ExpiresAt) > m.cfg.SessionTTL/2 {
+		return
+	}
+	expires := time.Now().Add(m.cfg.SessionTTL)
+	ok, err := m.store.ExtendSession(r.Context(), id, expires)
+	if err != nil || !ok {
+		return
+	}
+	m.setSessionCookie(w, id, expires)
 }
 
 func (m *Manager) Logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		m.store.DeleteSession(r.Context(), c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	m.clearSessionCookie(w)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -344,6 +379,9 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 		c, err := r.Cookie(sessionCookie)
 		if err == nil {
 			if rec, err := m.store.Session(r.Context(), c.Value); err == nil {
+				// Sliding expiry: a session past half its TTL is extended and
+				// the cookie is refreshed in the same response.
+				m.renewSession(w, r, c.Value, rec)
 				s := Session{
 					User: User{ID: rec.UserID, Email: rec.Email, DisplayName: rec.DisplayName},
 					CSRF: rec.CSRF,
