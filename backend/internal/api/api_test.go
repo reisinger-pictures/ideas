@@ -410,6 +410,39 @@ func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) ma
 	return decode(a.t, resp)
 }
 
+func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+
+	idea := a.createIdea(alice, "Rote Aufnahme")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "strand-Rot.jpg", testJPEG(t))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("upload = %d", up.StatusCode)
+	}
+	asset := decode(t, up)["asset"].(map[string]any)
+	assetID := asset["id"].(string)
+	if asset["red"] != true {
+		t.Fatalf("fixture is not red: %+v", asset)
+	}
+
+	// The owner keeps access to their own preview.
+	if resp := a.do(alice.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner red preview = %d", resp.StatusCode)
+	}
+
+	// A grant is read access, but it must not expose a red derivative.
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": bob.email})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader red preview = %d", resp.StatusCode)
+	}
+}
+
 func TestPublicationPasswordFlow(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")
