@@ -1,0 +1,8 @@
+# Playwright dependencies: for local runs they are reused from tests/e2e via a
+# symlink (`node_modules -> ../../e2e/node_modules`) or installed here.
+# (no trailing slash: also ignores the symlink)
+node_modules
+
+# Screenshot output (mirrors outputDir in playwright.screenshots.config.ts)
+test-results/
+playwright-report/

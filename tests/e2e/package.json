@@ -5,7 +5,9 @@
   "description": "Playwright end-to-end tests for the Ideas app (Rune PWA + Go backend)",
   "scripts": {
     "test": "playwright test",
-    "test:ui": "playwright test --ui"
+    "test:ui": "playwright test --ui",
+    "test:screenshots": "playwright test -c ../screenshots/playwright.screenshots.config.ts",
+    "test:screenshots:list": "playwright test --list -c ../screenshots/playwright.screenshots.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.66.1",
