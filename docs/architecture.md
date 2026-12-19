@@ -81,20 +81,21 @@ zweite Compose-Datei. *Status: `compose.yaml` mit `app`- und `test`-Service im B
 Beim Veröffentlichen wird eine serverseitige Kopie der ausgewählten Texte und bereinigten
 Bildvarianten erzeugt. Spätere Entwurfsänderungen berühren den Stand nicht; Widerruf, Ablauf und
 Passwort gelten sofort. Eine nachträgliche Rot-Markierung eines Assets blockiert alle betroffenen
-Stände. *Status: Schema im Baum (`publications`, `publication_assets`, `share_links`); Funktion
-geplant (I13).*
+Stände. *Status: im Baum (`publication/service.go`, Gastseiten `/p/`, PDF); Rot wird bei jeder
+Gastseite, jedem Medium und jedem PDF erneut geprüft.*
 
 **E7 · Hintergrundarbeit sind Zeilen mit Lease.**
 Jobs sind persistent, idempotent (Dedupe-Schlüssel), haben ein Zeitlimit und begrenzte
 Wiederholungen. Ein abgestürzter Prozess hinterlässt keine halben Datensätze; nach dem Neustart
-läuft die Arbeit weiter. *Status: Schema im Baum (`jobs`, `store/jobs.go`); Runner geplant.*
+läuft die Arbeit weiter. *Status: im Baum (`jobs/worker.go`, `store/jobs.go`).*
 
 **E8 · Zugriff beginnt immer beim Eigentümer.**
 Jedes private Objekt trägt `owner_id`; jede Abfrage filtert darauf und prüft auch bei erratenen
 IDs. Interne Leserechte sind explizite, personengebundene Zeilen in `idea_grants`, keine
 Eigentumsübertragung. Ein privater Personenvermerk (`person_links`) erzeugt nie Zugriff.
-*Status: Schema und Teile der Abfragen im Baum; Durchsetzung in allen Endpunkten geplant
-(I04, I12, I16).*
+*Status: durchgesetzt in den Endpunkten (`store.GetIdeaReadable`, eigentümergebundene
+Abfragen); Leser sehen eine schreibgeschützte Ansicht ohne Freigaben, Personenvermerke,
+Kommentare und Quellen.*
 
 **E9 · OIDC mit expliziter Allowlist.**
 Authorization Code mit PKCE, State und Nonce, validiertem Issuer und Audience; serverseitige
@@ -103,20 +104,22 @@ Kontos erzeugt weder Session noch Datenzugriff. *Status: im Baum (`auth`), Ende-
 Authentik offen (I04).*
 
 **E10 · Testmodus nur auf Loopback.**
-`IDEAS_TEST_MODE=1` erlaubt Test-Identitäten ohne SSO, aber nur für Loopback- oder private
-Container-Adressen. Im Testprofil wird der Port ausschließlich an `127.0.0.1` gebunden.
+`IDEAS_TEST_MODE=1` erlaubt Test-Identitäten ohne SSO, aber nur für Loopback-Adressen;
+private Container-Adressen gelten nur mit explizitem `IDEAS_TEST_ALLOW_PRIVATE=1` (nur im
+Testprofil gesetzt). Im Testprofil wird der Port ausschließlich an `127.0.0.1` gebunden.
 Produktivstart ohne OIDC-Konfiguration bricht mit Feldnamen ab. *Status: im Baum
 (`auth.TestLogin`, `config.Validate`, `compose.yaml`).*
 
 **E11 · Gastseiten sind serverseitiges HTML.**
 Besucher brauchen weder Konto noch WebGPU. Die Seite entsteht aus demselben freigegebenen
-Layoutmodell wie Vorschau und PDF. *Status: geplant (I13).*
+Layoutmodell wie Vorschau und PDF. *Status: im Baum (`backend/internal/api/public.go`, `/p/{token}`).*
 
 **E12 · KI ist optional und revisionsgebunden.**
 Ergebnisse werden an die Ideen-Revision gebunden, aus der sie entstanden sind; eine verspätete
 Antwort überschreibt keine neuere Bearbeitung. Bestätigte Vorgaben und Ausschlüsse werden nicht
 überschrieben, Rot-markierte Bilder nie gesendet. Ohne KI funktioniert alles andere.
-*Status: Konfiguration und Tabellen im Baum; Adapter und Jobs geplant (I10).*
+*Status: Adapter im Baum (`backend/internal/ai`); ohne `IDEAS_AI_*`-Konfiguration bleibt die
+Funktion aus, alles andere läuft weiter.*
 
 **E13 · Qualitätsschranken ab dem ersten Commit.**
 `ratchet` prüft Go-, Rust- und Browser-Code gegen eine Baseline; CI läuft bei jedem PR und auf
@@ -182,8 +185,8 @@ Baum erkennbar sind:
 | Interne Freigabe | Leserechte vergeben und widerrufen (`/p/`) | Eigentümer |
 | Veröffentlichung | Vorschau, veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
-| Öffentlich | Gastseite (`/s/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
-| Share Target | POST multipart von Android (`/share`) | Web-Shell, puffert lokal |
+| Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
+| Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) |
 | Betrieb | `/healthz` | intern (Compose-Healthcheck) |
 
 ## Stand im Baum
@@ -198,19 +201,24 @@ Vorhanden:
   Sessions, CSRF-Prüfung, Loopback-Test-Login.
 - `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
   JPEG-Vorschauen, Rot/Gelb-Erkennung aus Dateiname und XMP-Label.
-- `frontend/` – erste Rune-Inbox (Texterfassung, lokale Liste, Neu/Gesehen) mit nativem
-  Headless-Test; noch ohne Serveranbindung.
+- `backend/internal/api` – HTTP-Router (`cmd/server`), eigentümergebundene Endpunkte für Ideen,
+  Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/`, PDF und Share-Target-Fallback.
+- `backend/internal/publication`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` – unveränderliche
+  Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer
+  Linkimport und der Lease-basierte Job-Runner.
+- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren und Bildnotizen,
+  Moodboards, Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und Anbindung an die API.
 - `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger
   Build.
-- `tests/e2e` – Playwright-Gerüst.
+- `tests/e2e` – Playwright-Suite (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF).
 - Repository-Grundlage – `AGENTS.md`, `ratchet.config.jsonc`, `ratchet.baseline.json`,
   `scripts/check.sh`, CI-Workflow.
 
-In Arbeit bzw. noch nicht vollständig: HTTP-Einstiegspunkt und Router (`backend/cmd/server`),
-vollständige Endpunkt- und Autorisierungs-Tests, alle Bedienfunktionen der Inbox, Diktat, KI,
-Moodboard-Layout, Freigaben, Gastseiten und PDF. Der Milestone v0.1.0 führt den Detailstand.
+In Arbeit bzw. noch nicht vollständig: Browser-Abnahme der PWA (E2E in CI), Diktat- und
+KI-Bedienung im Frontend, Moodboard-Vorlagen und Backup/Restore im Betrieb. Der Milestone v0.1.0
+führt den Detailstand.
 
 ## Offene Risiken
 

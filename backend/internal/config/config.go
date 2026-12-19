@@ -23,6 +23,9 @@ type Config struct {
 	MaxUploadBytes int64
 	MaxPixels      int64
 	TestMode       bool
+	// TestAllowPrivate widens the test login from loopback to private
+	// container addresses. Only the compose test profile sets it.
+	TestAllowPrivate bool
 
 	OIDC       OIDC
 	Allowlist  Allowlist
@@ -62,14 +65,15 @@ type Transcribe struct {
 
 func Load() (Config, error) {
 	c := Config{
-		Addr:           env("IDEAS_ADDR", ":8080"),
-		DataDir:        env("IDEAS_DATA_DIR", "/data"),
-		WebDir:         env("IDEAS_WEB_DIR", "/srv/web"),
-		PublicURL:      strings.TrimRight(env("IDEAS_PUBLIC_URL", "http://localhost:8080"), "/"),
-		SessionTTL:     duration("IDEAS_SESSION_TTL", 7*24*time.Hour),
-		MaxUploadBytes: int64(envInt("IDEAS_MAX_UPLOAD_BYTES", 50<<20)),
-		MaxPixels:      int64(envInt("IDEAS_MAX_PIXELS", 50_000_000)),
-		TestMode:       env("IDEAS_TEST_MODE", "0") == "1",
+		Addr:             env("IDEAS_ADDR", ":8080"),
+		DataDir:          env("IDEAS_DATA_DIR", "/data"),
+		WebDir:           env("IDEAS_WEB_DIR", "/srv/web"),
+		PublicURL:        strings.TrimRight(env("IDEAS_PUBLIC_URL", "http://localhost:8080"), "/"),
+		SessionTTL:       duration("IDEAS_SESSION_TTL", 7*24*time.Hour),
+		MaxUploadBytes:   int64(envInt("IDEAS_MAX_UPLOAD_BYTES", 50<<20)),
+		MaxPixels:        int64(envInt("IDEAS_MAX_PIXELS", 50_000_000)),
+		TestMode:         env("IDEAS_TEST_MODE", "0") == "1",
+		TestAllowPrivate: env("IDEAS_TEST_ALLOW_PRIVATE", "0") == "1",
 		OIDC: OIDC{
 			Issuer:       env("IDEAS_OIDC_ISSUER", ""),
 			ClientID:     env("IDEAS_OIDC_CLIENT_ID", ""),
@@ -107,6 +111,9 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("IDEAS_PUBLIC_URL is empty"))
 	}
 	if !c.TestMode {
+		if strings.HasPrefix(c.PublicURL, "http://localhost") || strings.HasPrefix(c.PublicURL, "http://127.0.0.1") {
+			errs = append(errs, errors.New("IDEAS_PUBLIC_URL must be the real public origin outside test mode"))
+		}
 		if c.OIDC.Issuer == "" {
 			errs = append(errs, errors.New("IDEAS_OIDC_ISSUER is required (or set IDEAS_TEST_MODE=1 for a loopback test server)"))
 		}

@@ -77,12 +77,18 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"asset": a})
 }
 
-// assetPreview serves the cleaned preview to the owner only. It never reveals
-// the original file name or metadata.
+// assetPreview serves the cleaned preview to the owner and to granted readers of
+// the idea. It never reveals the original file name or metadata.
 func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
 	user := session(r).User
-	a, err := s.store.Asset(r.Context(), user.ID, r.PathValue("id"))
+	a, err := s.store.AssetAnyUser(r.Context(), r.PathValue("id"))
 	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	// A grant is read access to the idea, so it covers its previews too. The
+	// readable check returns ErrNotFound for everyone without access.
+	if _, _, err := s.store.GetIdeaReadable(r.Context(), user.ID, a.IdeaID); err != nil {
 		s.failStore(w, r, err)
 		return
 	}

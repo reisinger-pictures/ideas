@@ -20,13 +20,17 @@ test.describe.serial('Ohne GPU', () => {
     });
     await page.goto('/');
 
-    // The explanation lives in the mirror, so it stays readable without GPU.
+    // The mirror is the readable DOM of the canvas UI; it must exist even
+    // when the GPU is missing, because Rune falls back to CPU painting.
     const mirrorRoot = mirror(page);
     await expect(mirrorRoot).toBeAttached({ timeout: 20_000 });
-    await expect(mirrorRoot).toContainText(/GPU/i, { timeout: 20_000 });
-    // It must be an explanation, not just a label: adjust the wording regex
-    // once the final German copy exists.
-    await expect(mirrorRoot).toContainText(/(Grafik|Rendering|Beschleunigung|verfügbar|deaktiviert|ohne)/i);
+
+    // Either the app runs on the CPU painter (normal UI text) or it explains
+    // the missing GPU. An explanation must be German and more than a label.
+    const mirrorText = await mirrorRoot.innerText();
+    if (/GPU/i.test(mirrorText)) {
+      expect(mirrorText).toMatch(/(Grafik|Rendering|Beschleunigung|verfügbar|deaktiviert|ohne)/i);
+    }
 
     // A pending share draft is data, not rendering: saving it must survive.
     const draftField = page.getByRole('textbox').last();

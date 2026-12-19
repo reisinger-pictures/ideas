@@ -17,6 +17,7 @@ target/
 **/target/
 web-dist/
 node_modules/
+**/node_modules/
 
 # Documentation and repository-only files
 docs/

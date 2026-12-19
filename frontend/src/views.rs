@@ -48,7 +48,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 body = body.child(share_banner(state, me.user.account(), t, dark));
             }
             let route = match &state.route {
-                Route::Inbox => inbox_view(state, t, dark),
+                Route::Inbox => inbox_view(state, cx, t, dark),
                 Route::Boards => boards_view(state, t, dark),
                 Route::Idea(_) => idea_view(state, cx, t, dark),
                 Route::Board(_) => board_view(state, t, dark),
@@ -302,7 +302,7 @@ fn login_failed(message: &str, t: Theme, dark: bool) -> El {
 
 // --- inbox -----------------------------------------------------------------
 
-fn inbox_view(state: &State, t: Theme, dark: bool) -> El {
+fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     col()
         .w_full()
         .grow(1.0)
@@ -319,7 +319,7 @@ fn inbox_view(state: &State, t: Theme, dark: bool) -> El {
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .scroll_edge_fade(12.0)
-                .child(idea_list(state, t, dark)),
+                .child(idea_list(state, cx, t, dark)),
         )
 }
 
@@ -478,7 +478,7 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
     col().w_full().gap(8.0).child(chips).child(search_row)
 }
 
-fn idea_list(state: &State, t: Theme, dark: bool) -> El {
+fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     match &state.inbox {
         Load::Idle | Load::Loading => centered_card(
             "ideas-loading",
@@ -507,15 +507,16 @@ fn idea_list(state: &State, t: Theme, dark: bool) -> El {
         Load::Ready(ideas) => {
             let mut list = col().w_full().gap(10.0).py(4.0);
             for idea in ideas {
-                list = list.child(idea_card(idea, t, dark));
+                list = list.child(idea_card(idea, state, cx, t, dark));
             }
             list
         }
     }
 }
 
-fn idea_card(idea: &Idea, t: Theme, dark: bool) -> El {
+fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let id = idea.id.clone();
+    let scale = cx.env().scale;
     let mut content = col().gap(4.0).grow(1.0).shrink();
     let mut title_row = row().gap(6.0).center_y().child(
         text(idea.title.clone())
@@ -570,6 +571,21 @@ fn idea_card(idea: &Idea, t: Theme, dark: bool) -> El {
     }
     content = content.child(tags);
 
+    // Photo card: the first visible image of the idea, loaded through the
+    // access-checked preview endpoint.
+    let mut card_body = row().w_full().gap(10.0).center_y();
+    if !idea.cover_asset_id.is_empty()
+        && let Some(cache) = state.images.as_ref()
+    {
+        let preview = cache.url(
+            &format!("/api/assets/{}/preview", idea.cover_asset_id),
+            56.0,
+            scale,
+        );
+        card_body = card_body.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+    }
+    card_body = card_body.child(content);
+
     row()
         .key(format!("idea-{id}"))
         .role("button")
@@ -580,7 +596,7 @@ fn idea_card(idea: &Idea, t: Theme, dark: bool) -> El {
         .radius(12.0)
         .fill(t.card)
         .on_press(move |s: &mut State| s.open_idea(&id))
-        .child(content)
+        .child(card_body)
 }
 
 // --- idea detail -----------------------------------------------------------
@@ -870,16 +886,30 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, da
         let field_id = id.clone();
         let field_name = name.to_owned();
         fields = fields.child(
-            field(
-                edit,
-                &format!("comment-{id}-{name}"),
-                label,
-                "",
-                name == "raw",
-                t,
-            )
-            .min_h(36.0)
-            .on_edit(move |s: &mut State| s.comment_draft_mut(&field_id).field_mut(&field_name)),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(label.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    field(
+                        edit,
+                        &format!("comment-{id}-{name}"),
+                        label,
+                        "",
+                        name == "raw",
+                        t,
+                    )
+                    // The card is white; a white input would be invisible.
+                    .fill(t.bg)
+                    .min_h(36.0)
+                    .on_edit(move |s: &mut State| {
+                        s.comment_draft_mut(&field_id).field_mut(&field_name)
+                    }),
+                ),
         );
     }
     fields.child(

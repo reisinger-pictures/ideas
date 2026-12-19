@@ -16,6 +16,10 @@ export async function gotoApp(page: Page, path = '/'): Promise<void> {
   // Must run before the wasm loads, hence addInitScript and not evaluate.
   await page.addInitScript(() => {
     (globalThis as { RUNE_AUTOMATION?: boolean }).RUNE_AUTOMATION = true;
+    // Headless CI has no GPU and Chromium's SwiftShader WebGPU adapter fails
+    // Rune's swapchain probe. CPU-first rendering exercises the real UI
+    // deterministically; the GPU handover is covered by the no-GPU spec.
+    (globalThis as { RUNE_CPU_FIRST?: string }).RUNE_CPU_FIRST = 'only';
   });
   await page.goto(path);
   await expect(page.locator('canvas[data-rune-canvas]')).toBeVisible({ timeout: 20_000 });

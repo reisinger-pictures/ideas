@@ -30,18 +30,18 @@ umgesetzt.
 
 | Bereich | Ziel | Stand |
 | --- | --- | --- |
-| Erfassung | Text, URL, Bilder und Audio per Android-Share-Target oder Einfügen/Ablegen am Desktop | Share-Target der Web-Shell und einfache Texterfassung in Rune im Baum; vollständige Erfassung geplant (I06, I07) |
-| Organisation | Inbox, ausgearbeitet, geplant, umgesetzt, pausiert, verworfen, Archiv, Tags, Favoriten, Volltextsuche | Datenmodell und einfache lokale Inbox in Rune im Baum; Status, Archiv, Suche, Filter, Tags und Favoriten geplant (I06) |
-| Bildnotizen | Pro Bild drei Felder: Übernehmen, Ändern, Vermeiden | Spalten im Schema; Editor geplant (I09) |
-| Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Konfigurationshaken `IDEAS_TRANSCRIBE_CMD`; Funktion geplant (I09) |
-| KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter-Konfiguration und Job-/Ergebnistabellen im Baum; Funktion geplant (I10) |
-| Moodboards | Automatische Boards in Rune mit drei Vorlagen | Board-Schema im Baum; Layout und UI geplant (I11) |
-| Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Tabelle `idea_grants` im Baum; Funktion geplant (I12) |
-| Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Tabellen `publications`, `share_links`, `publication_assets` im Baum; Funktion geplant (I13) |
-| PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Geplant (I14) |
-| Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau | Marker-Erkennung im Importer; zentrale Durchsetzung geplant (I05) |
+| Erfassung | Text, URL, Bilder und Audio per Android-Share-Target oder Einfügen/Ablegen am Desktop | Share-Target, Text-, URL- und Bildimport im Baum; Browser-Abnahme läuft (I06, I07) |
+| Organisation | Inbox, ausgearbeitet, geplant, umgesetzt, pausiert, verworfen, Archiv, Tags, Favoriten, Volltextsuche | API und Rune-Inbox mit Status, Archiv, Suche, Filtern, Tags und Favoriten im Baum (I06) |
+| Bildnotizen | Pro Bild drei Felder: Übernehmen, Ändern, Vermeiden | API und Detailansicht im Baum; Bedienung wird abgenommen (I09) |
+| Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Backend-Haken `IDEAS_TRANSCRIBE_CMD` und Job im Baum; Bedienung im Frontend offen (I09) |
+| KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter und Jobs im Baum; Bedienung im Frontend offen (I10) |
+| Moodboards | Automatische Boards in Rune mit drei Vorlagen | Boards, Kapitel und Blöcke im Baum; die drei Vorlagen offen (I11) |
+| Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Im Baum: Vergabe, Widerruf und schreibgeschützte Leseransicht (I12) |
+| Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` (I13) |
+| PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Im Baum, Download aus App und Gastseite (I14) |
+| Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau | Zentrale Durchsetzung in Import, KI, Gastseiten, Medien und PDF im Baum (I05) |
 | Anmeldung | Authentik per OIDC, getrennte Benutzerkonten, Allowlist | OIDC-Code mit PKCE, Sessions und CSRF im Baum; Ende-zu-Ende mit echtem IdP offen (I04) |
-| Betrieb | Ein `compose.yaml`, Healthcheck, Backup und Restore | `compose.yaml`, Dockerfile und Healthcheck im Baum; vollständiger Lauf sowie Backup/Restore geplant (I03, I17) |
+| Betrieb | Ein `compose.yaml`, Healthcheck, Backup und Restore | App- und Testprofil mit Healthcheck im Baum; Backup/Restore offen (I17) |
 
 Der künftige Backlog F01–F09 (persönliche Auswahl, visuelle Recherche, Shootingvorbereitung,
 Regie, weitere Gestaltung, Zusammenarbeit, Portal, MCP, weitere Datenquellen) gehört **nicht** zu
@@ -67,14 +67,14 @@ docker compose --profile test down -v     # Testdaten verwerfen
 ```
 
 Im Testmodus stellt das Backend Test-Identitäten bereit (POST mit `name` und `email`). Es
-akzeptiert sie nur von Loopback oder privaten Container-Adressen; der Port darf deshalb niemals
+akzeptiert sie nur von Loopback; private Container-Adressen nur mit
+`IDEAS_TEST_ALLOW_PRIVATE=1` (setzt nur das Testprofil). Der Port darf deshalb niemals
 öffentlich erreichbar sein. Ein Produktivstart ohne OIDC-Konfiguration bricht mit einer klaren
-Fehlermeldung ab.
+Fehlermeldung ab; der `app`-Service braucht zusätzlich einen beim Start erreichbaren OIDC-Issuer.
 
 > **Stand:** `compose.yaml`, Dockerfile und `.env.example` sind vorhanden, ebenso ein
-> Healthcheck auf `/healthz`. Ob der Branch bereits vollständig baut und startet, zeigt der
-> CI-Lauf; die Detailstände und offenen Bausteine führt der Milestone v0.1.0. Lokale Prüfungen
-> laufen über `scripts/check.sh`.
+> Healthcheck auf `/healthz`. Das Testprofil startet und läuft; der `app`-Service braucht die
+> OIDC-Werte aus `.env`. CI prüft Ratchet, Go, Rune und den Compose-Stack mit Browsertests.
 
 ## Konfiguration
 
@@ -132,7 +132,7 @@ Prüfungen bei jedem Pull Request und auf `main` aus.
 
 - Go: `gofmt -l`, `go vet ./...`, `go test ./...` (Modul `backend/`).
 - Rust/WASM: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (`frontend/`).
-- Browser: Playwright-E2E gegen die gebaute App (Gerüst unter `tests/e2e`, Suiten geplant).
+- Browser: Playwright-E2E gegen die gebaute App (Suite unter `tests/e2e`; der Browser-Lauf ist Teil der CI-Abnahme).
 
 ## Repository-Layout
 

@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"html/template"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/auth"
@@ -28,6 +30,11 @@ type Server struct {
 	pub    *publication.Service
 	logger *slog.Logger
 
+	// Password attempts on guest publications, keyed by publication and
+	// client address (see public.go).
+	unlockMu       sync.Mutex
+	unlockAttempts map[string]unlockBucket
+
 	publicTmpl *template.Template
 	unlockTmpl *template.Template
 }
@@ -37,6 +44,7 @@ func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importe
 		logger = slog.Default()
 	}
 	s := &Server{cfg: cfg, store: st, auth: am, media: im, pub: pub, logger: logger}
+	s.cleanupPending()
 	var err error
 	s.publicTmpl, err = template.New("public").Parse(publicPageHTML)
 	if err != nil {
@@ -93,6 +101,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /p/{token}/media/{assetID}", s.publicMedia)
 	mux.HandleFunc("GET /p/{token}/pdf", s.publicPDF)
 	mux.HandleFunc("POST /share", s.originOnly(s.shareTarget))
+	mux.HandleFunc("GET /share/resume/{id}", s.shareResume)
+	mux.HandleFunc("GET /share/pending/{id}/meta", s.sharePendingMeta)
+	mux.HandleFunc("GET /share/pending/{id}/files/{index}", s.sharePendingFile)
+	mux.HandleFunc("DELETE /share/pending/{id}", s.sharePendingDelete)
 
 	mux.Handle("/", s.staticHandler())
 
@@ -100,6 +112,13 @@ func (s *Server) Routes() http.Handler {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
+	// The compose healthcheck must not stay green with a dead database.
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.store.DB.PingContext(ctx); err != nil {
+		s.fail(w, r, http.StatusServiceUnavailable, "unavailable", "database unavailable")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -190,8 +209,18 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// redactedPath hides credentials that live in the path. The share token is a
+// bearer secret: anyone who reads it in a log can open the publication.
+func redactedPath(p string) string {
+	parts := strings.Split(p, "/")
+	if len(parts) > 2 && parts[1] == "p" && parts[2] != "" {
+		parts[2] = "[token]"
+	}
+	return strings.Join(parts, "/")
+}
+
 // logRequests logs method, path, status, size and duration. Query strings,
-// cookies, headers and bodies are never logged.
+// cookies, headers, bodies and share tokens are never logged.
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -203,7 +232,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		}
 		s.logger.Info("request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", redactedPath(r.URL.Path),
 			"status", status,
 			"bytes", rec.bytes,
 			"duration", time.Since(start).Round(time.Millisecond).String(),
@@ -216,7 +245,7 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.logger.Error("handler crashed", "path", r.URL.Path, "reason", rec, "stack", string(debug.Stack()))
+				s.logger.Error("handler crashed", "path", redactedPath(r.URL.Path), "reason", rec, "stack", string(debug.Stack()))
 				s.fail(w, r, http.StatusInternalServerError, "internal", "internal error")
 			}
 		}()

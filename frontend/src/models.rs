@@ -130,6 +130,8 @@ pub struct Idea {
     pub tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// First visible image, filled by the list endpoint for the photo card.
+    pub cover_asset_id: String,
 }
 
 impl Idea {
@@ -154,6 +156,7 @@ impl FromJson for Idea {
             tags: string_array(value, "tags"),
             created_at: string_field(value, "created_at"),
             updated_at: string_field(value, "updated_at"),
+            cover_asset_id: string_field(value, "cover_asset_id"),
         })
     }
 }

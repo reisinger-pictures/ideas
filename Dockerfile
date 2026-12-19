@@ -12,7 +12,7 @@
 # toolchain is installed explicitly with rustup below and selected through
 # RUSTUP_TOOLCHAIN. Keep RUST_VERSION in sync with rust-toolchain.toml if the
 # repository adds one.
-FROM rust:1.99-bookworm AS web
+FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS web
 
 ARG RUST_VERSION=1.99.1
 ARG WASM_BINDGEN_VERSION=0.2.129
@@ -83,10 +83,20 @@ COPY frontend frontend/
 # The whole scripts/ folder: web-build.sh needs web-loader.mjs beside it for
 # --dual-gpu (and web-chunk-loader.mjs for --split).
 COPY scripts scripts/
+RUN bash scripts/web-build.sh ideas-web --dual-gpu --out web-dist
+
+# The shell is copied after the wasm build: editing HTML/JS/manifest never
+# invalidates the expensive Rune compile layer.
 COPY web web/
-RUN bash scripts/web-build.sh ideas-web --dual-gpu --out web-dist \
- && cp -a web/index.html web/manifest.webmanifest web/sw.js web/offline.html web-dist/ \
- && cp -a web/icons web-dist/
+# sw.js carries a build id: the hash of loader.js and assets.json changes
+# whenever the wasm bundle changes, so installed clients get the new shell.
+RUN cp -a web/index.html web/manifest.webmanifest web/sw.js web/offline.html \
+        web/boot.js web/register-sw.js web/share-resume.js web-dist/ \
+ && cp -a web/icons web-dist/ \
+ && build_id=$(cat web-dist/loader.js web-dist/assets.json | sha256sum | cut -c1-12) \
+ && test -n "$build_id" \
+ && sed -i "s/__BUILD_ID__/$build_id/" web-dist/sw.js \
+ && ! grep -q __BUILD_ID__ web-dist/sw.js
 # The shell from web/ is copied over the build output, so our index.html wins
 # over the generated page. index.html imports the generated ./loader.js, which
 # picks WebGPU or the WebGL2 fallback.
@@ -94,7 +104,7 @@ RUN bash scripts/web-build.sh ideas-web --dual-gpu --out web-dist \
 # ---------------------------------------------------------------------------
 # Stage 2: backend - build the Go server (CGO for mattn/go-sqlite3)
 # ---------------------------------------------------------------------------
-FROM golang:1.25-bookworm AS backend
+FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS backend
 
 WORKDIR /src
 COPY backend/go.mod backend/go.sum ./
@@ -106,7 +116,7 @@ RUN mkdir -p /out \
 # ---------------------------------------------------------------------------
 # Stage 3: runtime - minimal Debian with server, web assets and media tools
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 LABEL org.opencontainers.image.title="ideas" \
       org.opencontainers.image.source="https://github.com/reisinger-pictures/ideas" \

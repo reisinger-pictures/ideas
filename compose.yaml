@@ -45,7 +45,13 @@ services:
     profiles: ["test"]
     environment:
       IDEAS_TEST_MODE: "1"
-      IDEAS_PUBLIC_URL: http://127.0.0.1:8081
+      # The loopback publish is the only way in from outside; inside the
+      # compose network a browser container reaches the service by name.
+      IDEAS_TEST_ALLOW_PRIVATE: "1"
+      # Origin and redirects. Default is the loopback publish; a containerized
+      # browser run in the compose network sets IDEAS_TEST_PUBLIC_URL to the
+      # service address it actually uses.
+      IDEAS_PUBLIC_URL: ${IDEAS_TEST_PUBLIC_URL:-http://127.0.0.1:8081}
     ports:
       - "127.0.0.1:8081:8080"
     volumes:

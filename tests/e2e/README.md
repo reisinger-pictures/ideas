@@ -19,21 +19,21 @@ is a loopback test identity and every image is generated synthetically.
 
   It is published on `127.0.0.1:8081` and sets
   `IDEAS_PUBLIC_URL=http://127.0.0.1:8081`. Test identities are only accepted
-  on loopback/private addresses.
+  on loopback; private container addresses only with
+  `IDEAS_TEST_ALLOW_PRIVATE=1`, which the test profile sets.
 
 ## Run
 
 ```sh
 cd tests/e2e
-npm install
+npm ci
 npx playwright install chromium      # once per machine
 E2E_BASE_URL=http://127.0.0.1:8081 npm test
 ```
 
-The config default is `http://localhost:8081`, but the compose test profile
-advertises itself as `http://127.0.0.1:8081`. Prefer that origin for UI-driven
-runs: the backend rejects browser mutations whose `Origin` does not match
-`IDEAS_PUBLIC_URL`.
+The config default is `http://127.0.0.1:8081` (not `localhost`): the compose
+test profile advertises itself under that origin, and the backend rejects
+browser mutations whose `Origin` does not match `IDEAS_PUBLIC_URL`.
 
 Interactive mode with the Playwright UI:
 
@@ -48,7 +48,7 @@ The app is started outside the runner (compose), so the config has no
 
 | Variable       | Default                 | Meaning                                              |
 | -------------- | ----------------------- | ---------------------------------------------------- |
-| `E2E_BASE_URL` | `http://localhost:8081`  | Origin of the running app (the compose test profile). |
+| `E2E_BASE_URL` | `http://127.0.0.1:8081` | Origin of the running app (the compose test profile). |
 | `CI`           | unset                   | Enables retries (1), a single worker and the GitHub reporter. |
 
 No secrets are needed: test-login creates identities locally.
@@ -60,6 +60,13 @@ The app renders on `canvas[data-rune-canvas]` and mirrors its semantics into
 `globalThis.RUNE_AUTOMATION = true` via `addInitScript`; in that mode mirrored
 controls accept ordinary Playwright clicks, fills and value assertions (see
 Rune's `WEB.md`, section "Driving the mirror from Playwright").
+
+UI specs also set `globalThis.RUNE_CPU_FIRST = 'only'`: CI runners and this
+development host have no GPU, and Chromium's SwiftShader WebGPU adapter fails
+Rune's swapchain probe (`Instance dropped in popErrorScope`). CPU-first runs the
+real Rune UI deterministically; the GPU handover itself is not exercised by
+the browser suite. `99-no-gpu.spec.ts` deliberately leaves the setting alone and
+checks the automatic degradation path.
 
 Where a control is not mirrored yet, the spec falls back to the API (or is
 marked `fixme` with a reference). UI assertions are therefore resilient: they
@@ -75,7 +82,7 @@ read text from the mirror, not pixels.
 | `04-share.spec.ts` | Publishing a board, guest URL `/p/{token}` without login, revoke → 404, password flow. |
 | `05-privacy.spec.ts` | A red image stays out of the published stand and public media; owner preview works. |
 | `06-pdf.spec.ts` | The publication PDF starts with `%PDF` and is not empty. |
-| `99-no-gpu.spec.ts` | Chromium without GPU/rasterizer: German explanation, share draft can still be saved (else `fixme`, issue I15). |
+| `99-no-gpu.spec.ts` | Chromium without GPU/rasterizer: the app degrades in German and a share draft can still be saved (else `fixme`, issue I15). |
 
 State flows inside a spec are serial; identities are unique per run
 (`crypto.randomUUID`) so retries never collide.
@@ -103,3 +110,5 @@ when a file is missing. The generator is committed, the binaries are not.
 - The no-GPU wording regex and the share-draft steps in `99-no-gpu.spec.ts`
   need the final German copy; the draft part is `fixme` until it is mirrored
   (issue I15).
+- The GPU rendering path needs a machine with a real GPU; the browser suite
+  covers the CPU-first UI and the no-GPU degradation instead.

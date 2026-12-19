@@ -177,6 +177,15 @@ func (s *Server) publicationPDF(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
+	// Red blocks export on every path. Revoked or expired stands stay
+	// downloadable for their owner: the data is theirs.
+	if blocked, err := s.store.PublicationBlocked(r.Context(), p.ID); err != nil {
+		s.internal(w, r, err)
+		return
+	} else if blocked {
+		s.notFound(w, r)
+		return
+	}
 	var snap publication.Snapshot
 	if err := json.Unmarshal([]byte(p.Snapshot), &snap); err != nil {
 		s.internal(w, r, err)

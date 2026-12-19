@@ -18,6 +18,8 @@ type Idea struct {
 	Tags      []string `json:"tags"`
 	CreatedAt string   `json:"created_at"`
 	UpdatedAt string   `json:"updated_at"`
+	// CoverAssetID is filled by the list endpoint for the inbox photo card.
+	CoverAssetID string `json:"cover_asset_id,omitempty"`
 }
 
 const ideaCols = `id, owner_id, title, body, status, favorite, archived, created_at, updated_at`
@@ -222,6 +224,29 @@ func (s *Store) ListIdeas(ctx context.Context, f ListFilter) ([]Idea, error) {
 	return out, nil
 }
 
+// IdeaCovers maps every idea with a visible image to its first one, for the
+// photo cards of the inbox. Red images never become a cover.
+func (s *Store) IdeaCovers(ctx context.Context, ownerID string) (map[string]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT idea_id, id FROM (
+			SELECT idea_id, id, ROW_NUMBER() OVER (PARTITION BY idea_id ORDER BY created_at, id) AS rn
+			FROM assets WHERE owner_id = ? AND kind = 'image' AND red = 0
+		) WHERE rn = 1`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var ideaID, assetID string
+		if err := rows.Scan(&ideaID, &assetID); err != nil {
+			return nil, err
+		}
+		out[ideaID] = assetID
+	}
+	return out, rows.Err()
+}
+
 // ftsQuery quotes every term so user input cannot inject FTS5 syntax.
 func ftsQuery(q string) string {
 	terms := strings.Fields(q)
@@ -307,7 +332,7 @@ func (s *Store) SetTags(ctx context.Context, ownerID, ideaID string, names []str
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO idea_tags (idea_id, tag_id) SELECT ?, id FROM tags WHERE owner_id = ? AND name = ?`,
+			INSERT OR IGNORE INTO idea_tags (idea_id, tag_id) SELECT ?, id FROM tags WHERE owner_id = ? AND name = ?`,
 			ideaID, ownerID, name); err != nil {
 			return err
 		}
@@ -418,22 +443,33 @@ func (s *Store) Grants(ctx context.Context, ownerID, ideaID string) ([]map[strin
 	return out, rows.Err()
 }
 
-// IdeaSharedAssets lists assets visible to a reader: only images that are not
+// SharedAsset is the minimal asset view of a granted reader: no original file
+// name, no content hash and no stored path. Preview bytes come from the
+// separate, access-checked preview endpoint.
+type SharedAsset struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Mime      string `json:"mime"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	Yellow    bool   `json:"yellow"`
+	CreatedAt string `json:"created_at"`
+}
+
+// SharedAssets lists assets visible to a reader: only images that are not
 // red and belong to the granted idea.
-func (s *Store) SharedAssets(ctx context.Context, ideaID string) ([]Asset, error) {
+func (s *Store) SharedAssets(ctx context.Context, ideaID string) ([]SharedAsset, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT a.id, a.owner_id, a.idea_id, a.kind, a.original_name, a.stored_name, a.mime, a.bytes,
-		       a.width, a.height, a.sha256, a.red, a.yellow, a.created_at
-		FROM assets a WHERE a.idea_id = ? AND a.red = 0 ORDER BY a.created_at`, ideaID)
+		SELECT id, kind, mime, width, height, yellow, created_at
+		FROM assets WHERE idea_id = ? AND kind = 'image' AND red = 0 ORDER BY created_at`, ideaID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Asset{}
+	out := []SharedAsset{}
 	for rows.Next() {
-		var a Asset
-		if err := rows.Scan(&a.ID, &a.OwnerID, &a.IdeaID, &a.Kind, &a.OriginalName, &a.StoredName, &a.Mime,
-			&a.Bytes, &a.Width, &a.Height, &a.Sha256, &a.Red, &a.Yellow, &a.CreatedAt); err != nil {
+		var a SharedAsset
+		if err := rows.Scan(&a.ID, &a.Kind, &a.Mime, &a.Width, &a.Height, &a.Yellow, &a.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

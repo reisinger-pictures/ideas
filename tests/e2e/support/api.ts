@@ -72,7 +72,12 @@ export async function me(request: APIRequestContext): Promise<{ body: Me; csrf: 
   expect(res, 'GET /api/me requires a session').toBeOK();
   const body = (await res.json()) as Me;
   const header = res.headers()['x-csrf-token'];
-  const fromBody = typeof body.csrf_token === 'string' ? body.csrf_token : '';
+  const fromBody =
+    typeof body.csrf === 'string'
+      ? body.csrf
+      : typeof body.csrf_token === 'string'
+        ? body.csrf_token
+        : '';
   return { body, csrf: header ?? fromBody };
 }
 
@@ -171,7 +176,9 @@ export async function createBoard(request: APIRequestContext, title: string): Pr
   const { csrf } = await me(request);
   const res = await request.post(routes.boards, { headers: csrfHeader(csrf), data: { title } });
   expect(res, 'POST /api/boards').toBeOK();
-  return (await res.json()) as Json;
+  const raw = (await res.json()) as Json;
+  // The API wraps the board in an envelope; callers expect the board itself.
+  return (raw.board ?? raw) as Json;
 }
 
 /** Replace the sections and blocks of a board (same shape as the store). */

@@ -6,7 +6,10 @@
 // outlives the page and every tab. API answers, media bytes, private pages and shared
 // moodboards therefore stay network-only, and navigations are never written to a cache.
 
-const VERSION = 'ideas-shell-v1';
+// Bumped by the image build: the Dockerfile replaces __BUILD_ID__ with a hash
+// of the wasm bundle, so a new build installs a fresh shell cache instead of
+// serving the old one from cache-first.
+const VERSION = 'ideas-shell-__BUILD_ID__';
 const SHELL_CACHE = `${VERSION}-shell`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 
@@ -20,6 +23,8 @@ const SHELL = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './loader.js',
+  './boot.js',
+  './register-sw.js',
   './app.js',
   './app_bg.wasm',
   './app-webgl.js',

@@ -52,6 +52,14 @@ func (s *Server) listIdeas(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
+	covers, err := s.store.IdeaCovers(r.Context(), user.ID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	for i := range ideas {
+		ideas[i].CoverAssetID = covers[ideas[i].ID]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ideas": ideas})
 }
 
@@ -104,7 +112,7 @@ func (s *Server) createIdea(w http.ResponseWriter, r *http.Request) {
 type ideaDetail struct {
 	Idea        store.Idea                   `json:"idea"`
 	Role        string                       `json:"role"`
-	Assets      []store.Asset                `json:"assets"`
+	Assets      any                          `json:"assets"`
 	Sources     []map[string]string          `json:"sources,omitempty"`
 	Comments    map[string]map[string]string `json:"comments,omitempty"`
 	AIResults   []map[string]any             `json:"ai_results,omitempty"`

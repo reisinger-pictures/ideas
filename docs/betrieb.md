@@ -49,8 +49,7 @@ IDEAS_ALLOWED_EMAILS=fotografin@example.org
 
 Ideas prüft zusätzlich zur Authentik-Anmeldung eine eigene Allowlist. Ist keine Allowlist
 gesetzt, wird jede Anmeldung abgewiesen – der Start bricht deshalb nicht ab, aber niemand kommt
-hinein. (Der Kommentar in `.env.example` sagt derzeit „leer = keine Einschränkung“; das
-widerspricht dem Code und ist eine offene Frage.)
+hinein (`.env.example` sagt dasselbe).
 
 ## Installation
 
@@ -83,8 +82,9 @@ docker compose --profile test down -v     # Testdaten verwerfen
 ```
 
 Im Testmodus erscheinen Test-Identitäten (POST mit `name` und `email`), die nur von Loopback
-oder privaten Container-Adressen akzeptiert werden. Der Testdienst ist ausschließlich an
-`127.0.0.1` gebunden. `IDEAS_TEST_MODE` ist kein Produktivmodus.
+akzeptiert werden; private Container-Adressen nur mit `IDEAS_TEST_ALLOW_PRIVATE=1`, das allein
+das Testprofil setzt. Der Testdienst ist ausschließlich an `127.0.0.1` gebunden.
+`IDEAS_TEST_MODE` ist kein Produktivmodus.
 
 ## Datenablage
 

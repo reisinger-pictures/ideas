@@ -152,21 +152,30 @@ func TestOriginAllowed(t *testing.T) {
 	cfg.PublicURL = "https://ideas.example.test"
 	m := &Manager{cfg: cfg}
 	cases := []struct {
-		origin string
-		want   bool
+		origin   string
+		secFetch string
+		want     bool
 	}{
-		{"", true},
-		{"https://ideas.example.test", true},
-		{"https://evil.example.test", false},
-		{"not a url", false},
+		{"", "", true},
+		{"https://ideas.example.test", "", true},
+		{"https://evil.example.test", "", false},
+		{"not a url", "", false},
+		// no-referrer documents send a null Origin; Fetch metadata decides.
+		{"null", "same-origin", true},
+		{"null", "none", true},
+		{"null", "cross-site", false},
+		{"null", "", false},
 	}
 	for _, c := range cases {
 		req := httptest.NewRequest(http.MethodPost, "/api/ideas", nil)
 		if c.origin != "" {
 			req.Header.Set("Origin", c.origin)
 		}
+		if c.secFetch != "" {
+			req.Header.Set("Sec-Fetch-Site", c.secFetch)
+		}
 		if got := m.OriginAllowed(req); got != c.want {
-			t.Errorf("OriginAllowed(%q) = %v, want %v", c.origin, got, c.want)
+			t.Errorf("OriginAllowed(%q, %q) = %v, want %v", c.origin, c.secFetch, got, c.want)
 		}
 	}
 }

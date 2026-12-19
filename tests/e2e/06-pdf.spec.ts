@@ -34,7 +34,10 @@ test.describe.serial('PDF-Export', () => {
       },
     ]);
     const publication = await publishBoard(page.request, String(board.id));
-    expect(publication.token, 'publish exposes a share token').toBeTruthy();
+    expect(
+      publication.token,
+      `publish exposes a share token: ${JSON.stringify(publication.raw)}`,
+    ).toBeTruthy();
 
     // No cookies: the PDF is a public part of the guest page.
     const pdf = await downloadPublicationPdf(request, publication.token);

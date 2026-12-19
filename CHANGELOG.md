@@ -26,39 +26,33 @@ Code und Tests englisch.
 - Eingebettete, transaktionale Migrationen und Abfragen für Ideen, Assets, Boards, Jobs,
   Sessions und Benutzer.
 - Konfigurationspaket für alle `IDEAS_*`-Variablen mit Startvalidierung.
-- OIDC-Anmeldung (Authorization Code mit PKCE, State, Nonce), Allowlist, serverseitige
-  Sitzungen, CSRF-Schutz, Logout und ein ausschließlich auf Loopback/private Adressen
-  begrenzter Test-Login.
+- OIDC-Anmeldung (Authorization Code mit PKCE, State, Nonce), Allowlist inklusive
+  `email_verified`-Prüfung, serverseitige Sitzungen, CSRF-Schutz, Logout und ein auf Loopback
+  begrenzter Test-Login (private Container-Adressen nur mit explizitem Opt-in).
 - Medienimport mit Inhaltsprüfung, Größen- und Pixelgrenzen, EXIF-Orientierung, bereinigten
   JPEG-Vorschauen sowie Erkennung der Rot-/Gelb-Marker aus Dateiname und XMP-Label.
-- Erste Rune-Inbox (Rust/WASM): Texterfassung, lokale Kartenliste, Neu/Gesehen, leerer Zustand
-  und ein nativer Headless-Test; Rune gepinnt auf
+- Rune-PWA (Rust/WASM, CPU-Fallback für Browser ohne WebGPU): Inbox mit Fotokarten,
+  Texterfassung, Filter/Suche, Ideendetail mit Kommentaren und Bildnotizen, Moodboards,
+  Freigeben/Widerrufen und PDF; nativ headless getestet, Rune gepinnt auf
   `594fa750d1bba3fdd0071c08f6d51f43c3ac8901`.
+- Go-API mit eigentümergebundenen Endpunkten, Leserechten, Linkimport (SSRF-sicher), Diktat-
+  Haken, KI-Adapter, unveränderlichen Veröffentlichungen mit widerrufbaren Gastseiten und
+  PDF-Erzeugung.
 - Web-Shell mit deutschem PWA-Manifest, Share Target (`/share`), Service Worker (nur öffentliche
-  App-Shell im Cache), Offline-Seite und generierten Icons.
+  App-Shell im Cache, Build-ID für Updates), Offline-Seite und generierten Icons.
 - `compose.yaml` mit App- und Testprofil, Healthcheck (`/healthz`), persistentem Volume,
   mehrstufigem Dockerfile und `.env.example`.
-- Playwright-Gerüst unter `tests/e2e`.
+- Playwright-Suite unter `tests/e2e` (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF,
+  No-GPU-Pfad).
 
 **Für v0.1.0 vorgesehen (in Umsetzung)**
 
-- Ausbau der Rune-PWA zur produktiven Inbox mit Fotokarten, Serveranbindung, Touch-Scroll und
-  Dateiauswahl.
-- Erfassung per Android-Share-Target sowie Einfügen/Ablegen am Desktop, offline gepufferte
-  Entwürfe und Synchronisation beim nächsten Öffnen.
-- Ideenarchiv mit Status, Karten- und Listenansicht, Volltextsuche, Filtern, Tags, Favoriten und
-  Archiv.
-- Linkimport mit Bildkandidaten und SSRF-Schutz.
-- Diktat mit lokaler Transkription und bildbezogenen Notizen (Übernehmen, Ändern, Vermeiden).
-- KI-Unterstützung für Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen
-  OpenAI-kompatiblen Adapter – optional und revisionsgebunden.
-- Automatische Moodboards in Rune mit drei Vorlagen.
-- Interne Leserechte an benannte SSO-Konten, widerrufbar.
-- Veröffentlichungen als unveränderliche Snapshots mit widerrufbarem Link, Ablauf und optionalem
-  Passwort sowie serverseitig gerenderten Gastseiten.
-- PDF-Export aus dem freigegebenen Stand.
-- Ende-zu-Ende-Tests, Messungen zu Speicher und Laufzeit sowie die vollständige
-  Betriebsdokumentation.
+- Erfassung per Einfügen/Ablegen am Desktop, offline gepufferte Entwürfe und
+  Synchronisation beim nächsten Öffnen.
+- Diktat-Bedienung mit lokaler Transkription und KI-Bedienung im Frontend.
+- Automatische Moodboards mit den drei Vorlagen.
+- Ende-zu-Ende-Tests in CI, Messungen zu Speicher und Laufzeit, Backup/Restore und die
+  vollständige Betriebsdokumentation.
 
 ### Changed
 
@@ -75,14 +69,21 @@ Code und Tests englisch.
   gültiger Login eines nicht allowlisteten Kontos erzeugt keine Sitzung.
 - Cookies `HttpOnly` und `SameSite=Lax`, `Secure` bei HTTPS; CSRF-Token für schreibende
   Anfragen und zusätzliche Origin-Prüfung.
-- Produktivstart ohne SSO-Konfiguration bricht mit Feldnamen ab; der Testmodus ist auf
-  Loopback/private Adressen begrenzt und nicht für den Produktivbetrieb gedacht.
+- Produktivstart ohne SSO-Konfiguration bricht mit Feldnamen ab; außerhalb des Testmodus
+  muss `IDEAS_PUBLIC_URL` ein echter öffentlicher Origin sein. Der Testmodus ist auf Loopback
+  begrenzt (private Adressen nur mit explizitem Opt-in) und nicht für den Produktivbetrieb
+  gedacht.
 - Uploads werden am tatsächlichen Inhalt geprüft und begrenzt; Vorschauen werden ohne
   Originalmetadaten neu erzeugt, Rot/Gelb wird davor gelesen.
 - Private Objekte tragen `owner_id`; die Abfragen filtern darauf. Interne Leserechte sind
-  explizit und widerrufbar, Personenvermerke gewähren keinen Zugriff. Die vollständige
-  Durchsetzung in allen Endpunkten wird in I16 geprüft.
-- Veröffentlichungen speichern nur den Hash des Share-Tokens; Secrets erscheinen nicht in Logs.
+  explizit, widerrufbar und liefern nur eine minimale Bildansicht ohne Originalnamen oder
+  Hashes; Personenvermerke gewähren keinen Zugriff.
+- Veröffentlichungen speichern nur den Hash des Share-Tokens, sind unveränderliche Snapshots
+  (Löschen eines Assets entfernt den veröffentlichten Stand nicht) und prüfen Rot bei jeder
+  Gastseite, jedem Medium, jedem PDF und beim Eigentümer-Export erneut. Share-Tokens werden in
+  Logs redigiert; API-Antworten sind `no-store`.
+- Passwortgeschützte Gastseiten begrenzen Rateversuche; Formulare mit `Origin: null` (durch
+  `Referrer-Policy: no-referrer`) werden über `Sec-Fetch-Site` statt über den fehlenden Origin
+  geprüft.
 - Tests und Dokumentation verwenden ausschließlich synthetische Daten.
-- Noch geplant: zentrale Durchsetzung der Rot/Gelb-Regeln in allen Ausgabepfaden, SSRF-Schutz
-  beim Linkimport, Race-Prüfung bei Veröffentlichungen und die Datenschutz-Regression in I16.
+- Noch geplant: Backup/Restore (I17) und die abschließende Datenschutz-Regression in I16.

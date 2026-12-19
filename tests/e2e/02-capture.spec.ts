@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
-import { createIdea, listIdeas, testLogin, uniqueMarker, uniqueUser } from './support/api';
+import { createIdea, idOf, listIdeas, testLogin, uniqueMarker, uniqueUser } from './support/api';
 import { ensureFixtures, fixtures } from './support/fixtures';
 import { gotoApp, mirror, tryCaptureViaUi } from './support/ui';
 
@@ -26,7 +26,7 @@ test.describe.serial('Erfassen', () => {
         // The capture sheet is not mirrored yet: the API is the same contract
         // the UI uses, so the rest of the test stays meaningful.
         const idea = await createIdea(page.request, { title: marker, body });
-        ideaId = String(idea.id);
+        ideaId = idOf(idea);
       }
     });
 

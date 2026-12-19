@@ -41,16 +41,16 @@ func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 		return Job{}, err
 	}
 	if dedupeKey != "" {
-		return s.jobByDedupe(ctx, dedupeKey)
+		return s.jobByDedupe(ctx, ownerID, dedupeKey)
 	}
 	return s.Job(ctx, ownerID, id)
 }
 
-func (s *Store) jobByDedupe(ctx context.Context, key string) (Job, error) {
+func (s *Store) jobByDedupe(ctx context.Context, ownerID, key string) (Job, error) {
 	return scanJob(s.DB.QueryRowContext(ctx, `
 		SELECT id, owner_id, kind, payload, status, attempts, max_attempts, run_after,
 		       COALESCE(lease_until, ''), last_error, created_at, updated_at
-		FROM jobs WHERE dedupe_key = ?`, key))
+		FROM jobs WHERE dedupe_key = ? AND owner_id = ?`, key, ownerID))
 }
 
 func (s *Store) Job(ctx context.Context, ownerID, id string) (Job, error) {
@@ -75,13 +75,21 @@ func scanJob(row scanner) (Job, error) {
 func (s *Store) ClaimJob(ctx context.Context, lease time.Duration) (Job, error) {
 	now := time.Now().UTC()
 	leaseUntil := now.Add(lease)
+	// A job whose process died repeatedly ends as failed instead of being
+	// reclaimed forever.
+	if _, err := s.DB.ExecContext(ctx, `
+		UPDATE jobs SET status = 'failed', last_error = 'lease expired after max attempts', updated_at = ?
+		WHERE status = 'running' AND lease_until < ? AND attempts >= max_attempts`,
+		Now(), Now()); err != nil {
+		return Job{}, err
+	}
 	row := s.DB.QueryRowContext(ctx, `
 		UPDATE jobs
 		SET status = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ?
 		WHERE id = (
 			SELECT id FROM jobs
 			WHERE (status = 'pending' AND run_after <= ?)
-			   OR (status = 'running' AND lease_until < ?)
+			   OR (status = 'running' AND lease_until < ? AND attempts < max_attempts)
 			ORDER BY run_after LIMIT 1
 		)
 		RETURNING id, owner_id, kind, payload, status, attempts, max_attempts, run_after,

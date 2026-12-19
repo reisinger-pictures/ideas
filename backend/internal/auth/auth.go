@@ -206,11 +206,18 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	var claims struct {
 		Email             string `json:"email"`
+		EmailVerified     *bool  `json:"email_verified"`
 		PreferredUsername string `json:"preferred_username"`
 		Name              string `json:"name"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		http.Error(w, "invalid claims", http.StatusUnauthorized)
+		return
+	}
+	// The allowlist matches an address; it must be one the IdP verified. A
+	// missing claim is accepted (many providers omit it), an explicit false is not.
+	if claims.EmailVerified != nil && !*claims.EmailVerified {
+		http.Error(w, "email not verified", http.StatusForbidden)
 		return
 	}
 	name := claims.Name
@@ -285,16 +292,19 @@ func (m *Manager) TestLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// localRequest reports loopback or a private container network address: the
-// test profile is published on 127.0.0.1 only, so inside the container the
-// caller is the docker bridge.
+// localRequest reports loopback, and in the compose test profile also a
+// private container address. The test profile is published on 127.0.0.1 only;
+// a production start never widens it.
 func (m *Manager) localRequest(r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return false
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || (m.cfg.TestAllowPrivate && ip.IsPrivate())
 }
 
 func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, u User) error {
@@ -393,6 +403,17 @@ func (m *Manager) OriginAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true // non-browser client or same-origin form
+	}
+	if origin == "null" {
+		// Documents with `Referrer-Policy: no-referrer` (our guest pages and
+		// the app shell) serialize a form POST's Origin as null. Fetch
+		// metadata still tells same-origin/none from cross-site reliably.
+		switch r.Header.Get("Sec-Fetch-Site") {
+		case "same-origin", "none":
+			return true
+		default:
+			return false
+		}
 	}
 	u, err := url.Parse(origin)
 	if err != nil {

@@ -341,10 +341,24 @@ func TestCrossAccountDenial(t *testing.T) {
 	if detail["role"] != "reader" {
 		t.Fatalf("granted role = %v", detail["role"])
 	}
+	// The reader view is minimal: no original file name and no content hash.
+	shared, _ := detail["assets"].([]any)
+	if len(shared) != 1 {
+		t.Fatalf("reader assets = %v", detail["assets"])
+	}
+	for _, hidden := range []string{"original_name", "sha256", "stored_name", "owner_id"} {
+		if _, ok := shared[0].(map[string]any)[hidden]; ok {
+			t.Fatalf("reader asset leaks %q: %+v", hidden, shared[0])
+		}
+	}
 	for _, forbidden := range []string{"grants", "person_links", "comments", "sources", "ai_results"} {
 		if _, ok := detail[forbidden]; ok {
 			t.Fatalf("reader must not see %q: %+v", forbidden, detail)
 		}
+	}
+	// The grant covers previews of the idea's assets.
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("granted reader preview = %d", resp.StatusCode)
 	}
 	resp = a.jsonRequest(bob, http.MethodPatch, "/api/ideas/"+ideaID, map[string]string{"title": "x"})
 	if resp.StatusCode != http.StatusNotFound {
@@ -360,6 +374,9 @@ func TestCrossAccountDenial(t *testing.T) {
 	resp.Body.Close()
 	if resp := a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("revoked grant still readable: %d", resp.StatusCode)
+	}
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked grant still serves previews: %d", resp.StatusCode)
 	}
 }
 
@@ -478,6 +495,32 @@ func TestPublicationPasswordFlow(t *testing.T) {
 	}
 }
 
+func TestPublicationPasswordAttemptsAreLimited(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Grenzen")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	token := a.publishBoard(alice, ideaID, assetID, "geheim")["token"].(string)
+
+	guest := a.newClient()
+	wrong := strings.NewReader(url.Values{"password": {"falsch"}}.Encode())
+	for i := 0; i < 10; i++ {
+		resp := a.do(guest, http.MethodPost, "/p/"+token+"/unlock", wrong, nil, "application/x-www-form-urlencoded")
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d = %d", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	resp := a.do(guest, http.MethodPost, "/p/"+token+"/unlock",
+		strings.NewReader(url.Values{"password": {"geheim"}}.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("attempt after the limit = %d, want 429", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
 func TestRedBlockAfterPublish(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")
@@ -532,8 +575,51 @@ func TestShareTargetRedirect(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("share target = %d", resp.StatusCode)
 	}
-	if loc := resp.Header.Get("Location"); loc != "/?share=pending" {
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, "/share/resume/") {
 		t.Fatalf("share target location = %q", loc)
 	}
 	resp.Body.Close()
+}
+
+func TestShareTargetStashRoundTrip(t *testing.T) {
+	a := newTestApp(t)
+	c := a.newClient()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("title", "Geteilt")
+	_ = mw.WriteField("text", "Ein Text")
+	part, err := mw.CreateFormFile("media", "notiz.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("hallo"))
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp := a.do(c, http.MethodPost, "/share", &buf, nil, mw.FormDataContentType())
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share target = %d", resp.StatusCode)
+	}
+	id := strings.TrimPrefix(resp.Header.Get("Location"), "/share/resume/")
+	resp.Body.Close()
+	if id == "" || id == resp.Header.Get("Location") {
+		t.Fatalf("share target has no stash id: %q", resp.Header.Get("Location"))
+	}
+
+	resp = a.do(c, http.MethodGet, "/share/pending/"+id+"/meta", nil, nil, "")
+	meta := decode(t, resp)
+	if meta["title"] != "Geteilt" || meta["text"] != "Ein Text" {
+		t.Fatalf("stash meta = %+v", meta)
+	}
+	resp = a.do(c, http.MethodGet, "/share/pending/"+id+"/files/0", nil, nil, "")
+	if resp.StatusCode != http.StatusOK || body(t, resp) != "hallo" {
+		t.Fatalf("stash file = %d", resp.StatusCode)
+	}
+	if resp := a.do(c, http.MethodDelete, "/share/pending/"+id, nil, nil, ""); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("stash delete = %d", resp.StatusCode)
+	}
+	if resp := a.do(c, http.MethodGet, "/share/pending/"+id+"/meta", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("deleted stash = %d", resp.StatusCode)
+	}
 }

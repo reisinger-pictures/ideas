@@ -113,6 +113,8 @@ pub fn classify(status: u16, body: &str) -> Result<String, ApiError> {
 }
 
 /// Typed JSON parse for API answers: any parse failure is a protocol error.
+// The native build has no transport and never calls it; the wasm module does.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn parse<T: FromJson>(body: &str) -> Result<T, ApiError> {
     parse_json(body).map_err(|_| ApiError::Parse)
 }
@@ -184,12 +186,13 @@ mod web {
     use wasm_bindgen_futures::JsFuture;
 
     use super::{
-        ApiError, CaptureOutcome, CaptureSubmission, IdeaPatch, ShareOutcome, State, classify, parse,
+        ApiError, CaptureOutcome, CaptureSubmission, IdeaPatch, ShareOutcome, State, classify,
+        parse,
     };
     use crate::bridge;
     use crate::models::{
-        AssetComment, Board, FromJson, Idea, IdeaDetail, Me, PendingShare, Published, entry, object,
-        to_json,
+        AssetComment, Board, FromJson, Idea, IdeaDetail, Me, PendingShare, Published, entry,
+        object, to_json,
     };
     use rune::rune_json::Value;
 

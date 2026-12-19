@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"html/template"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -99,6 +100,62 @@ func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, s.publicTmpl, http.StatusOK, view)
 }
 
+// Password guessing against a guest link is bounded per publication and
+// client address: 10 tries per 15 minutes, then a short lockout. The counters
+// live in memory; a restart clears them, which is fine for a soft limit.
+const (
+	unlockLimit  = 10
+	unlockWindow = 15 * time.Minute
+)
+
+type unlockBucket struct {
+	count int
+	reset time.Time
+}
+
+func clientHost(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// allowUnlock counts one attempt and reports whether it may run bcrypt.
+func (s *Server) allowUnlock(publicationID, host string) bool {
+	key := publicationID + "|" + host
+	now := time.Now()
+	s.unlockMu.Lock()
+	defer s.unlockMu.Unlock()
+	if s.unlockAttempts == nil {
+		s.unlockAttempts = map[string]unlockBucket{}
+	}
+	b := s.unlockAttempts[key]
+	if now.After(b.reset) {
+		b = unlockBucket{reset: now.Add(unlockWindow)}
+	}
+	if b.count >= unlockLimit {
+		s.unlockAttempts[key] = b
+		return false
+	}
+	b.count++
+	s.unlockAttempts[key] = b
+	if len(s.unlockAttempts) > 4096 {
+		for k, v := range s.unlockAttempts {
+			if now.After(v.reset) {
+				delete(s.unlockAttempts, k)
+			}
+		}
+	}
+	return true
+}
+
+func (s *Server) resetUnlock(publicationID, host string) {
+	s.unlockMu.Lock()
+	delete(s.unlockAttempts, publicationID+"|"+host)
+	s.unlockMu.Unlock()
+}
+
 func (s *Server) publicUnlock(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -115,10 +172,16 @@ func (s *Server) publicUnlock(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/p/"+token, http.StatusSeeOther)
 		return
 	}
+	host := clientHost(r)
+	if !s.allowUnlock(p.ID, host) {
+		s.render(w, s.unlockTmpl, http.StatusTooManyRequests, unlockView{Token: token, Error: "Zu viele Versuche. Bitte später erneut versuchen."})
+		return
+	}
 	if bcrypt.CompareHashAndPassword([]byte(p.PasswordHash), []byte(r.PostFormValue("password"))) != nil {
 		s.render(w, s.unlockTmpl, http.StatusUnauthorized, unlockView{Token: token, Error: "Das Passwort ist nicht korrekt."})
 		return
 	}
+	s.resetUnlock(p.ID, host)
 	if err := s.setUnlocked(w, p.ID); err != nil {
 		s.internal(w, r, err)
 		return
@@ -199,13 +262,7 @@ func (s *Server) publicPDF(w http.ResponseWriter, r *http.Request) {
 	writePDF(w, data)
 }
 
-// shareTarget is the PWA share-target fallback: the shared payload lands in
-// the app as a pending capture.
-func (s *Server) shareTarget(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	_ = r.ParseForm()
-	http.Redirect(w, r, "/?share=pending", http.StatusSeeOther)
-}
+// shareTarget lives in share.go: it stashes the payload for the resume page.
 
 func (s *Server) render(w http.ResponseWriter, tmpl *template.Template, status int, data any) {
 	if tmpl == nil {

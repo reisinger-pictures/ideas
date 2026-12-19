@@ -14,7 +14,7 @@ test.describe.serial('Anmeldung', () => {
       await gotoApp(page);
       // The inbox is the Rune canvas; the mirror is its readable DOM.
       await expect(page.locator('canvas[data-rune-canvas]')).toBeVisible();
-      expect((await me(page.request)).body.email).toBe(first.email);
+      expect((await me(page.request)).body.user.email).toBe(first.email);
     });
 
     await test.step('zweites Konto anmelden', async () => {
@@ -22,7 +22,7 @@ test.describe.serial('Anmeldung', () => {
       await testLogin(page.request, second);
       await page.reload();
       await expect(page.locator('canvas[data-rune-canvas]')).toBeVisible();
-      expect((await me(page.request)).body.email).toBe(second.email);
+      expect((await me(page.request)).body.user.email).toBe(second.email);
     });
 
     await test.step('abmelden', async () => {

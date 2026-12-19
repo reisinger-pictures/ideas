@@ -18,6 +18,9 @@ type errorResponse struct {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	// Authenticated API answers carry email, CSRF token and idea text: never
+	// let a shared cache keep them.
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -33,7 +36,7 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 // internal logs the real error and answers with a generic message so SQL,
 // paths and internal details never reach the client.
 func (s *Server) internal(w http.ResponseWriter, r *http.Request, err error) {
-	s.logger.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	s.logger.Error("request failed", "method", r.Method, "path", redactedPath(r.URL.Path), "err", err)
 	s.fail(w, r, http.StatusInternalServerError, "internal", "internal error")
 }
 

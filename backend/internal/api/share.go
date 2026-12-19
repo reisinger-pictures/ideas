@@ -1,0 +1,257 @@
+package api
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"time"
+)
+
+// The share-target fallback for browsers where the service worker is not yet
+// controlling the page. The payload is stashed server-side under an
+// unguessable id, and a small same-origin page moves it into the same
+// IndexedDB queue the service worker uses. Stashes expire after an hour.
+const (
+	shareStashLimit = 20 << 20
+	shareStashTTL   = time.Hour
+	maxShareFiles   = 10
+)
+
+var shareIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+type shareMeta struct {
+	Title string      `json:"title"`
+	Text  string      `json:"text"`
+	URL   string      `json:"url"`
+	Files []shareFile `json:"files"`
+}
+
+type shareFile struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Size int64  `json:"size"`
+}
+
+func (s *Server) shareDir(id string) string {
+	return filepath.Join(s.cfg.DataDir, "pending", id)
+}
+
+// cleanupPending removes stashes nobody picked up. It runs at startup and
+// whenever a new share arrives.
+func (s *Server) cleanupPending() {
+	root := filepath.Join(s.cfg.DataDir, "pending")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("pending share cleanup", "err", err)
+		}
+		return
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < shareStashTTL {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+			s.logger.Warn("pending share cleanup", "id", e.Name(), "err", err)
+		}
+	}
+}
+
+// shareTarget is the PWA share-target fallback: the payload is parked for the
+// resume page instead of being dropped.
+func (s *Server) shareTarget(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, shareStashLimit+(1<<20))
+	err := r.ParseMultipartForm(4 << 20)
+	// Text-only shares arrive as a plain form; their values are already parsed.
+	if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.fail(w, r, http.StatusRequestEntityTooLarge, "too_large", "shared content too large")
+			return
+		}
+		s.fail(w, r, http.StatusBadRequest, "invalid_multipart", "expected a multipart share form")
+		return
+	}
+	files := []*multipart.FileHeader(nil)
+	if r.MultipartForm != nil {
+		files = r.MultipartForm.File["media"]
+	}
+	if len(files) > maxShareFiles {
+		s.fail(w, r, http.StatusBadRequest, "too_many_files", "too many shared files")
+		return
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	id := base64.RawURLEncoding.EncodeToString(raw)
+	dir := s.shareDir(id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	meta := shareMeta{
+		Title: r.FormValue("title"),
+		Text:  r.FormValue("text"),
+		URL:   r.FormValue("url"),
+	}
+	for i, header := range files {
+		src, err := header.Open()
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			s.internal(w, r, err)
+			return
+		}
+		dst, err := os.OpenFile(filepath.Join(dir, strconv.Itoa(i)), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err != nil {
+			src.Close()
+			_ = os.RemoveAll(dir)
+			s.internal(w, r, err)
+			return
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(src, shareStashLimit))
+		src.Close()
+		closeErr := dst.Close()
+		if copyErr != nil || closeErr != nil {
+			_ = os.RemoveAll(dir)
+			s.internal(w, r, errors.Join(copyErr, closeErr))
+			return
+		}
+		meta.Files = append(meta.Files, shareFile{
+			Name: filepath.Base(header.Filename),
+			Type: header.Header.Get("Content-Type"),
+			Size: n,
+		})
+	}
+	metaRaw, err := json.Marshal(meta)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		s.internal(w, r, err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), metaRaw, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		s.internal(w, r, err)
+		return
+	}
+	s.cleanupPending()
+	http.Redirect(w, r, "/share/resume/"+id, http.StatusSeeOther)
+}
+
+// shareResume is the same-origin page that imports a stash into IndexedDB.
+// It is static HTML; the id comes from the URL and is read by the script.
+func (s *Server) shareResume(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, shareResumeHTML)
+}
+
+func (s *Server) sharePendingMeta(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !shareIDPattern.MatchString(id) {
+		s.notFound(w, r)
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(s.shareDir(id), "meta.json"))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) sharePendingFile(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if !shareIDPattern.MatchString(id) || err != nil || index < 0 || index >= maxShareFiles {
+		s.notFound(w, r)
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(s.shareDir(id), "meta.json"))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	var meta shareMeta
+	if err := json.Unmarshal(raw, &meta); err != nil || index >= len(meta.Files) {
+		s.notFound(w, r)
+		return
+	}
+	f, err := os.Open(filepath.Join(s.shareDir(id), strconv.Itoa(index)))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	file := meta.Files[index]
+	contentType := "application/octet-stream"
+	if parsed, _, err := mime.ParseMediaType(file.Type); err == nil && parsed != "" {
+		contentType = parsed
+	}
+	// The name is client-supplied: only the sanitized media type form is used.
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": file.Name}))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, file.Name, info.ModTime(), f)
+}
+
+func (s *Server) sharePendingDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !shareIDPattern.MatchString(id) {
+		s.notFound(w, r)
+		return
+	}
+	// The id is the capability; deleting an unknown stash is not an error.
+	if err := os.RemoveAll(s.shareDir(id)); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+const shareResumeHTML = `<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Geteilte Inhalte übernehmen – Ideas</title>
+<style>
+html,body{margin:0;height:100%;background:#14161a;color:#f2f3f5;font:14px/1.4 system-ui,sans-serif}
+main{display:grid;place-items:center;height:100%;padding:16px;box-sizing:border-box;text-align:center}
+p{max-width:32em}
+a{color:#8ab4ff}
+</style>
+</head>
+<body>
+<main>
+<div>
+<h1>Geteilte Inhalte</h1>
+<p id="status" role="status" aria-live="polite">Inhalte werden übernommen …</p>
+<p><a href="/">Zur App</a></p>
+</div>
+</main>
+<script src="/share-resume.js"></script>
+</body>
+</html>
+`
