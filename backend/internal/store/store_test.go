@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -32,15 +35,91 @@ func testUser(t *testing.T, st *Store, email string) UserRecord {
 
 func TestMigrationsCreateSchema(t *testing.T) {
 	st := openTest(t)
-	var n int
-	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil {
+
+	// Every embedded migration is applied exactly once.
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+	var applied int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
 		t.Fatalf("migration table: %v", err)
 	}
-	if n < 2 {
-		t.Fatalf("expected at least two applied migrations, got %d", n)
+	if applied != len(entries) {
+		t.Fatalf("applied migrations = %d, want %d", applied, len(entries))
 	}
-	if _, err := filepath.Abs(st.DataDir); err != nil {
-		t.Fatalf("data dir: %v", err)
+
+	// WAL is a connection property, not a table of the schema.
+	var journal string
+	if err := st.DB.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
+		t.Fatalf("journal mode: %v", err)
+	}
+	if journal != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journal)
+	}
+
+	// The logical table set is exact; FTS5 keeps its own shadow tables,
+	// which the prefix filter drops.
+	want := []string{
+		"ai_results", "assets", "blocks", "boards", "idea_assets", "idea_grants",
+		"idea_revisions", "idea_search", "idea_tags", "ideas", "jobs",
+		"person_links", "publication_assets", "publications", "schema_migrations",
+		"sections", "selections", "sessions", "share_links", "sources", "tags", "users",
+	}
+	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	defer rows.Close()
+	got := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table: %v", err)
+		}
+		if strings.HasPrefix(name, "idea_search_") {
+			continue // FTS5 shadow tables of the virtual index
+		}
+		got = append(got, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("tables = %v, want %v", got, want)
+	}
+
+	// Foreign keys are enforced: an idea without its owner is rejected.
+	if _, err := st.DB.Exec(`
+		INSERT INTO ideas (id, owner_id, title, body, status, favorite, archived, client_id, created_at, updated_at)
+		VALUES ('idea_orphan', 'user_missing', '', '', 'inbox', 0, 0, '', ?, ?)`, Now(), Now()); err == nil {
+		t.Fatal("a foreign key violation was accepted")
+	}
+	var orphans int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ideas WHERE id = 'idea_orphan'`).Scan(&orphans); err != nil {
+		t.Fatalf("count orphans: %v", err)
+	}
+	if orphans != 0 {
+		t.Fatalf("rejected row was stored anyway")
+	}
+
+	// The FTS5 index actually matches.
+	ctx := context.Background()
+	u := testUser(t, st, "fts@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Foto am Strand", "Wellen und Licht", "")
+	if err != nil {
+		t.Fatalf("create idea: %v", err)
+	}
+	if err := st.ReindexIdea(ctx, idea.ID); err != nil {
+		t.Fatalf("reindex: %v", err)
+	}
+	var found string
+	if err := st.DB.QueryRow(`SELECT idea_id FROM idea_search WHERE idea_search MATCH 'foto'`).Scan(&found); err != nil {
+		t.Fatalf("fts match: %v", err)
+	}
+	if found != idea.ID {
+		t.Fatalf("fts match = %q, want %q", found, idea.ID)
 	}
 }
 
@@ -138,6 +217,160 @@ func TestBackupRestoreIntoEmptyDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(restoreDir, "media", "orig", "marker.jpg")); err != nil {
 		t.Fatalf("restored media missing: %v", err)
+	}
+}
+
+func TestCreateAssetIdempotent(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "assets@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Bild", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	first := Asset{
+		ID: "asset_first", OwnerID: u.ID, IdeaID: idea.ID, Kind: "image",
+		OriginalName: "strand.jpg", StoredName: "aaaa.jpg", Mime: "image/jpeg",
+		Sha256: "sha-1", CreatedAt: Now(),
+	}
+	stored, created, err := st.CreateAsset(ctx, first)
+	if err != nil || !created || stored.ID != first.ID {
+		t.Fatalf("first create = %+v created=%v err=%v", stored, created, err)
+	}
+
+	// The same content uploaded again resolves to the existing row. A red
+	// mark on the retry is raised on the original, never dropped.
+	second := first
+	second.ID = "asset_second"
+	second.Red = true
+	stored, created, err = st.CreateAsset(ctx, second)
+	if err != nil {
+		t.Fatalf("second create: %v", err)
+	}
+	if created || stored.ID != first.ID || !stored.Red {
+		t.Fatalf("retried upload did not resolve to the marked original: created=%v %+v", created, stored)
+	}
+
+	var assets, links int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM assets`).Scan(&assets); err != nil {
+		t.Fatalf("count assets: %v", err)
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM idea_assets`).Scan(&links); err != nil {
+		t.Fatalf("count links: %v", err)
+	}
+	if assets != 1 || links != 1 {
+		t.Fatalf("duplicate upload left assets=%d links=%d", assets, links)
+	}
+}
+
+func TestCreateAssetAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "atomic@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Bild", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	// Force the second statement of the pair to fail.
+	if _, err := st.DB.Exec(`CREATE TRIGGER reject_link BEFORE INSERT ON idea_assets
+		BEGIN SELECT RAISE(ABORT, 'link rejected'); END`); err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	_, _, err = st.CreateAsset(ctx, Asset{
+		ID: "asset_half", OwnerID: u.ID, IdeaID: idea.ID, Kind: "image",
+		OriginalName: "halb.jpg", StoredName: "bbbb.jpg", Mime: "image/jpeg",
+		Sha256: "sha-half", CreatedAt: Now(),
+	})
+	if err == nil {
+		t.Fatal("link failure must abort the asset insert")
+	}
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM assets WHERE id = 'asset_half'`).Scan(&n); err != nil {
+		t.Fatalf("count assets: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("half-written asset survived: %d", n)
+	}
+}
+
+func TestJobAndAssetSurviveCrash(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	u := testUser(t, st, "crash@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Absturz", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	job, err := st.EnqueueJob(ctx, u.ID, "transcribe", "crash-1", map[string]string{"asset_id": "asset_crash"})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil || claimed.ID != job.ID || claimed.Status != "running" {
+		t.Fatalf("claim = %+v err=%v", claimed, err)
+	}
+	asset := Asset{
+		ID: "asset_crash", OwnerID: u.ID, IdeaID: idea.ID, Kind: "audio",
+		OriginalName: "notiz.wav", StoredName: "cccc.wav", Mime: "audio/wav",
+		Sha256: "sha-crash", CreatedAt: Now(),
+	}
+	if _, created, err := st.CreateAsset(ctx, asset); err != nil || !created {
+		t.Fatalf("asset before the crash: created=%v err=%v", created, err)
+	}
+
+	// Kill the process: the store closes while the job still runs and its
+	// lease is held.
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	restarted, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+
+	var assets, links int
+	if err := restarted.DB.QueryRow(`SELECT COUNT(*) FROM assets`).Scan(&assets); err != nil {
+		t.Fatalf("count assets: %v", err)
+	}
+	if err := restarted.DB.QueryRow(`SELECT COUNT(*) FROM idea_assets`).Scan(&links); err != nil {
+		t.Fatalf("count links: %v", err)
+	}
+	if assets != 1 || links != 1 {
+		t.Fatalf("after the crash assets=%d links=%d, want 1/1", assets, links)
+	}
+
+	// A retried upload after the restart resolves to the same row.
+	retry := asset
+	retry.ID = "asset_crash_retry"
+	if _, created, err := restarted.CreateAsset(ctx, retry); err != nil || created {
+		t.Fatalf("retry after crash: created=%v err=%v", created, err)
+	}
+
+	// The lease belongs to the dead process; once it expires (simulated
+	// here) the job is claimable again and can be completed.
+	if _, err := restarted.DB.Exec(`UPDATE jobs SET lease_until = ? WHERE id = ?`,
+		FormatTime(time.Now().Add(-time.Hour)), job.ID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	resumed, err := restarted.ClaimJob(ctx, time.Minute)
+	if err != nil || resumed.ID != job.ID || resumed.Attempts != 2 {
+		t.Fatalf("resume = %+v err=%v", resumed, err)
+	}
+	if err := restarted.CompleteJob(ctx, job.ID); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	done, err := restarted.Job(ctx, u.ID, job.ID)
+	if err != nil || done.Status != "done" {
+		t.Fatalf("job after completion = %+v err=%v", done, err)
+	}
+	if _, err := restarted.ClaimJob(ctx, time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("completed job must not be claimed, got %v", err)
 	}
 }
 
@@ -291,7 +524,7 @@ func TestPublicationTokenRevocationExpiryAndRed(t *testing.T) {
 		OriginalName: "bild.jpg", StoredName: "abcd.jpg", Mime: "image/jpeg",
 		Sha256: "abcd", Red: true, CreatedAt: Now(),
 	}
-	if err := st.CreateAsset(ctx, asset); err != nil {
+	if _, _, err := st.CreateAsset(ctx, asset); err != nil {
 		t.Fatalf("asset: %v", err)
 	}
 	red, err := st.CreatePublication(ctx, "pub_red", u.ID, board.ID, `{}`, "", "", map[string]string{})

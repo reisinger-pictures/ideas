@@ -70,7 +70,7 @@ func TestHandlerStoresTranscript(t *testing.T) {
 		OriginalName: "notiz.wav", StoredName: "a.wav", Mime: "audio/wav",
 		Sha256: "abc", CreatedAt: store.Now(),
 	}
-	if err := st.CreateAsset(ctx, asset); err != nil {
+	if _, _, err := st.CreateAsset(ctx, asset); err != nil {
 		t.Fatalf("asset: %v", err)
 	}
 	cmd := fakeCommand(t, `printf 'Notiztext' > "$2"`)
@@ -103,7 +103,7 @@ func TestHandlerRejectsForeignAsset(t *testing.T) {
 		OriginalName: "notiz.wav", StoredName: "b.wav", Mime: "audio/wav",
 		Sha256: "def", CreatedAt: store.Now(),
 	}
-	if err := st.CreateAsset(ctx, asset); err != nil {
+	if _, _, err := st.CreateAsset(ctx, asset); err != nil {
 		t.Fatalf("asset: %v", err)
 	}
 	tr := &Transcriber{Command: fakeCommand(t, `printf 'x' > "$2"`) + " {input} {output}"}
