@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#14161a">
+  <meta name="description" content="Fotoideen festhalten, ordnen und als Moodboard teilen.">
+  <title>Ideas</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <style>
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      background: #14161a;
+      color: #f2f3f5;
+      font: 14px/1.4 system-ui, sans-serif;
+      overscroll-behavior: none;
+    }
+
+    #status {
+      position: fixed;
+      inset: auto 16px 16px;
+      z-index: 10;
+      margin: 0;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: #23262d;
+      color: #f2f3f5;
+    }
+  </style>
+</head>
+<body>
+  <p id="status" role="status" aria-live="polite">Ideen werden geladen …</p>
+
+  <script type="module">
+    import { bootRune } from './loader.js';
+
+    const status = document.querySelector('#status');
+    try {
+      await bootRune();
+      status.remove();
+    } catch (error) {
+      status.textContent = 'Die App konnte nicht gestartet werden: ' + error;
+      console.error(error);
+    }
+  </script>
+
+  <script>
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch((error) => {
+          console.warn('Service Worker konnte nicht registriert werden:', error);
+        });
+      });
+    }
+  </script>
+</body>
+</html>

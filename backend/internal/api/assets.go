@@ -1,0 +1,127 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"os"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
+)
+
+func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	ideaID := r.PathValue("id")
+	if _, err := s.store.GetIdea(r.Context(), user.ID, ideaID); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	limit := s.cfg.MaxUploadBytes
+	if limit <= 0 {
+		limit = 50 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit+1<<20)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.fail(w, r, http.StatusRequestEntityTooLarge, "too_large", "upload too large")
+			return
+		}
+		s.fail(w, r, http.StatusBadRequest, "invalid_multipart", "expected multipart form with a file field")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, "missing_file", "file field is required")
+		return
+	}
+	defer file.Close()
+
+	res, err := s.media.Save(file, header.Filename)
+	if err != nil {
+		switch {
+		case errors.Is(err, media.ErrTooLarge):
+			s.fail(w, r, http.StatusRequestEntityTooLarge, "too_large", "upload too large")
+		case errors.Is(err, media.ErrTooManyPixels):
+			s.fail(w, r, http.StatusUnprocessableEntity, "too_many_pixels", "image dimensions exceed the limit")
+		case errors.Is(err, media.ErrUnsupported):
+			s.fail(w, r, http.StatusUnsupportedMediaType, "unsupported", "unsupported file type")
+		default:
+			s.internal(w, r, err)
+		}
+		return
+	}
+	a := store.Asset{
+		ID:           store.NewID("asset_"),
+		OwnerID:      user.ID,
+		IdeaID:       ideaID,
+		Kind:         res.Kind,
+		OriginalName: res.OriginalName,
+		StoredName:   res.StoredName,
+		Mime:         res.Mime,
+		Bytes:        res.Bytes,
+		Width:        res.Width,
+		Height:       res.Height,
+		Sha256:       res.SHA256,
+		Red:          res.Red,
+		Yellow:       res.Yellow,
+		CreatedAt:    store.Now(),
+	}
+	if err := s.store.CreateAsset(r.Context(), a); err != nil {
+		if refs, refErr := s.store.AssetRefs(r.Context(), a.StoredName); refErr == nil && refs == 0 {
+			s.media.Remove(a.StoredName)
+		}
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"asset": a})
+}
+
+// assetPreview serves the cleaned preview to the owner only. It never reveals
+// the original file name or metadata.
+func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	a, err := s.store.Asset(r.Context(), user.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	if a.Kind != "image" {
+		s.notFound(w, r)
+		return
+	}
+	path := media.PreviewPath(s.cfg.DataDir, a.StoredName)
+	f, err := os.Open(path)
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Disposition", `inline; filename="preview.jpg"`)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, "preview.jpg", info.ModTime(), f)
+}
+
+func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	a, err := s.store.DeleteAsset(r.Context(), user.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	refs, err := s.store.AssetRefs(r.Context(), a.StoredName)
+	if err == nil && refs == 0 {
+		s.media.Remove(a.StoredName)
+	}
+	if err := s.store.ReindexIdea(r.Context(), a.IdeaID); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

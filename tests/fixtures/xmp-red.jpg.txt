@@ -1,0 +1,15 @@
+XMP-red JPEG fixture
+====================
+
+This directory intentionally contains no binary JPEG.
+
+A real JPEG with an embedded XMP packet whose label is "Rot"/"red" is built at
+test time by the backend test helper (see the media tests under
+backend/internal/media), not committed here. A committed binary would be
+opaque in review and could accidentally be replaced with a real photo.
+
+The end-to-end suite covers the red path with synthetic-Rot.png instead: the
+"-Rot" file name convention (backend/internal/media/import.go, isRedName) marks
+an upload red exactly like a red XMP label. Regenerate the PNGs with:
+
+    python3 gen.py

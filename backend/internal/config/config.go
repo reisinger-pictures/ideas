@@ -1,0 +1,162 @@
+// Package config loads the runtime configuration from the environment and
+// refuses to start a production server with an incomplete security-relevant
+// configuration.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Addr           string
+	DataDir        string
+	WebDir         string
+	PublicURL      string
+	SecureCookies  bool
+	SessionTTL     time.Duration
+	MaxUploadBytes int64
+	MaxPixels      int64
+	TestMode       bool
+
+	OIDC       OIDC
+	Allowlist  Allowlist
+	AI         AI
+	Transcribe Transcribe
+}
+
+type OIDC struct {
+	Issuer       string
+	ClientID     string
+	ClientSecret string
+	Scopes       []string
+}
+
+type Allowlist struct {
+	Emails  []string
+	Domains []string
+}
+
+// AI is the OpenAI-compatible text adapter. It is optional: without it the
+// product keeps working with manual editing only.
+type AI struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+}
+
+func (a AI) Enabled() bool { return a.BaseURL != "" && a.Model != "" }
+
+// Transcribe describes the on-demand local transcription process. Command may
+// contain {input} and {output} placeholders; the process runs inside the
+// container with a persistent model cache.
+type Transcribe struct {
+	Command   string
+	ModelPath string
+}
+
+func Load() (Config, error) {
+	c := Config{
+		Addr:           env("IDEAS_ADDR", ":8080"),
+		DataDir:        env("IDEAS_DATA_DIR", "/data"),
+		WebDir:         env("IDEAS_WEB_DIR", "/srv/web"),
+		PublicURL:      strings.TrimRight(env("IDEAS_PUBLIC_URL", "http://localhost:8080"), "/"),
+		SessionTTL:     duration("IDEAS_SESSION_TTL", 7*24*time.Hour),
+		MaxUploadBytes: int64(envInt("IDEAS_MAX_UPLOAD_BYTES", 50<<20)),
+		MaxPixels:      int64(envInt("IDEAS_MAX_PIXELS", 50_000_000)),
+		TestMode:       env("IDEAS_TEST_MODE", "0") == "1",
+		OIDC: OIDC{
+			Issuer:       env("IDEAS_OIDC_ISSUER", ""),
+			ClientID:     env("IDEAS_OIDC_CLIENT_ID", ""),
+			ClientSecret: env("IDEAS_OIDC_CLIENT_SECRET", ""),
+			Scopes:       strings.Fields(env("IDEAS_OIDC_SCOPES", "openid profile email")),
+		},
+		Allowlist: Allowlist{
+			Emails:  splitList(env("IDEAS_ALLOWED_EMAILS", "")),
+			Domains: splitList(env("IDEAS_ALLOWED_DOMAINS", "")),
+		},
+		AI: AI{
+			BaseURL: strings.TrimRight(env("IDEAS_AI_BASE_URL", ""), "/"),
+			APIKey:  env("IDEAS_AI_API_KEY", ""),
+			Model:   env("IDEAS_AI_MODEL", ""),
+		},
+		Transcribe: Transcribe{
+			Command:   env("IDEAS_TRANSCRIBE_CMD", ""),
+			ModelPath: env("IDEAS_WHISPER_MODEL", "/data/models/ggml-base.bin"),
+		},
+	}
+	if u, err := url.Parse(c.PublicURL); err == nil && u.Scheme == "https" {
+		c.SecureCookies = true
+	}
+	if err := c.Validate(); err != nil {
+		return Config{}, err
+	}
+	return c, nil
+}
+
+// Validate enforces that a production start cannot silently run without SSO:
+// without an explicit test mode the OIDC configuration is mandatory.
+func (c Config) Validate() error {
+	var errs []error
+	if c.PublicURL == "" {
+		errs = append(errs, errors.New("IDEAS_PUBLIC_URL is empty"))
+	}
+	if !c.TestMode {
+		if c.OIDC.Issuer == "" {
+			errs = append(errs, errors.New("IDEAS_OIDC_ISSUER is required (or set IDEAS_TEST_MODE=1 for a loopback test server)"))
+		}
+		if c.OIDC.ClientID == "" {
+			errs = append(errs, errors.New("IDEAS_OIDC_CLIENT_ID is required"))
+		}
+		if c.OIDC.ClientSecret == "" {
+			errs = append(errs, errors.New("IDEAS_OIDC_CLIENT_SECRET is required"))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c Config) RedirectURL() string { return c.PublicURL + "/auth/callback" }
+
+func env(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	v, err := strconv.Atoi(env(key, ""))
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func duration(key string, def time.Duration) time.Duration {
+	d, err := time.ParseDuration(env(key, ""))
+	if err != nil {
+		return def
+	}
+	return d
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, strings.ToLower(p))
+		}
+	}
+	return out
+}
+
+// String never prints secrets; it is used in startup logs.
+func (c Config) String() string {
+	return fmt.Sprintf("addr=%s data=%s web=%s public=%s test=%t oidc=%t ai=%t transcribe=%t",
+		c.Addr, c.DataDir, c.WebDir, c.PublicURL, c.TestMode, c.OIDC.Issuer != "", c.AI.Enabled(), c.Transcribe.Command != "")
+}

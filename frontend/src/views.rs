@@ -1,0 +1,1336 @@
+//! The Rune views: session gate, inbox, idea detail and moodboard detail.
+
+use rune::tok::{self, Theme, type_};
+use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+
+use crate::models::{
+    Asset, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS, Session,
+    status_label,
+};
+use crate::state::{CommentDraft, State};
+
+/// Entry view of the app.
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    let dark = cx.system_dark();
+    let t = tok::theme(dark);
+    let [top, right, bottom, left] = cx.safe_area();
+
+    let mut page = col()
+        .w_full()
+        .h_full()
+        .gap(10.0)
+        .pt(16.0 + top)
+        .pr(16.0 + right)
+        .pb(16.0 + bottom)
+        .pl(16.0 + left)
+        .fill(t.bg)
+        .child(header(state, t));
+
+    if cx.network_status().is_offline() {
+        page = page.child(notice(
+            "offline-banner",
+            "Offline – neue Anfragen sind erst wieder mit Verbindung möglich.",
+            t.control_track,
+            t.text,
+        ));
+    }
+    if let Some(message) = &state.banner {
+        page = page.child(notice("banner", message, t.control_track, t.text));
+    }
+
+    let content = match &state.session {
+        Session::Loading => centered_card("loading", "Anmeldung wird geprüft …", None, t, dark),
+        Session::LoggedOut => login_view(state, t, dark),
+        Session::Failed(message) => login_failed(message, t, dark),
+        Session::Ready(me) => {
+            let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
+            if !state.pending_shares.is_empty() {
+                body = body.child(share_banner(state, me.user.account(), t, dark));
+            }
+            let route = match &state.route {
+                Route::Inbox => inbox_view(state, t, dark),
+                Route::Boards => boards_view(state, t, dark),
+                Route::Idea(_) => idea_view(state, cx, t, dark),
+                Route::Board(_) => board_view(state, t, dark),
+            };
+            body.child(route)
+        }
+    };
+    page.child(content)
+}
+
+fn header(state: &State, t: Theme) -> El {
+    let mut bar = row().w_full().center_y().gap(8.0);
+    if !matches!(state.route, Route::Inbox) {
+        bar = bar.child(
+            el().key("back")
+                .role("button")
+                .label("Zurück")
+                .px(8.0)
+                .py(4.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .on_press(|s: &mut State| match &s.route {
+                    Route::Idea(_) => s.close_detail(),
+                    Route::Board(_) => s.close_board(),
+                    Route::Boards => s.close_detail(),
+                    Route::Inbox => {}
+                })
+                .child(text("‹ Zurück").font(type_::LABEL).color(t.text)),
+        );
+    }
+    bar = bar.child(
+        text(state.route_title())
+            .font(type_::TITLE)
+            .color(t.text)
+            .grow(1.0),
+    );
+    if let Some(user) = state.user() {
+        bar = bar.child(
+            text(user.account().to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+        bar = bar.child(
+            el().key("logout")
+                .role("button")
+                .label("Abmelden")
+                .px(8.0)
+                .py(4.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .on_press(|_s: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url_same_tab("/auth/logout");
+                })
+                .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
+        );
+    }
+    bar
+}
+
+fn notice(key: &str, message: &str, fill: rune::Color, ink: rune::Color) -> El {
+    el().key(key)
+        .w_full()
+        .padding(10.0)
+        .radius(10.0)
+        .fill(fill)
+        .child(text(message.to_owned()).font(type_::LABEL).color(ink))
+}
+
+fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .px(20.0)
+        .py(36.0)
+        .center()
+        .radius(16.0)
+        .fill(t.control_track)
+        .child(
+            text(title.to_owned())
+                .font(type_::TITLE)
+                .color(tok::accent(0, dark)),
+        );
+    if let Some(detail) = detail {
+        card = card.child(
+            text(detail.to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    card
+}
+
+fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(12.0)
+        .fill(t.control_track)
+        .child(
+            text("Etwas ist schiefgelaufen")
+                .font(type_::TITLE)
+                .color(tok::accent(2, dark)),
+        )
+        .child(
+            text(message.to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if let Some(retry) = retry {
+        card = card.child(retry);
+    }
+    card
+}
+
+fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: bool) -> El {
+    let fill = if !enabled {
+        t.control_off
+    } else if primary {
+        tok::accent(0, dark)
+    } else {
+        t.control_track
+    };
+    let ink = if !enabled {
+        t.text_secondary
+    } else if primary {
+        t.knob
+    } else {
+        t.text
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .disabled(!enabled)
+        .px(12.0)
+        .py(8.0)
+        .radius(10.0)
+        .fill(fill)
+        .child(text(label.to_owned()).font(type_::LABEL).color(ink))
+}
+
+fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .px(10.0)
+        .py(5.0)
+        .radius(8.0)
+        .fill(if active {
+            tok::accent(0, dark)
+        } else {
+            t.control_track
+        })
+        .child(text(label.to_owned()).font(type_::LABEL).color(if active {
+            t.knob
+        } else {
+            t.text_secondary
+        }))
+}
+
+fn field(
+    edit: &TextEdit,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    single_line: bool,
+    t: Theme,
+) -> El {
+    let mut input = text_input(edit, type_::BODY)
+        .key(key)
+        .label(label)
+        .placeholder(placeholder, t.text_secondary)
+        .color(t.text)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(t.card);
+    if single_line {
+        input = input.single_line();
+    }
+    input
+}
+
+// --- session ---------------------------------------------------------------
+
+fn login_view(state: &State, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key("login-view")
+        .w_full()
+        .gap(10.0)
+        .px(20.0)
+        .py(36.0)
+        .center()
+        .radius(16.0)
+        .fill(t.control_track)
+        .child(
+            text("Willkommen bei Ideas")
+                .font(type_::TITLE)
+                .color(tok::accent(0, dark)),
+        )
+        .child(
+            text("Melde dich an, um deine Fotoideen zu sehen und neue festzuhalten.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            el().key("login")
+                .role("button")
+                .label("Anmelden")
+                .px(16.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(tok::accent(0, dark))
+                .on_press(|_s: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url_same_tab("/auth/login");
+                })
+                .child(text("Anmelden").font(type_::LABEL).color(t.knob)),
+        );
+    if !state.pending_shares.is_empty() {
+        card = card.child(
+            text("Ein geteilter Inhalt wartet nach der Anmeldung auf dich.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    card
+}
+
+fn login_failed(message: &str, t: Theme, dark: bool) -> El {
+    error_card(
+        "login-error",
+        message,
+        Some(
+            row()
+                .gap(8.0)
+                .child(
+                    action("retry-me", "Erneut versuchen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.load_me()),
+                )
+                .child(action("login", "Anmelden", true, true, t, dark).on_press(
+                    |_s: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url_same_tab("/auth/login");
+                    },
+                )),
+        ),
+        t,
+        dark,
+    )
+}
+
+// --- inbox -----------------------------------------------------------------
+
+fn inbox_view(state: &State, t: Theme, dark: bool) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .gap(10.0)
+        .child(capture_card(state, t, dark))
+        .child(filter_bar(state, t, dark))
+        .child(
+            col()
+                .key("ideas")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(12.0)
+                .child(idea_list(state, t, dark)),
+        )
+}
+
+fn capture_card(state: &State, t: Theme, dark: bool) -> El {
+    let can_save = state.can_capture();
+    let mut file_row = row().w_full().gap(8.0).center_y().child(
+        action(
+            "pick-file",
+            "Datei wählen",
+            !state.capture_busy,
+            false,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| crate::bridge::pick_file(s, "image/*,audio/*,text/plain")),
+    );
+    if let Some(file) = &state.picked_file {
+        file_row = file_row
+            .child(
+                text(format!("{} · {}", file.name, file.size_label()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                action(
+                    "remove-file",
+                    "Entfernen",
+                    !state.capture_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.remove_picked_file()),
+            );
+    }
+    let mut card = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(
+            field(
+                &state.draft_title,
+                "capture-title",
+                "Neue Idee",
+                "Was ist dir aufgefallen?",
+                false,
+                t,
+            )
+            .min_h(64.0)
+            .max_h(140.0)
+            .on_edit(|s: &mut State| &mut s.draft_title),
+        )
+        .child(
+            field(
+                &state.draft_url,
+                "capture-url",
+                "Quelle (optional)",
+                "https://…",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.draft_url),
+        )
+        .child(file_row)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(
+                        if state.capture_busy {
+                            "Wird gespeichert …"
+                        } else {
+                            ""
+                        }
+                        .to_owned(),
+                    )
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0),
+                )
+                .child(
+                    action(
+                        "capture-save",
+                        if state.capture_busy {
+                            "Speichert …"
+                        } else {
+                            "Speichern"
+                        },
+                        can_save,
+                        true,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.save_capture()),
+                ),
+        );
+    if let Some(error) = &state.capture_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    card
+}
+
+fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
+    let mut chips = row().w_full().gap(6.0).scroll(ScrollSpec::default());
+    for (value, label) in STATUS_FILTERS {
+        let active = if value.is_empty() {
+            state.filter.status.is_none()
+        } else {
+            state.filter.status.as_deref() == Some(value)
+        };
+        let status = (!value.is_empty()).then(|| value.to_owned());
+        let key = if value.is_empty() {
+            "filter-all".to_owned()
+        } else {
+            format!("filter-{value}")
+        };
+        chips = chips.child(
+            chip(&key, label, active, t, dark)
+                .on_press(move |s: &mut State| s.set_status_filter(status.clone())),
+        );
+    }
+    chips = chips.child(
+        chip(
+            "filter-archived",
+            "Archiviert",
+            state.filter.archived,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.toggle_archived_filter()),
+    );
+    let search = field(
+        &state.search,
+        "search",
+        "Suchen",
+        "Titel oder Text",
+        true,
+        t,
+    )
+    .on_edit(|s: &mut State| &mut s.search)
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_search());
+    let search_row = row().w_full().gap(8.0).child(search.grow(1.0)).child(
+        action("search-go", "Suchen", true, false, t, dark)
+            .on_press(|s: &mut State| s.submit_search()),
+    );
+    col().w_full().gap(8.0).child(chips).child(search_row)
+}
+
+fn idea_list(state: &State, t: Theme, dark: bool) -> El {
+    match &state.inbox {
+        Load::Idle | Load::Loading => centered_card(
+            "ideas-loading",
+            "Ideen werden geladen …",
+            Some("Einen Moment."),
+            t,
+            dark,
+        ),
+        Load::Failed(message) => error_card(
+            "ideas-error",
+            message,
+            Some(
+                action("retry-ideas", "Erneut laden", true, false, t, dark)
+                    .on_press(|s: &mut State| s.load_ideas()),
+            ),
+            t,
+            dark,
+        ),
+        Load::Ready(ideas) if ideas.is_empty() => centered_card(
+            "empty",
+            "Noch keine Ideen",
+            Some("Halte den nächsten Gedanken oben fest."),
+            t,
+            dark,
+        ),
+        Load::Ready(ideas) => {
+            let mut list = col().w_full().gap(10.0).py(4.0);
+            for idea in ideas {
+                list = list.child(idea_card(idea, t, dark));
+            }
+            list
+        }
+    }
+}
+
+fn idea_card(idea: &Idea, t: Theme, dark: bool) -> El {
+    let id = idea.id.clone();
+    let mut content = col().gap(4.0).grow(1.0).shrink();
+    let mut title_row = row().gap(6.0).center_y().child(
+        text(idea.title.clone())
+            .font(type_::BODY)
+            .color(t.text)
+            .grow(1.0)
+            .shrink(),
+    );
+    if idea.favorite {
+        title_row = title_row.child(text("★").font(type_::LABEL).color(tok::accent(3, dark)));
+    }
+    content = content.child(title_row);
+    if !idea.summary().is_empty() {
+        content = content.child(
+            text(idea.summary().to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .max_h(40.0),
+        );
+    }
+    let mut tags = row().gap(6.0).flex_wrap();
+    tags = tags.child(
+        text(status_label(&idea.status).to_owned())
+            .font(type_::LABEL)
+            .color(tok::accent(0, dark))
+            .px(8.0)
+            .py(3.0)
+            .radius(8.0)
+            .fill(t.control_track),
+    );
+    if idea.archived {
+        tags = tags.child(
+            text("Archiviert")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(t.control_track),
+        );
+    }
+    for tag in idea.tags.iter().take(3) {
+        tags = tags.child(
+            text(tag.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(t.control_track),
+        );
+    }
+    content = content.child(tags);
+
+    row()
+        .key(format!("idea-{id}"))
+        .role("button")
+        .label(format!("{}: {}", idea.title, status_label(&idea.status)))
+        .w_full()
+        .gap(10.0)
+        .padding(14.0)
+        .radius(12.0)
+        .fill(t.card)
+        .on_press(move |s: &mut State| s.open_idea(&id))
+        .child(content)
+}
+
+// --- idea detail -----------------------------------------------------------
+
+fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+    let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
+    match &state.detail {
+        Load::Idle | Load::Loading => {
+            body = body.child(centered_card(
+                "detail-loading",
+                "Idee wird geladen …",
+                None,
+                t,
+                dark,
+            ));
+        }
+        Load::Failed(message) => {
+            body = body.child(error_card(
+                "detail-error",
+                message,
+                Some(
+                    action("retry-detail", "Erneut laden", true, false, t, dark).on_press(
+                        |s: &mut State| {
+                            if let Some(id) = s.current_idea_id().map(str::to_owned) {
+                                s.open_idea(&id);
+                            }
+                        },
+                    ),
+                ),
+                t,
+                dark,
+            ));
+        }
+        Load::Ready(detail) => {
+            body = body.child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .scroll_edge_fade(12.0)
+                    .child(detail_editor(state, detail, t, dark))
+                    .child(assets_section(state, detail, cx, t, dark))
+                    .child(sources_section(detail, t, dark)),
+            );
+        }
+    }
+    body
+}
+
+fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    let owner = detail.is_owner();
+    let dirty = state.detail_dirty();
+    let mut card = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(
+            field(
+                &state.detail_title,
+                "detail-title",
+                "Titel",
+                "Titel der Idee",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.detail_title),
+        )
+        .child(
+            field(
+                &state.detail_body,
+                "detail-body",
+                "Notiz",
+                "Beschreibung",
+                false,
+                t,
+            )
+            .min_h(110.0)
+            .max_h(260.0)
+            .on_edit(|s: &mut State| &mut s.detail_body),
+        );
+
+    let mut status_row = row().w_full().gap(6.0).flex_wrap();
+    for (value, label) in STATUS_EDIT {
+        let active = state.detail_status == value;
+        let status = value.to_owned();
+        status_row = status_row.child(
+            chip(&format!("status-{value}"), label, active, t, dark).on_press(
+                move |s: &mut State| {
+                    s.detail_status = status.clone();
+                },
+            ),
+        );
+    }
+    status_row = status_row.child(
+        chip(
+            "favorite",
+            if state.detail_favorite {
+                "★ Favorit"
+            } else {
+                "☆ Favorit"
+            },
+            state.detail_favorite,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.detail_favorite = !s.detail_favorite),
+    );
+    card = card.child(status_row);
+
+    let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
+    if owner {
+        actions = actions
+            .child(
+                action(
+                    "detail-save",
+                    if state.detail_busy {
+                        "Speichert …"
+                    } else {
+                        "Speichern"
+                    },
+                    dirty && !state.detail_busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.save_detail()),
+            )
+            .child(
+                action(
+                    "detail-delete",
+                    if state.delete_armed {
+                        "Wirklich löschen?"
+                    } else {
+                        "Löschen"
+                    },
+                    !state.detail_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.delete_detail()),
+            )
+            .child(
+                action(
+                    "create-board",
+                    "Moodboard",
+                    !state.board_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.create_board()),
+            );
+    } else {
+        actions = actions.child(
+            text("Geteilte Idee – nur lesbar")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    card = card.child(actions);
+    if let Some(error) = &state.detail_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    if let Some(error) = &state.board_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    card
+}
+
+fn assets_section(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    cx: &mut Cx<State>,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let mut section = col().w_full().gap(8.0).py(6.0).child(
+        text(format!("Dateien ({})", detail.assets.len()))
+            .font(type_::TITLE)
+            .color(t.text),
+    );
+    if detail.assets.is_empty() {
+        section = section.child(
+            text("Noch keine Dateien.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for asset in &detail.assets {
+        section = section.child(asset_card(state, asset, cx, detail.is_owner(), t, dark));
+    }
+    section
+}
+
+fn asset_card(
+    state: &State,
+    asset: &Asset,
+    cx: &mut Cx<State>,
+    owner: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let id = asset.id.clone();
+    let mut card = col()
+        .key(format!("asset-{id}"))
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(t.card);
+    let mut head = row().w_full().gap(10.0).center_y();
+    if asset.kind == "image"
+        && let Some(cache) = state.images.as_ref()
+    {
+        let preview = cache.url(
+            &format!("/api/assets/{}/preview", asset.id),
+            72.0,
+            cx.env().scale,
+        );
+        head = head.child(el().w(72.0).h(72.0).radius(8.0).pixels(preview.pixels()));
+    }
+    let mut info = col().gap(2.0).grow(1.0).shrink();
+    info = info.child(
+        text(if asset.original_name.is_empty() {
+            "Datei".to_owned()
+        } else {
+            asset.original_name.clone()
+        })
+        .font(type_::BODY)
+        .color(t.text),
+    );
+    let mut meta = format!("{} · {}", asset.kind, asset.size_label());
+    if asset.width > 0 && asset.height > 0 {
+        meta.push_str(&format!(" · {}×{}", asset.width, asset.height));
+    }
+    info = info.child(text(meta).font(type_::LABEL).color(t.text_secondary));
+    if let Some(mark) = asset.mark_label() {
+        info = info.child(
+            text(mark.to_owned())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    head = head.child(info).child(
+        action(
+            &format!("asset-open-{id}"),
+            "Vorschau",
+            asset.kind == "image",
+            false,
+            t,
+            dark,
+        )
+        .on_press(move |_s: &mut State, tx: &mut Tx| {
+            let _ = tx.open_url(&format!("/api/assets/{id}/preview"));
+        }),
+    );
+    card = card.child(head);
+
+    if owner {
+        let Some(draft) = state.comment_draft(&asset.id) else {
+            return card;
+        };
+        let busy = state.comment_busy.contains(&asset.id);
+        card = card.child(comment_editor(&asset.id, draft, busy, t, dark));
+    }
+    card
+}
+
+fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, dark: bool) -> El {
+    let id = asset_id.to_owned();
+    let mut fields = col().w_full().gap(6.0);
+    for (name, label) in COMMENT_FIELDS {
+        let edit = draft.field(name);
+        let field_id = id.clone();
+        let field_name = name.to_owned();
+        fields = fields.child(
+            field(
+                edit,
+                &format!("comment-{id}-{name}"),
+                label,
+                "",
+                name == "raw",
+                t,
+            )
+            .min_h(36.0)
+            .on_edit(move |s: &mut State| s.comment_draft_mut(&field_id).field_mut(&field_name)),
+        );
+    }
+    fields.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(
+                    if busy {
+                        "Wird gespeichert …"
+                    } else if draft.saved {
+                        "Gespeichert."
+                    } else {
+                        ""
+                    }
+                    .to_owned(),
+                )
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .grow(1.0),
+            )
+            .child(
+                action(
+                    &format!("comment-save-{id}"),
+                    "Kommentar speichern",
+                    !busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| s.save_comment(&id)),
+            ),
+    )
+}
+
+fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
+    if detail.sources.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(text("Quellen").font(type_::TITLE).color(t.text));
+    for (index, source) in detail.sources.iter().enumerate() {
+        let url = source.url.clone();
+        section = section.child(
+            el().key(format!("source-{index}"))
+                .w_full()
+                .padding(10.0)
+                .radius(10.0)
+                .fill(t.card)
+                .on_press(move |_s: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url(&url);
+                })
+                .child(
+                    text(if source.title.is_empty() {
+                        source.url.clone()
+                    } else {
+                        source.title.clone()
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        );
+    }
+    section
+}
+
+// --- boards ----------------------------------------------------------------
+
+fn boards_view(state: &State, t: Theme, dark: bool) -> El {
+    let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
+    match &state.boards {
+        Load::Idle | Load::Loading => {
+            body = body.child(centered_card(
+                "boards-loading",
+                "Moodboards werden geladen …",
+                None,
+                t,
+                dark,
+            ));
+        }
+        Load::Failed(message) => {
+            body = body.child(error_card(
+                "boards-error",
+                message,
+                Some(
+                    action("retry-boards", "Erneut laden", true, false, t, dark)
+                        .on_press(|s: &mut State| s.load_boards()),
+                ),
+                t,
+                dark,
+            ));
+        }
+        Load::Ready(boards) if boards.is_empty() => {
+            body = body.child(centered_card(
+                "boards-empty",
+                "Noch keine Moodboards",
+                Some("Öffne eine Idee und lege dort ein Moodboard an."),
+                t,
+                dark,
+            ));
+        }
+        Load::Ready(boards) => {
+            let mut list = col().w_full().gap(8.0);
+            for board in boards {
+                list = list.child(board_card(board, t));
+            }
+            body = body.child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(list),
+            );
+        }
+    }
+    body
+}
+
+fn board_card(board: &Board, t: Theme) -> El {
+    let id = board.id.clone();
+    row()
+        .key(format!("board-{id}"))
+        .role("button")
+        .label(board.title.clone())
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(12.0)
+        .fill(t.card)
+        .on_press(move |s: &mut State| s.open_board(&id))
+        .child(
+            text(if board.title.is_empty() {
+                "Moodboard".to_owned()
+            } else {
+                board.title.clone()
+            })
+            .font(type_::BODY)
+            .color(t.text)
+            .grow(1.0),
+        )
+        .child(
+            text(format!("{} Bereiche", board.sections.len()))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+}
+
+fn board_view(state: &State, t: Theme, dark: bool) -> El {
+    match &state.board {
+        Load::Idle | Load::Loading => col().w_full().grow(1.0).child(centered_card(
+            "board-loading",
+            "Moodboard wird geladen …",
+            None,
+            t,
+            dark,
+        )),
+        Load::Failed(message) => col().w_full().grow(1.0).child(error_card(
+            "board-error",
+            message,
+            Some(
+                action("retry-board", "Erneut laden", true, false, t, dark).on_press(
+                    |s: &mut State| {
+                        if let Route::Board(id) = s.route.clone() {
+                            s.open_board(&id);
+                        }
+                    },
+                ),
+            ),
+            t,
+            dark,
+        )),
+        Load::Ready(board) => col()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .gap(10.0)
+            .child(board_sections(board, t, dark))
+            .child(publication_card(state, t, dark)),
+    }
+}
+
+fn board_sections(board: &Board, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(
+            text(if board.title.is_empty() {
+                "Moodboard".to_owned()
+            } else {
+                board.title.clone()
+            })
+            .font(type_::TITLE)
+            .color(t.text),
+        )
+        .child(
+            text(format!("Vorlage: {}", board.template))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if board.sections.is_empty() {
+        card = card.child(
+            text("Dieses Moodboard hat noch keine Bereiche.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for section in &board.sections {
+        let mut block = col()
+            .w_full()
+            .gap(4.0)
+            .padding(10.0)
+            .radius(10.0)
+            .fill(t.control_track);
+        if !section.title.is_empty() {
+            block = block.child(
+                text(section.title.clone())
+                    .font(type_::TITLE)
+                    .color(tok::accent(0, dark)),
+            );
+        }
+        if section.blocks.is_empty() {
+            block = block.child(text("Leer").font(type_::LABEL).color(t.text_secondary));
+        }
+        for item in &section.blocks {
+            let label = match item.kind.as_str() {
+                "image" => format!("Bild {}", item.asset_id),
+                _ => item.text.clone(),
+            };
+            block = block.child(text(label).font(type_::LABEL).color(t.text_secondary));
+        }
+        card = card.child(block);
+    }
+    card
+}
+
+fn publication_card(state: &State, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(text("Teilen").font(type_::TITLE).color(t.text))
+        .child(
+            field(
+                &state.board_password,
+                "board-password",
+                "Passwort (optional)",
+                "Leer lassen für ein offenes Moodboard",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.board_password),
+        )
+        .child(
+            field(
+                &state.board_expires,
+                "board-expires",
+                "Gültig in Tagen (0 = unbegrenzt)",
+                "0",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.board_expires),
+        )
+        .child(
+            row().w_full().gap(8.0).center_y().child(
+                action(
+                    "publish",
+                    if state.board_busy {
+                        "Veröffentlicht …"
+                    } else {
+                        "Veröffentlichen"
+                    },
+                    !state.board_busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.publish_board()),
+            ),
+        );
+    if let Some(published) = &state.publication {
+        let url_text = published.url.clone();
+        let url_copy = published.url.clone();
+        let url_open = published.url.clone();
+        let pdf_url = format!("/api/publications/{}/pdf", published.publication.id);
+        card = card
+            .child(text(url_text).font(type_::BODY).color(t.text).w_full())
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        action("copy-url", "Link kopieren", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                tx.copy(url_copy.clone());
+                            },
+                        ),
+                    )
+                    .child(action("open-url", "Öffnen", true, false, t, dark).on_press(
+                        move |_s: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url_same_tab(&url_open);
+                        },
+                    ))
+                    .child(action("open-pdf", "PDF", true, false, t, dark).on_press(
+                        move |_s: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url_same_tab(&pdf_url);
+                        },
+                    ))
+                    .child(
+                        action("revoke", "Widerrufen", !state.board_busy, false, t, dark)
+                            .on_press(|s: &mut State| s.revoke_publication()),
+                    ),
+            );
+    }
+    if state.publication_revoked {
+        card = card.child(
+            text("Die Veröffentlichung wurde widerrufen.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if let Some(error) = &state.board_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    card
+}
+
+// --- share banner ----------------------------------------------------------
+
+fn share_banner(state: &State, account: &str, t: Theme, dark: bool) -> El {
+    let share = &state.pending_shares[0];
+    let mut card = col()
+        .key("share-banner")
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(t.control_track)
+        .child(
+            text(format!("Geteilter Inhalt für {account}"))
+                .font(type_::TITLE)
+                .color(tok::accent(0, dark)),
+        );
+    if !share.headline().is_empty() {
+        card = card.child(
+            text(share.headline().to_owned())
+                .font(type_::BODY)
+                .color(t.text),
+        );
+    }
+    if !share.url.is_empty() {
+        card = card.child(
+            text(share.url.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if share.file_count > 0 {
+        card = card.child(
+            text(format!("{} Datei(en)", share.file_count))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if state.pending_shares.len() > 1 {
+        card = card.child(
+            text(format!("1 von {}", state.pending_shares.len()))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                action(
+                    "share-accept",
+                    if state.share_busy {
+                        "Wird übernommen …"
+                    } else {
+                        "Übernehmen"
+                    },
+                    !state.share_busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.accept_first_share()),
+            )
+            .child(
+                action(
+                    "share-discard",
+                    "Verwerfen",
+                    !state.share_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.discard_first_share()),
+            ),
+    );
+    if let Some(error) = &state.share_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AssetComment;
+
+    #[test]
+    fn status_labels_are_german() {
+        assert_eq!(status_label("inbox"), "Neu");
+        assert_eq!(status_label("done"), "Fertig");
+    }
+
+    #[test]
+    fn comment_draft_round_trips() {
+        let comment = AssetComment {
+            raw: "Notiz".to_owned(),
+            take: "Übernehmen".to_owned(),
+            change: "Ändern".to_owned(),
+            avoid: "Vermeiden".to_owned(),
+        };
+        let draft = CommentDraft::from_comment(&comment);
+        assert_eq!(draft.to_comment(), comment);
+    }
+}

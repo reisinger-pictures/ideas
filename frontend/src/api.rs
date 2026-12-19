@@ -1,0 +1,696 @@
+//! HTTP client of the Ideas API.
+//!
+//! Same-origin `fetch` with the session cookie, JSON bodies and the
+//! `X-CSRF-Token` header on mutations. Every request carries a sequence number
+//! from `state`; the answer is applied through `AppHandle::update_if`, so a late
+//! answer for an older request is dropped without a redraw.
+//!
+//! On native targets the functions are no-ops: the headless tests feed the
+//! `apply_*` reducers directly instead of talking to a server.
+
+use rune::rune_json::Value;
+
+use crate::models::{FromJson, entry, object, parse_json};
+use crate::state::State;
+
+/// A full JSON error answer of the backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiError {
+    /// 401: the session is gone.
+    Unauthorized,
+    /// 403: CSRF or origin check failed.
+    Forbidden,
+    /// Other 4xx with the backend's error text.
+    Client { code: String, message: String },
+    /// 5xx, shown with one generic German message.
+    Server,
+    /// The browser could not reach the server.
+    Network,
+    /// The answer was not the expected JSON.
+    Parse,
+}
+
+impl ApiError {
+    /// German text for the UI.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unauthorized => "Bitte melde dich an.".to_owned(),
+            Self::Forbidden => {
+                "Die Anfrage wurde abgelehnt. Bitte lade die Seite neu und versuche es erneut."
+                    .to_owned()
+            }
+            Self::Client { code, message } => match code.as_str() {
+                "invalid_source_url" => {
+                    "Die URL muss ein http(s)-Link ohne Zugangsdaten sein.".to_owned()
+                }
+                "red_asset" => {
+                    "Ein rot markiertes Bild kann nicht veröffentlicht werden.".to_owned()
+                }
+                "too_large" => "Die Datei ist zu groß.".to_owned(),
+                "unsupported" => "Dieser Dateityp wird nicht unterstützt.".to_owned(),
+                _ if message.is_empty() => "Die Anfrage wurde abgelehnt.".to_owned(),
+                _ => message.clone(),
+            },
+            Self::Server => {
+                "Der Server konnte die Anfrage nicht verarbeiten. Bitte später erneut versuchen."
+                    .to_owned()
+            }
+            Self::Network => "Keine Verbindung. Bitte prüfe dein Netzwerk.".to_owned(),
+            Self::Parse => {
+                "Die Antwort des Servers war unerwartet. Bitte erneut versuchen.".to_owned()
+            }
+        }
+    }
+}
+
+/// The error object of a 4xx answer.
+#[derive(Default)]
+struct ErrorBody {
+    error: String,
+    message: String,
+}
+
+impl FromJson for ErrorBody {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            error: value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            message: value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+    }
+}
+
+/// Maps one HTTP answer to its body or a typed error.
+pub fn classify(status: u16, body: &str) -> Result<String, ApiError> {
+    if (200..300).contains(&status) {
+        return Ok(body.to_owned());
+    }
+    match status {
+        401 => Err(ApiError::Unauthorized),
+        403 => Err(ApiError::Forbidden),
+        400..=499 => {
+            let parsed: Option<ErrorBody> = parse_json(body).ok();
+            Err(match parsed {
+                Some(ErrorBody { error, message }) => ApiError::Client {
+                    code: error,
+                    message,
+                },
+                None => ApiError::Client {
+                    code: String::new(),
+                    message: format!("Die Anfrage wurde abgelehnt (HTTP {status})."),
+                },
+            })
+        }
+        _ => Err(ApiError::Server),
+    }
+}
+
+/// Typed JSON parse for API answers: any parse failure is a protocol error.
+fn parse<T: FromJson>(body: &str) -> Result<T, ApiError> {
+    parse_json(body).map_err(|_| ApiError::Parse)
+}
+
+/// The capture form, copied out of the state before the request starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSubmission {
+    pub title: String,
+    pub body: String,
+    pub source_url: String,
+    pub client_id: String,
+}
+
+impl CaptureSubmission {
+    /// The JSON body of `POST /api/ideas`.
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("title", Value::String(self.title.clone())),
+            entry("body", Value::String(self.body.clone())),
+            entry("client_id", Value::String(self.client_id.clone())),
+            entry("source_url", Value::String(self.source_url.clone())),
+        ])
+    }
+}
+
+/// How a capture ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    /// Idea and all picked files are stored.
+    Saved,
+    /// The idea exists, but a file upload failed.
+    Partial { idea_id: String, message: String },
+    /// Nothing was stored.
+    Failed(String),
+}
+
+/// How accepting a queued share ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShareOutcome {
+    Saved { id: f64 },
+    Failed { message: String },
+}
+
+/// What the idea editor sends: only the fields the user can change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdeaPatch {
+    pub title: String,
+    pub body: String,
+    pub status: String,
+    pub favorite: bool,
+}
+
+impl IdeaPatch {
+    /// The JSON body of `PATCH /api/ideas/{id}`.
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("title", Value::String(self.title.clone())),
+            entry("body", Value::String(self.body.clone())),
+            entry("status", Value::String(self.status.clone())),
+            entry("favorite", Value::Bool(self.favorite)),
+        ])
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen_futures::JsFuture;
+
+    use super::{
+        ApiError, CaptureOutcome, CaptureSubmission, IdeaPatch, ShareOutcome, State, classify, parse,
+    };
+    use crate::bridge;
+    use crate::models::{
+        AssetComment, Board, FromJson, Idea, IdeaDetail, Me, PendingShare, Published, entry, object,
+        to_json,
+    };
+    use rune::rune_json::Value;
+
+    #[derive(Default)]
+    struct IdeasEnvelope {
+        ideas: Vec<Idea>,
+    }
+
+    impl FromJson for IdeasEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                ideas: value
+                    .get("ideas")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct IdeaEnvelope {
+        idea: Idea,
+    }
+
+    impl FromJson for IdeaEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                idea: value
+                    .get("idea")
+                    .map(Idea::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct BoardsEnvelope {
+        boards: Vec<Board>,
+    }
+
+    impl FromJson for BoardsEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                boards: value
+                    .get("boards")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct BoardEnvelope {
+        board: Board,
+    }
+
+    impl FromJson for BoardEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                board: value
+                    .get("board")
+                    .map(Board::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    /// Sends one request and resolves with the raw body of a 2xx answer.
+    async fn send(
+        method: &str,
+        path: &str,
+        csrf: Option<&str>,
+        json: Option<String>,
+        form: Option<web_sys::FormData>,
+    ) -> Result<String, ApiError> {
+        let window = web_sys::window().ok_or(ApiError::Network)?;
+        let headers = web_sys::Headers::new().map_err(|_| ApiError::Network)?;
+        let _ = headers.set("Accept", "application/json");
+        if let Some(csrf) = csrf {
+            let _ = headers.set("X-CSRF-Token", csrf);
+        }
+        let init = web_sys::RequestInit::new();
+        init.set_method(method);
+        init.set_headers_headers(&headers);
+        if let Some(json) = json {
+            let _ = headers.set("Content-Type", "application/json");
+            init.set_body(&JsValue::from_str(&json));
+        }
+        if let Some(form) = form {
+            init.set_body(&form);
+        }
+        let request =
+            web_sys::Request::new_with_str_and_init(path, &init).map_err(|_| ApiError::Network)?;
+        let promise = window.fetch_with_request(&request);
+        let response: web_sys::Response = JsFuture::from(promise)
+            .await
+            .map_err(|_| ApiError::Network)?
+            .dyn_into()
+            .map_err(|_| ApiError::Network)?;
+        let status = response.status();
+        let text = JsFuture::from(response.text().map_err(|_| ApiError::Network)?)
+            .await
+            .map_err(|_| ApiError::Network)?
+            .as_string()
+            .unwrap_or_default();
+        classify(status, &text)
+    }
+
+    async fn upload_asset(csrf: &str, idea_id: &str, file: JsValue) -> Result<(), ApiError> {
+        let file: web_sys::File = file.dyn_into().map_err(|_| ApiError::Network)?;
+        let name = file.name();
+        let blob: web_sys::Blob = file.unchecked_into();
+        let form = web_sys::FormData::new().map_err(|_| ApiError::Network)?;
+        form.append_with_blob_and_filename("file", &blob, &name)
+            .map_err(|_| ApiError::Network)?;
+        send(
+            "POST",
+            &format!("/api/ideas/{idea_id}/assets"),
+            Some(csrf),
+            None,
+            Some(form),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn create_idea(csrf: &str, submission: &CaptureSubmission) -> Result<Idea, ApiError> {
+        let body = to_json(&submission.to_value()).map_err(|_| ApiError::Parse)?;
+        let raw = send("POST", "/api/ideas", Some(csrf), Some(body), None).await?;
+        Ok(parse::<IdeaEnvelope>(&raw)?.idea)
+    }
+
+    async fn capture_task(
+        csrf: &str,
+        submission: CaptureSubmission,
+        existing_idea: Option<String>,
+        file: Option<JsValue>,
+    ) -> CaptureOutcome {
+        let idea_id = match existing_idea {
+            Some(id) => id,
+            None => match create_idea(csrf, &submission).await {
+                Ok(idea) => idea.id,
+                Err(err) => return CaptureOutcome::Failed(err.message()),
+            },
+        };
+        if let Some(file) = file
+            && let Err(err) = upload_asset(csrf, &idea_id, file).await
+        {
+            return CaptureOutcome::Partial {
+                idea_id,
+                message: err.message(),
+            };
+        }
+        CaptureOutcome::Saved
+    }
+
+    async fn share_task(csrf: &str, share: PendingShare) -> ShareOutcome {
+        let Some(entry) = bridge::read_share(share.id).await else {
+            return ShareOutcome::Failed {
+                message: "Der geteilte Inhalt ist nicht mehr vorhanden.".to_owned(),
+            };
+        };
+        let headline = entry.share.headline();
+        let submission = CaptureSubmission {
+            title: if headline.is_empty() {
+                "Geteilte Idee".to_owned()
+            } else {
+                headline.to_owned()
+            },
+            body: entry.share.text.clone(),
+            source_url: entry.share.url.clone(),
+            client_id: format!("share-{}", share.id as i64),
+        };
+        let idea = match create_idea(csrf, &submission).await {
+            Ok(idea) => idea,
+            Err(err) => {
+                return ShareOutcome::Failed {
+                    message: err.message(),
+                };
+            }
+        };
+        for file in entry.files {
+            if let Err(err) = upload_asset(csrf, &idea.id, file).await {
+                return ShareOutcome::Failed {
+                    message: err.message(),
+                };
+            }
+        }
+        if !bridge::delete_share(share.id).await {
+            return ShareOutcome::Failed {
+                message: "Der geteilte Inhalt konnte nicht entfernt werden.".to_owned(),
+            };
+        }
+        ShareOutcome::Saved { id: share.id }
+    }
+
+    pub fn load_me(state: &mut State, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Me, ApiError> = match send("GET", "/api/me", None, None, None).await
+            {
+                Ok(raw) => parse(&raw),
+                Err(err) => Err(err),
+            };
+            handle.update_if(move |s, _| s.apply_me(seq, result));
+        });
+    }
+
+    pub fn load_ideas(state: &mut State, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/ideas{}", state.filter.query_string());
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Vec<Idea>, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<IdeasEnvelope>(&raw).map(|answer| answer.ideas),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_ideas(seq, result));
+        });
+    }
+
+    pub fn load_idea(state: &mut State, id: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/ideas/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<IdeaDetail, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_idea(seq, result));
+        });
+    }
+
+    pub fn save_idea(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.detail_seq;
+        let patch = IdeaPatch {
+            title: state.detail_title.text.clone(),
+            body: state.detail_body.text.clone(),
+            status: state.detail_status.clone(),
+            favorite: state.detail_favorite,
+        };
+        let Ok(body) = to_json(&patch.to_value()) else {
+            return;
+        };
+        let path = format!("/api/ideas/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Idea, ApiError> =
+                match send("PATCH", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<IdeaEnvelope>(&raw).map(|answer| answer.idea),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_idea_saved(seq, result));
+        });
+    }
+
+    pub fn delete_idea(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.detail_seq;
+        let path = format!("/api/ideas/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_idea_deleted(seq, result));
+        });
+    }
+
+    pub fn save_comment(state: &mut State, idea_id: &str, asset_id: &str, comment: AssetComment) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let asset_id = asset_id.to_owned();
+        let path = format!("/api/ideas/{idea_id}/assets/{asset_id}/comment");
+        let Ok(body) = to_json(&comment.to_value()) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<AssetComment, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_comment(&asset_id, result));
+        });
+    }
+
+    pub fn load_boards(state: &mut State, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Vec<Board>, ApiError> =
+                match send("GET", "/api/boards", None, None, None).await {
+                    Ok(raw) => parse::<BoardsEnvelope>(&raw).map(|answer| answer.boards),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_boards(seq, result));
+        });
+    }
+
+    pub fn load_board(state: &mut State, id: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/boards/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Board, ApiError> = match send("GET", &path, None, None, None).await {
+                Ok(raw) => parse::<BoardEnvelope>(&raw).map(|answer| answer.board),
+                Err(err) => Err(err),
+            };
+            handle.update_if(move |s, _| s.apply_board(seq, result));
+        });
+    }
+
+    pub fn create_board(state: &mut State, idea_id: &str, title: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let body = object([
+            entry("title", Value::String(title.to_owned())),
+            entry("idea_id", Value::String(idea_id.to_owned())),
+        ]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Board, ApiError> =
+                match send("POST", "/api/boards", Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<BoardEnvelope>(&raw).map(|answer| answer.board),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_board_created(seq, result));
+        });
+    }
+
+    pub fn publish_board(state: &mut State, id: &str, password: String, expires: i32) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let body = object([
+            entry("password", Value::String(password)),
+            entry("expires_in_days", Value::Int(i64::from(expires))),
+        ]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/boards/{id}/publications");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Published, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_published(seq, result));
+        });
+    }
+
+    pub fn revoke_publication(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let path = format!("/api/publications/{id}/revoke");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("POST", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_revoked(seq, result));
+        });
+    }
+
+    pub fn save_capture(state: &mut State, submission: CaptureSubmission) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.capture_seq;
+        let existing = state.capture_idea_id.clone();
+        let file = bridge::picked_file_value();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = capture_task(&csrf, submission, existing, file).await;
+            handle.update_if(move |s, _| s.apply_capture(seq, outcome));
+        });
+    }
+
+    pub fn accept_share(state: &mut State, share: PendingShare) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.share_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = share_task(&csrf, share).await;
+            handle.update_if(move |s, _| s.apply_share(seq, outcome));
+        });
+    }
+
+    pub fn forget_share(id: f64) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = bridge::delete_share(id).await;
+        });
+    }
+}
+#[cfg(target_arch = "wasm32")]
+pub use web::{
+    accept_share, create_board, delete_idea, forget_share, load_board, load_boards, load_idea,
+    load_ideas, load_me, publish_board, revoke_publication, save_capture, save_comment, save_idea,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::{CaptureSubmission, State};
+    use crate::models::{AssetComment, PendingShare};
+
+    pub fn load_me(_: &mut State, _: u64) {}
+    pub fn load_ideas(_: &mut State, _: u64) {}
+    pub fn load_idea(_: &mut State, _: &str, _: u64) {}
+    pub fn save_idea(_: &mut State, _: &str) {}
+    pub fn delete_idea(_: &mut State, _: &str) {}
+    pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
+    pub fn load_boards(_: &mut State, _: u64) {}
+    pub fn load_board(_: &mut State, _: &str, _: u64) {}
+    pub fn create_board(_: &mut State, _: &str, _: &str) {}
+    pub fn publish_board(_: &mut State, _: &str, _: String, _: i32) {}
+    pub fn revoke_publication(_: &mut State, _: &str) {}
+    pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
+    pub fn accept_share(_: &mut State, _: PendingShare) {}
+    pub fn forget_share(_: f64) {}
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{
+    accept_share, create_board, delete_idea, forget_share, load_board, load_boards, load_idea,
+    load_ideas, load_me, publish_board, revoke_publication, save_capture, save_comment, save_idea,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_maps_statuses_to_typed_errors() {
+        assert_eq!(classify(200, "{}"), Ok("{}".to_owned()));
+        assert_eq!(classify(401, "unauthorized"), Err(ApiError::Unauthorized));
+        assert_eq!(classify(403, "csrf"), Err(ApiError::Forbidden));
+        assert_eq!(classify(500, "boom"), Err(ApiError::Server));
+        let err = classify(400, r#"{"error":"invalid_source_url","message":"bad url"}"#);
+        assert_eq!(
+            err,
+            Err(ApiError::Client {
+                code: "invalid_source_url".to_owned(),
+                message: "bad url".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn client_errors_keep_the_backend_text() {
+        let err = ApiError::Client {
+            code: "invalid_status".to_owned(),
+            message: "unknown status".to_owned(),
+        };
+        assert_eq!(err.message(), "unknown status");
+    }
+}

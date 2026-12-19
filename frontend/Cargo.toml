@@ -1,0 +1,38 @@
+[package]
+name = "ideas-web"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rune = { workspace = true, default-features = false, features = [
+    "web-browser",
+    "text-edit",
+    "virtual-list",
+    "json",
+    "embedded-sans",
+    "embedded-mono",
+    "a11y-tree",
+] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+js-sys = "=0.3.106"
+web-sys = { version = "=0.3.106", features = [
+    "Blob",
+    "File",
+    "FormData",
+    "Headers",
+    "Request",
+    "RequestInit",
+    "Response",
+    "Window",
+] }
+wasm-bindgen-futures = "=0.4.79"
+
+[features]
+# `scripts/web-build.sh --dual-gpu` builds the WebGL2 fallback with this feature.
+webgl = ["rune/webgl"]

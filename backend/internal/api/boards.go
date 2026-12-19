@@ -1,0 +1,199 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/publication"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
+)
+
+type createBoardRequest struct {
+	Title    string `json:"title"`
+	Template string `json:"template"`
+	IdeaID   string `json:"idea_id"`
+}
+
+func (s *Server) createBoard(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	var req createBoardRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	req.Title = strings.TrimSpace(req.Title)
+	if len([]rune(req.Title)) > 200 || len(req.Template) > 50 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "title or template is too long")
+		return
+	}
+	if req.IdeaID != "" {
+		if _, err := s.store.GetIdea(r.Context(), user.ID, req.IdeaID); err != nil {
+			s.failStore(w, r, err)
+			return
+		}
+	}
+	b, err := s.store.CreateBoard(r.Context(), user.ID, req.IdeaID, req.Title, req.Template)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"board": b})
+}
+
+func (s *Server) listBoards(w http.ResponseWriter, r *http.Request) {
+	boards, err := s.store.Boards(r.Context(), session(r).User.ID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"boards": boards})
+}
+
+func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
+	b, err := s.store.Board(r.Context(), session(r).User.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"board": b})
+}
+
+type putBoardRequest struct {
+	Sections []store.Section `json:"sections"`
+}
+
+func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	var req putBoardRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	if len(req.Sections) > 50 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "too many sections")
+		return
+	}
+	blocks := 0
+	for _, sec := range req.Sections {
+		if len([]rune(sec.Title)) > 200 {
+			s.fail(w, r, http.StatusBadRequest, "invalid_input", "section title is too long")
+			return
+		}
+		for _, b := range sec.Blocks {
+			blocks++
+			if b.Kind != "image" && b.Kind != "text" {
+				s.fail(w, r, http.StatusBadRequest, "invalid_input", "block kind must be image or text")
+				return
+			}
+			if len([]rune(b.Text)) > 5000 {
+				s.fail(w, r, http.StatusBadRequest, "invalid_input", "block text is too long")
+				return
+			}
+		}
+	}
+	if blocks > 500 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "too many blocks")
+		return
+	}
+	if err := s.store.ReplaceBoardContent(r.Context(), user.ID, id, req.Sections); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	b, err := s.store.Board(r.Context(), user.ID, id)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"board": b})
+}
+
+func (s *Server) deleteBoard(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteBoard(r.Context(), session(r).User.ID, r.PathValue("id")); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type publishRequest struct {
+	Password      string `json:"password"`
+	ExpiresInDays int    `json:"expires_in_days"`
+}
+
+func (s *Server) publishBoard(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	boardID := r.PathValue("id")
+	var req publishRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > 3650 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "expires_in_days must be between 0 and 3650")
+		return
+	}
+	var expires time.Time
+	if req.ExpiresInDays > 0 {
+		expires = time.Now().Add(time.Duration(req.ExpiresInDays) * 24 * time.Hour)
+	}
+	res, err := s.pub.Publish(r.Context(), user.ID, boardID, req.Password, expires)
+	if err != nil {
+		switch {
+		case errors.Is(err, publication.ErrRedAsset):
+			s.fail(w, r, http.StatusConflict, "red_asset", "a red marked image cannot be published")
+		case errors.Is(err, publication.ErrPasswordTooLong):
+			s.fail(w, r, http.StatusBadRequest, "invalid_input", "password is too long")
+		default:
+			s.failStore(w, r, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"publication": res.Publication,
+		"token":       res.Token,
+		"url":         res.URL,
+	})
+}
+
+func (s *Server) revokePublication(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	if _, err := s.store.Publication(r.Context(), user.ID, id); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	if err := s.store.RevokePublication(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) publicationPDF(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	p, err := s.store.Publication(r.Context(), user.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	var snap publication.Snapshot
+	if err := json.Unmarshal([]byte(p.Snapshot), &snap); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	data, err := s.pub.PDF(r.Context(), p, snap)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writePDF(w, data)
+}
+
+func writePDF(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", `inline; filename="moodboard.pdf"`)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}

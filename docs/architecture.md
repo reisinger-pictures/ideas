@@ -1,0 +1,240 @@
+# Architektur
+
+Dieses Dokument beschreibt das Zielbild von Ideas v0.1.0, die tragenden Entscheidungen und den
+Stand im Baum. Es ist bewusst ehrlich: was noch nicht implementiert ist, wird als geplant
+gekennzeichnet.
+
+Siehe auch: [README](../README.md) · [Betriebsanleitung](betrieb.md) · [CHANGELOG](../CHANGELOG.md)
+
+## Überblick
+
+Ein Dienst, ein Container, ein Daten-Volume. Das Go-Backend liefert die API und die öffentlichen
+Gastseiten aus; die angemeldete Anwendung ist eine Rune-PWA im Browser. Es gibt keine separaten
+Daemons für Datenbank, Cache oder Warteschlange.
+
+```
+Android-Share-Target / Desktop-Paste / Drop
+              │
+     Rune-PWA (Rust/WASM)  +  schlanke Browser-Brücke
+              │  HTTPS/JSON          (Manifest, Service Worker,
+              │                       IndexedDB, Datei-/Audiozugriff)
+              ▼
+        Go-Backend (ein Prozess)
+        ├── OIDC / Authentik (Authorization Code + PKCE)
+        ├── SQLite (WAL, FTS5, Fremdschlüssel, Migrationen)
+        ├── Medien-Dateisystem außerhalb des Webroots
+        ├── persistente Jobs mit Leases und Wiederholungen
+        ├── KI-Adapter (Hans oder OpenAI-kompatibel, optional)
+        ├── lokale Transkription (kurzlebiger Prozess, optional)
+        └── serverseitige Gastseiten (HTML) für Veröffentlichungen
+```
+
+## Komponenten
+
+- **Go-Backend** – modular aufgebauter Dienst: `auth`, `config`, `media`, `store` und die
+  HTTP-Schicht. Ein Prozess, ein Binary, keine verteilten Zustände.
+- **Rune-Frontend** – die produktive Inbox als Rune-App (Rust/WASM), inklusive Fotokarten,
+  Texterfassung, Touch-Scroll und Dateiauswahl.
+- **Browser-Brücke** – minimales JavaScript nur für das, was WASM nicht selbst kann: Manifest,
+  Service Worker, IndexedDB, Datei- und Audiozugriff, Clipboard, Navigation und native
+  Eingabefelder.
+- **SQLite** – alle strukturierten Daten; Medien liegen als Dateien daneben.
+- **Job-Runner** – Hintergrundarbeit (Linkimport, Transkription, KI, PDF) als Zeilen in der
+  Datenbank, mit Lease, Zeitlimit, begrenzten Wiederholungen und Wiederanlauf nach Neustart.
+- **KI-Adapter** – optionaler Text-Adapter; ohne ihn bleiben Erfassung, Organisation, Vorlagen,
+  Freigaben und PDF vollständig nutzbar.
+- **Transkription** – kurzlebiger lokaler Prozess mit Modell-Cache; kein stiller Cloud-Fallback.
+- **OIDC** – Anmeldung über Authentik, explizite Allowlist.
+- **Gastseiten** – öffentliche, responsive HTML-Seiten aus dem veröffentlichten Stand, ohne
+  Anmeldung und ohne GPU-Anforderung.
+
+## Entscheidungen
+
+**E1 · Rune ist auf einen Commit gepinnt.**
+Rune kommt aus `anomalyco/rune`, gepinnt auf den vollständigen SHA
+`594fa750d1bba3fdd0071c08f6d51f43c3ac8901` (Dev-Zweig). Der Dev-Zweig wird nie umgeschrieben;
+Upgrades erfolgen bewusst durch einen neuen Pin samt Lockfile- und Toolchain-Anpassung. Ein
+beweglicher Branch wäre kein reproduzierbarer Build. *Status: Pin in `Cargo.toml` und in der
+Web-Shell dokumentiert; Rune-Inbox im Baum.*
+
+**E2 · Go als modularer Dienst, kein Microservice-Split.**
+Ein Prozess mit klar getrennten Paketen ist für einen Einzelplatz-Server einfacher zu betreiben,
+zu sichern und zu debuggen. *Status: Grundgerüst im Baum.*
+
+**E3 · SQLite mit WAL, FTS5, Fremdschlüsseln und Migrationen.**
+WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
+die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
+transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
+(`store.Open`, `migrations/0001_init.sql`, `migrations/0002_indexes.sql`).*
+
+**E4 · Originale liegen außerhalb des Webroots.**
+Der Webserver kann nur ausdrücklich erzeugte, bereinigte Ableitungen ausliefern. Originale,
+private Kommentare und Metadaten bleiben unerreichbar. *Status: im Baum (`media.Importer`,
+Ablage unter `media/orig` und `media/preview`).*
+
+**E5 · Ein `compose.yaml` für alles.**
+App, Volume und Healthcheck in einer Datei; TLS macht der bestehende Reverse Proxy. Kein zweiter
+Dienst, kein Docker-Socket im Container. Das Testprofil ist ein Profil derselben Datei, keine
+zweite Compose-Datei. *Status: `compose.yaml` mit `app`- und `test`-Service im Baum.*
+
+**E6 · Veröffentlichungen sind unveränderliche Snapshots.**
+Beim Veröffentlichen wird eine serverseitige Kopie der ausgewählten Texte und bereinigten
+Bildvarianten erzeugt. Spätere Entwurfsänderungen berühren den Stand nicht; Widerruf, Ablauf und
+Passwort gelten sofort. Eine nachträgliche Rot-Markierung eines Assets blockiert alle betroffenen
+Stände. *Status: Schema im Baum (`publications`, `publication_assets`, `share_links`); Funktion
+geplant (I13).*
+
+**E7 · Hintergrundarbeit sind Zeilen mit Lease.**
+Jobs sind persistent, idempotent (Dedupe-Schlüssel), haben ein Zeitlimit und begrenzte
+Wiederholungen. Ein abgestürzter Prozess hinterlässt keine halben Datensätze; nach dem Neustart
+läuft die Arbeit weiter. *Status: Schema im Baum (`jobs`, `store/jobs.go`); Runner geplant.*
+
+**E8 · Zugriff beginnt immer beim Eigentümer.**
+Jedes private Objekt trägt `owner_id`; jede Abfrage filtert darauf und prüft auch bei erratenen
+IDs. Interne Leserechte sind explizite, personengebundene Zeilen in `idea_grants`, keine
+Eigentumsübertragung. Ein privater Personenvermerk (`person_links`) erzeugt nie Zugriff.
+*Status: Schema und Teile der Abfragen im Baum; Durchsetzung in allen Endpunkten geplant
+(I04, I12, I16).*
+
+**E9 · OIDC mit expliziter Allowlist.**
+Authorization Code mit PKCE, State und Nonce, validiertem Issuer und Audience; serverseitige
+Sessions, CSRF-Schutz, Logout, sichere Cookies. Ein gültiger Login eines nicht gelisteten
+Kontos erzeugt weder Session noch Datenzugriff. *Status: im Baum (`auth`), Ende-zu-Ende mit
+Authentik offen (I04).*
+
+**E10 · Testmodus nur auf Loopback.**
+`IDEAS_TEST_MODE=1` erlaubt Test-Identitäten ohne SSO, aber nur für Loopback- oder private
+Container-Adressen. Im Testprofil wird der Port ausschließlich an `127.0.0.1` gebunden.
+Produktivstart ohne OIDC-Konfiguration bricht mit Feldnamen ab. *Status: im Baum
+(`auth.TestLogin`, `config.Validate`, `compose.yaml`).*
+
+**E11 · Gastseiten sind serverseitiges HTML.**
+Besucher brauchen weder Konto noch WebGPU. Die Seite entsteht aus demselben freigegebenen
+Layoutmodell wie Vorschau und PDF. *Status: geplant (I13).*
+
+**E12 · KI ist optional und revisionsgebunden.**
+Ergebnisse werden an die Ideen-Revision gebunden, aus der sie entstanden sind; eine verspätete
+Antwort überschreibt keine neuere Bearbeitung. Bestätigte Vorgaben und Ausschlüsse werden nicht
+überschrieben, Rot-markierte Bilder nie gesendet. Ohne KI funktioniert alles andere.
+*Status: Konfiguration und Tabellen im Baum; Adapter und Jobs geplant (I10).*
+
+**E13 · Qualitätsschranken ab dem ersten Commit.**
+`ratchet` prüft Go-, Rust- und Browser-Code gegen eine Baseline; CI läuft bei jedem PR und auf
+`main`. Fehlende Abdeckung wird durch native Toolchains ergänzt. *Status: im Baum
+(`ratchet.config.jsonc`, `ratchet.baseline.json`, `.github/workflows/ci.yml`, `scripts/check.sh`).*
+
+Abdeckung und Ergänzung (Stand I01):
+
+| Bereich | ratchet-Regel | Ergänzende native Prüfung |
+| --- | --- | --- |
+| Go-Backend | `todo-markers`, `go-panic` (textuell) | `gofmt`, `go vet`, `go test -tags sqlite_fts5` |
+| Rust/Rune-Frontend | `todo-markers`, `rust-unsafe` (textuell) | `cargo fmt`, `cargo clippy -D warnings`, `cargo test` |
+| Browser-Brücke (JS/Service Worker) | `todo-markers` | `node --check`, Playwright-E2E |
+| Repository-Regeln | Preset `agent-rules` (AGENTS.md vorhanden/benannt/Zeilenlimit, Plan-Status, unverifizierte Commits, unangetastete Gates) | Review pro Änderung |
+
+Der Negativfall wurde temporär nachgewiesen: eine Datei mit einem `TODO`-Marker ließ
+`ratchet check` mit `FAIL todo-markers 1 > 0` und Exit 1 scheitern; nach Entfernen war der Lauf
+wieder grün (9/9 Gates). Pauschale Ausnahmen gibt es nicht.
+
+## Datenmodell
+
+Alle IDs sind zufällige, präfixierte Text-IDs; Zeitstempel sind RFC-3339-Strings in UTC. Private
+Tabellen hängen über `owner_id` an `users`.
+
+| Tabelle | Zweck | Bezug |
+| --- | --- | --- |
+| `users` | SSO-Konto (Issuer, Subject, E-Mail, Anzeigename) | Wurzel |
+| `ideas` | Idee mit Titel, Text, Status, Favorit, Archiv, Client-ID | `owner_id` |
+| `idea_revisions` | nachvollziehbare Fassungen einer Idee | über `idea_id` |
+| `assets` | Original-Metadaten (Art, MIME, Größe, Maße, SHA-256, Rot/Gelb) | `owner_id`, `idea_id` |
+| `idea_assets` | Zuordnung Bild ↔ Idee mit Rohtext und Übernehmen/Ändern/Vermeiden | über beide |
+| `sources` | importierte Links mit Titel und Abrufzeit | über `idea_id` |
+| `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
+| `person_links` | privater Vermerk zu einer Person; gewährt nie Zugriff | `owner_id` |
+| `idea_grants` | explizites Leserecht für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-/Textblöcken | `owner_id` |
+| `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
+| `publication_assets` | bereinigte Ableitungen im Freigabestand | über `publication_id` |
+| `share_links` | Links; gespeichert wird nur der Token-Hash | über `publication_id` |
+| `selections` | Auswahl/Favoriten der Empfänger eines Links | über `share_link_id` |
+| `jobs` | persistente Hintergrundarbeit mit Lease, Versuchen, Fehler | `owner_id` |
+| `ai_results` | KI-Ausgabe, gebunden an Ideen-Revision und Art | über `idea_id` |
+| `sessions` | serverseitige Sitzungen mit CSRF-Token und Ablauf | `user_id` |
+| `idea_search` | FTS5-Index über Titel, Text, Kommentare, Transkripte | Joins prüfen Eigentümer erneut |
+
+`0002_indexes.sql` ergänzt einen eindeutigen Index auf `sources(idea_id, url)` (idempotenter
+Linkimport) und einen Index auf `publication_assets(asset_id)` für die Sperrprüfung pro
+Veröffentlichung.
+
+## API-Oberfläche (Zielbild)
+
+Der Router wird mit I02 angelegt. Die exakten Pfade werden dann hier nachgeführt. Bereits im
+Baum erkennbar sind:
+
+| Gruppe | Inhalt | Zugang |
+| --- | --- | --- |
+| Anmeldung | Login-Start, `/auth/callback`, Logout, Test-Login | Browser; Test-Login nur Loopback im Testmodus |
+| Ideen | Anlegen, Lesen, Ändern, Löschen, Status, Archiv, Tags, Favoriten, Suche | angemeldetes Konto, eigentümergebunden |
+| Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen | Eigentümer; Leser nur freigegebene Felder |
+| Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
+| KI | Vorschläge und Varianten anfordern, Ergebnis übernehmen | Eigentümer, nur zulässige Assets |
+| Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
+| Interne Freigabe | Leserechte vergeben und widerrufen (`/p/`) | Eigentümer |
+| Veröffentlichung | Vorschau, veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
+| PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
+| Öffentlich | Gastseite (`/s/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
+| Share Target | POST multipart von Android (`/share`) | Web-Shell, puffert lokal |
+| Betrieb | `/healthz` | intern (Compose-Healthcheck) |
+
+## Stand im Baum
+
+Vorhanden:
+
+- `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
+- `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
+  (`0001_init.sql`, `0002_indexes.sql`) und Abfragen für Ideen, Assets, Boards, Jobs, Sessions,
+  Benutzer und Extras.
+- `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
+  Sessions, CSRF-Prüfung, Loopback-Test-Login.
+- `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
+  JPEG-Vorschauen, Rot/Gelb-Erkennung aus Dateiname und XMP-Label.
+- `frontend/` – erste Rune-Inbox (Texterfassung, lokale Liste, Neu/Gesehen) mit nativem
+  Headless-Test; noch ohne Serveranbindung.
+- `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
+  App-Shell im Cache) und Offline-Seite.
+- `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger
+  Build.
+- `tests/e2e` – Playwright-Gerüst.
+- Repository-Grundlage – `AGENTS.md`, `ratchet.config.jsonc`, `ratchet.baseline.json`,
+  `scripts/check.sh`, CI-Workflow.
+
+In Arbeit bzw. noch nicht vollständig: HTTP-Einstiegspunkt und Router (`backend/cmd/server`),
+vollständige Endpunkt- und Autorisierungs-Tests, alle Bedienfunktionen der Inbox, Diktat, KI,
+Moodboard-Layout, Freigaben, Gastseiten und PDF. Der Milestone v0.1.0 führt den Detailstand.
+
+## Offene Risiken
+
+| Risiko | Wirkung | Umgang |
+| --- | --- | --- |
+| Rune ist eine Vorabversion vom Dev-Zweig | API-Änderungen beim Upgrade | Fester SHA-Pin, bewusste Upgrades, Lockfiles, CI-Build |
+| Kein WebGPU im Browser | Nur WebGL2-Pfad oder erklärende Ansicht | Dual-Build; ohne beide Pfade klare Fehlerseite statt weißer Seite (I02/I15) |
+| Transkriptionsmodell wird nicht mitgeliefert | Diktat ohne Modell nicht nutzbar | Klare Fehlermeldung, dokumentierte Modellbereitstellung (I09) |
+| Speicherziel unter 100 MiB im Leerlauf | Ressourcenverbrauch auf dem Server | Erst in I16 gemessen; bei Überschreitung Ursache dokumentieren statt beschönigen |
+| SQLite ist ein Einzelinstanz-System | Kein horizontales Skalieren | Ein Container, ein Volume; Backup statt Parallelbetrieb |
+| SSRF beim Linkimport | Zugriff auf interne Netze | Öffentliche Ziele, DNS- und Verbindungsprüfung, jede Weiterleitung erneut prüfen (I08) |
+| Race zwischen Freigabeprüfung und Veröffentlichung | Gesperrtes Bild könnte im Snapshot landen | Snapshot-Erzeugung und Sperrprüfung serverseitig serialisieren (I13) |
+| Leere Allowlist im Produktivbetrieb | Niemand kann sich anmelden | Bewusster sicherer Default: Code lässt niemanden zu, `.env.example` verlangt mindestens einen Eintrag |
+| Ressourcen- und Zeitlimits | Große Bilder, PDF, Transkription | Grenzen in Konfiguration und Jobs; Messungen in I16 |
+
+## Sicherheitsmodell
+
+- Authentifizierung über OIDC, Autorisierung über `owner_id` und explizite Grants.
+- Cookies `HttpOnly` und `SameSite=Lax`, `Secure` bei HTTPS; CSRF-Token für schreibende
+  Anfragen; zusätzliche Origin-Prüfung.
+- Uploads werden am tatsächlichen Inhalt geprüft, nicht an der Endung; Größe, Pixelzahl und
+  Format sind begrenzt.
+- Metadaten werden vor jeder Ausgabe an Dritte entfernt; Rot/Gelb wird vor dem Entfernen gelesen.
+- Secrets werden nie geloggt (`config.String()` gibt nur Ja/Nein-Zustände aus).
+- Keine Fremdtracker auf Gastseiten, keine Tokens in Logs, keine öffentlichen Caches.
+
+Betrieb, Backup und Fehlerbehebung: [betrieb.md](betrieb.md).
