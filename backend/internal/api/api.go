@@ -68,6 +68,10 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("GET /auth/login", s.auth.Login)
 	mux.HandleFunc("GET /auth/callback", s.auth.Callback)
+	// GET /auth/logout stays for plain link navigation and is deliberately
+	// unguarded: a cross-site logout can only end the victim's session, never
+	// act with it. The POST variant below is origin-checked, and the session
+	// cookie is HttpOnly, SameSite=Lax and Secure in production.
 	mux.HandleFunc("GET /auth/logout", s.auth.Logout)
 	mux.HandleFunc("POST /auth/logout", s.originOnly(s.auth.Logout))
 	mux.HandleFunc("POST /auth/test-login", s.originOnly(s.auth.TestLogin))

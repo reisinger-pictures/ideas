@@ -114,6 +114,11 @@ func (c Config) Validate() error {
 		if strings.HasPrefix(c.PublicURL, "http://localhost") || strings.HasPrefix(c.PublicURL, "http://127.0.0.1") {
 			errs = append(errs, errors.New("IDEAS_PUBLIC_URL must be the real public origin outside test mode"))
 		}
+		if c.PublicURL != "" {
+			if u, err := url.Parse(c.PublicURL); err != nil || u.Scheme != "https" || u.Host == "" {
+				errs = append(errs, errors.New("IDEAS_PUBLIC_URL must be an https origin outside test mode (cookies are Secure only over TLS)"))
+			}
+		}
 		if c.OIDC.Issuer == "" {
 			errs = append(errs, errors.New("IDEAS_OIDC_ISSUER is required (or set IDEAS_TEST_MODE=1 for a loopback test server)"))
 		}
@@ -128,6 +133,18 @@ func (c Config) Validate() error {
 }
 
 func (c Config) RedirectURL() string { return c.PublicURL + "/auth/callback" }
+
+// CookiesSecure reports whether browser cookies must carry the Secure
+// attribute. It follows the public origin: an https deployment always sets
+// Secure cookies, even if a caller forgot to set the flag. Validate requires
+// https outside test mode, so production cookies are always Secure.
+func (c Config) CookiesSecure() bool {
+	if c.SecureCookies {
+		return true
+	}
+	u, err := url.Parse(c.PublicURL)
+	return err == nil && u.Scheme == "https"
+}
 
 func env(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {

@@ -114,6 +114,136 @@ func TestSessionAndCSRF(t *testing.T) {
 	}
 }
 
+func sessionCookieOf(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestSessionSlidingExpiry(t *testing.T) {
+	st := testStore(t)
+	cfg := testConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.SessionTTL = 2 * time.Hour
+	m, err := New(context.Background(), cfg, st)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	ctx := context.Background()
+	u, err := st.UpsertUser(ctx, "test", "ada@example.test", "ada@example.test", "Ada")
+	if err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+
+	resolve := func(id string) (*httptest.ResponseRecorder, bool) {
+		req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: id})
+		rec := httptest.NewRecorder()
+		seen := false
+		m.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, seen = From(r.Context())
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, req)
+		return rec, seen
+	}
+
+	t.Run("past half of the TTL is extended", func(t *testing.T) {
+		id := "sess_half"
+		if err := st.CreateSession(ctx, id, u.ID, "csrf", time.Now().Add(30*time.Minute)); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		rec, seen := resolve(id)
+		if !seen {
+			t.Fatalf("session was not resolved")
+		}
+		c := sessionCookieOf(t, rec)
+		if c == nil {
+			t.Fatalf("renewed session must refresh the cookie")
+		}
+		want := time.Now().Add(cfg.SessionTTL)
+		if c.Expires.Before(want.Add(-time.Minute)) {
+			t.Fatalf("cookie expiry %v was not extended to about %v", c.Expires, want)
+		}
+		row, err := st.Session(ctx, id)
+		if err != nil {
+			t.Fatalf("read renewed session: %v", err)
+		}
+		if row.ExpiresAt.Before(want.Add(-time.Minute)) {
+			t.Fatalf("store expiry %v was not extended", row.ExpiresAt)
+		}
+	})
+
+	t.Run("before half of the TTL is untouched", func(t *testing.T) {
+		id := "sess_fresh"
+		if err := st.CreateSession(ctx, id, u.ID, "csrf", time.Now().Add(90*time.Minute)); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		rec, seen := resolve(id)
+		if !seen {
+			t.Fatalf("session was not resolved")
+		}
+		if c := sessionCookieOf(t, rec); c != nil {
+			t.Fatalf("a fresh session must not be extended, got cookie %v", c)
+		}
+	})
+
+	t.Run("an expired session is never revived", func(t *testing.T) {
+		id := "sess_dead"
+		if err := st.CreateSession(ctx, id, u.ID, "csrf", time.Now().Add(-time.Minute)); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		rec, seen := resolve(id)
+		if seen {
+			t.Fatalf("an expired session must not resolve")
+		}
+		if c := sessionCookieOf(t, rec); c != nil {
+			t.Fatalf("an expired session must not get a renewed cookie, got %v", c)
+		}
+		if _, err := st.Session(ctx, id); err == nil {
+			t.Fatalf("the expired session row must stay dead")
+		}
+	})
+}
+
+func TestSessionCookieAttributesInProduction(t *testing.T) {
+	st := testStore(t)
+	cfg := testConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.TestMode = false
+	cfg.PublicURL = "https://ideas.example.test"
+	cfg.SecureCookies = false // https alone must force Secure
+	m := &Manager{cfg: cfg, store: st}
+	u, err := st.UpsertUser(context.Background(), "test", "ada@example.test", "ada@example.test", "Ada")
+	if err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if err := m.startSession(rec, req, User{ID: u.ID, Email: u.Email, DisplayName: u.DisplayName}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	c := sessionCookieOf(t, rec)
+	if c == nil {
+		t.Fatalf("no session cookie")
+	}
+	if !c.HttpOnly {
+		t.Errorf("session cookie must be HttpOnly")
+	}
+	if c.SameSite != http.SameSiteLaxMode {
+		t.Errorf("session cookie SameSite = %v, want Lax", c.SameSite)
+	}
+	if !c.Secure {
+		t.Errorf("session cookie must be Secure in production")
+	}
+	if c.Path != "/" {
+		t.Errorf("session cookie path = %q", c.Path)
+	}
+}
+
 func TestTestLoginRefusedOutsideTestMode(t *testing.T) {
 	st := testStore(t)
 	m := &Manager{cfg: config.Config{TestMode: false}, store: st}

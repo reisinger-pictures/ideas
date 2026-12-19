@@ -211,6 +211,34 @@ func TestSessionCleanup(t *testing.T) {
 	}
 }
 
+func TestExtendSessionOnlyLive(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "extend@example.test")
+	if err := st.CreateSession(ctx, "sess_live", u.ID, "csrf", time.Now().Add(30*time.Minute)); err != nil {
+		t.Fatalf("create live session: %v", err)
+	}
+	if err := st.CreateSession(ctx, "sess_dead", u.ID, "csrf", time.Now().Add(-time.Minute)); err != nil {
+		t.Fatalf("create expired session: %v", err)
+	}
+
+	expires := time.Now().Add(2 * time.Hour)
+	if ok, err := st.ExtendSession(ctx, "sess_live", expires); err != nil || !ok {
+		t.Fatalf("live session must be extended: ok=%v err=%v", ok, err)
+	}
+	var stored string
+	if err := st.DB.QueryRow(`SELECT expires_at FROM sessions WHERE id = ?`, "sess_live").Scan(&stored); err != nil {
+		t.Fatalf("read expiry: %v", err)
+	}
+	if stored != FormatTime(expires) {
+		t.Fatalf("stored expiry = %q, want %q", stored, FormatTime(expires))
+	}
+
+	if ok, err := st.ExtendSession(ctx, "sess_dead", expires); err != nil || ok {
+		t.Fatalf("expired session must not be extended: ok=%v err=%v", ok, err)
+	}
+}
+
 func tokenHash(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])

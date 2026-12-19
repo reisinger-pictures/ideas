@@ -43,6 +43,23 @@ func (s *Store) Session(ctx context.Context, id string) (SessionRecord, error) {
 	return rec, nil
 }
 
+// ExtendSession moves the expiry of a live session forward. The WHERE clause
+// keeps an expired row untouched, so a session that lapsed between lookup and
+// renewal can never be revived. It reports whether a row was updated.
+func (s *Store) ExtendSession(ctx context.Context, id string, expires time.Time) (bool, error) {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE sessions SET expires_at = ? WHERE id = ? AND expires_at > ?`,
+		FormatTime(expires), id, Now())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	_, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
 	return err
