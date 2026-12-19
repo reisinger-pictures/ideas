@@ -79,6 +79,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/ideas/{id}", s.require(s.deleteIdea))
 	mux.HandleFunc("POST /api/ideas/{id}/assets", s.require(s.uploadAsset))
 	mux.HandleFunc("POST /api/ideas/{id}/assets/{assetID}/comment", s.require(s.commentAsset))
+	mux.HandleFunc("POST /api/ideas/{id}/assets/{assetID}/transcribe", s.require(s.transcribeAsset))
 	mux.HandleFunc("POST /api/ideas/{id}/tags", s.require(s.setTags))
 	mux.HandleFunc("POST /api/ideas/{id}/grants", s.require(s.createGrant))
 	mux.HandleFunc("DELETE /api/ideas/{id}/grants/{userID}", s.require(s.revokeGrant))

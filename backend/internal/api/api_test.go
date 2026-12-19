@@ -36,6 +36,11 @@ type testApp struct {
 
 func newTestApp(t *testing.T) *testApp {
 	t.Helper()
+	return newTestAppWith(t, nil)
+}
+
+func newTestAppWith(t *testing.T, mutate func(*config.Config)) *testApp {
+	t.Helper()
 	dataDir := t.TempDir()
 	webDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<html>SPA-INDEX</html>"), 0o600); err != nil {
@@ -55,6 +60,9 @@ func newTestApp(t *testing.T) *testApp {
 		MaxUploadBytes: 5 << 20,
 		MaxPixels:      1_000_000,
 		TestMode:       true,
+	}
+	if mutate != nil {
+		mutate(&cfg)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	am, err := auth.New(context.Background(), cfg, st)
@@ -224,6 +232,75 @@ func TestHealthzAndSPAFallback(t *testing.T) {
 	if strings.Contains(body(t, resp), "SPA-INDEX") {
 		t.Fatalf("API paths must never fall back to the SPA")
 	}
+}
+
+func TestTranscribeAssetEnqueuesOnce(t *testing.T) {
+	a := newTestAppWith(t, func(c *config.Config) {
+		c.Transcribe.Command = "true {input} {output}"
+	})
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+	ideaID := a.createIdea(alice, "Diktat")["id"].(string)
+
+	// A tiny RIFF/WAVE header is enough: the importer detects audio by magic
+	// bytes, the transcription command itself never runs in this test.
+	up := a.upload(alice, ideaID, "diktat.wav", []byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("audio upload = %d", up.StatusCode)
+	}
+	audioID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	path := "/api/ideas/" + ideaID + "/assets/" + audioID + "/transcribe"
+
+	if resp := a.jsonRequest(bob, http.MethodPost, path, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign transcribe = %d", resp.StatusCode)
+	}
+	resp := a.jsonRequest(alice, http.MethodPost, path, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("transcribe = %d", resp.StatusCode)
+	}
+	job := decode(t, resp)["job"].(map[string]any)
+	jobID := job["id"].(string)
+	if job["kind"] != "transcribe" {
+		t.Fatalf("job = %+v", job)
+	}
+
+	// The same request is idempotent, an explicit retry gets a fresh job.
+	again := decode(t, a.jsonRequest(alice, http.MethodPost, path, nil))["job"].(map[string]any)
+	if again["id"] != jobID {
+		t.Fatalf("duplicate request created a second job: %v != %s", again["id"], jobID)
+	}
+	retried := decode(t, a.jsonRequest(alice, http.MethodPost, path, map[string]bool{"retry": true}))["job"].(map[string]any)
+	if retried["id"] == jobID {
+		t.Fatalf("explicit retry reused the failed job")
+	}
+
+	// Images are not transcribable.
+	up = a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("image upload = %d", up.StatusCode)
+	}
+	imageID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/assets/"+imageID+"/transcribe", nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("image transcribe = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestTranscribeAssetDisabled(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Ohne Modell")["id"].(string)
+	up := a.upload(alice, ideaID, "diktat.wav", []byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("audio upload = %d", up.StatusCode)
+	}
+	audioID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/assets/"+audioID+"/transcribe", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("disabled transcribe = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
 }
 
 func TestCSRFRequiredForMutations(t *testing.T) {
