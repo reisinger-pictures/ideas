@@ -7,7 +7,7 @@ use crate::models::{
     Asset, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS, Session,
     status_label,
 };
-use crate::state::{CommentDraft, State};
+use crate::state::{CommentDraft, DictationPhase, State};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -631,15 +631,19 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             ));
         }
         Load::Ready(detail) => {
+            let mut content = col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(12.0)
+                .child(detail_editor(state, detail, t, dark));
+            if detail.is_owner() {
+                content = content.child(dictation_card(state, t, dark));
+            }
             body = body.child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .shrink()
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .scroll_edge_fade(12.0)
-                    .child(detail_editor(state, detail, t, dark))
+                content
                     .child(assets_section(state, detail, cx, t, dark))
                     .child(sources_section(detail, t, dark)),
             );
@@ -777,6 +781,191 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         );
     }
     card
+}
+
+// --- dictation -------------------------------------------------------------
+
+fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
+    let phase = state.dictation;
+    let status = match phase {
+        DictationPhase::Idle => "Sprich deine Notiz ein oder tippe sie.",
+        DictationPhase::Recording => "Aufnahme läuft …",
+        DictationPhase::Stopping => "Aufnahme wird verarbeitet …",
+        DictationPhase::Recorded => "Aufnahme bereit.",
+        DictationPhase::Uploading => "Audio wird hochgeladen …",
+        DictationPhase::Transcribing => "Wird transkribiert … Das kann etwas dauern.",
+        DictationPhase::Ready => "Transkript bereit.",
+        DictationPhase::Error => "Das hat nicht geklappt.",
+        DictationPhase::Deleting => "Audio wird gelöscht …",
+    };
+    let mut card = col()
+        .key("dictation")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(text("Diktat").font(type_::TITLE).color(t.text))
+        .child(
+            text(status.to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if let Some(hint) = &state.dictation_hint {
+        card = card.child(
+            el().key("dictation-hint")
+                .w_full()
+                .padding(8.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .child(
+                    text(hint.clone())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    if let Some(audio) = &state.dictation_audio {
+        card = card.child(
+            text(format!("{} · {}", audio.mime, audio.size_label()))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if let Some(transcript) = &state.dictation_transcript {
+        card = card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Transkript")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    el().key("dictation-transcript")
+                        .w_full()
+                        .padding(10.0)
+                        .radius(10.0)
+                        .fill(t.control_track)
+                        .child(text(transcript.clone()).font(type_::BODY).color(t.text)),
+                ),
+        );
+    }
+    if let Some(error) = &state.dictation_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+
+    let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
+    match phase {
+        DictationPhase::Idle => {
+            actions = actions.child(
+                action("dictation-record", "Aufnehmen", true, true, t, dark)
+                    .on_press(|s: &mut State| s.record_dictation()),
+            );
+        }
+        DictationPhase::Recording => {
+            actions = actions
+                .child(
+                    action("dictation-stop", "Stopp", true, true, t, dark)
+                        .on_press(|s: &mut State| s.stop_dictation()),
+                )
+                .child(
+                    action("dictation-discard", "Verwerfen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.discard_dictation()),
+                );
+        }
+        DictationPhase::Recorded => {
+            actions = actions
+                .child(
+                    action(
+                        "dictation-transcribe",
+                        "Transkribieren",
+                        true,
+                        true,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.transcribe_dictation()),
+                )
+                .child(
+                    action("dictation-repeat", "Wiederholen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.repeat_dictation()),
+                )
+                .child(
+                    action("dictation-discard", "Verwerfen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.discard_dictation()),
+                );
+        }
+        DictationPhase::Ready => {
+            if state.dictation_accepted {
+                actions = actions.child(
+                    text("Übernommen.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+                if state.dictation_asset_id.is_some() {
+                    actions = actions.child(
+                        action("dictation-delete", "Audio löschen", true, false, t, dark)
+                            .on_press(|s: &mut State| s.delete_dictation_audio()),
+                    );
+                } else {
+                    actions = actions.child(
+                        action("dictation-discard", "Fertig", true, false, t, dark)
+                            .on_press(|s: &mut State| s.discard_dictation()),
+                    );
+                }
+            } else {
+                actions = actions
+                    .child(
+                        action(
+                            "dictation-accept",
+                            "Übernehmen",
+                            state.dictation_note_target().is_some(),
+                            true,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State| s.accept_dictation()),
+                    )
+                    .child(
+                        action("dictation-discard", "Verwerfen", true, false, t, dark)
+                            .on_press(|s: &mut State| s.discard_dictation()),
+                    );
+            }
+        }
+        DictationPhase::Error => {
+            actions = actions
+                .child(
+                    action(
+                        "dictation-repeat",
+                        if state.dictation_asset_id.is_some() {
+                            "Erneut transkribieren"
+                        } else {
+                            "Wiederholen"
+                        },
+                        true,
+                        true,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.repeat_dictation()),
+                )
+                .child(
+                    action("dictation-delete", "Löschen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.delete_dictation_audio()),
+                );
+        }
+        DictationPhase::Stopping
+        | DictationPhase::Uploading
+        | DictationPhase::Transcribing
+        | DictationPhase::Deleting => {}
+    }
+    card.child(actions)
 }
 
 fn assets_section(

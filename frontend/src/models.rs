@@ -278,6 +278,31 @@ pub const COMMENT_FIELDS: [(&str, &str); 4] = [
     ("avoid", "Vermeiden"),
 ];
 
+/// One stored AI result of an idea (`ai_results` of the detail answer).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AIResult {
+    pub id: String,
+    pub revision: i32,
+    pub kind: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+impl FromJson for AIResult {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            revision: i32_field(value, "revision"),
+            kind: string_field(value, "kind"),
+            content: string_field(value, "content"),
+            created_at: string_field(value, "created_at"),
+        })
+    }
+}
+
+/// Kind of the AI result that holds a dictation transcript.
+pub const TRANSCRIPT_KIND: &str = "transcript";
+
 /// `GET /api/ideas/{id}`.
 #[derive(Clone, Debug, Default)]
 pub struct IdeaDetail {
@@ -286,12 +311,20 @@ pub struct IdeaDetail {
     pub assets: Vec<Asset>,
     pub sources: Vec<Source>,
     pub comments: HashMap<String, AssetComment>,
+    pub ai_results: Vec<AIResult>,
 }
 
 impl IdeaDetail {
     /// Whether the account may edit and delete this idea.
     pub fn is_owner(&self) -> bool {
         self.role == "owner"
+    }
+
+    /// The newest transcript result, when the transcription produced text.
+    pub fn transcript(&self) -> Option<&AIResult> {
+        self.ai_results
+            .iter()
+            .find(|result| result.kind == TRANSCRIPT_KIND && !result.content.trim().is_empty())
     }
 }
 
@@ -329,6 +362,11 @@ impl FromJson for IdeaDetail {
                 .transpose()?
                 .unwrap_or_default(),
             comments,
+            ai_results: value
+                .get("ai_results")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -684,5 +722,25 @@ mod tests {
         let json = to_json(&comment.to_value()).expect("json");
         assert!(json.contains("\"raw\":\"a\""));
         assert!(json.contains("\"avoid\":\"d\""));
+    }
+
+    #[test]
+    fn detail_parses_ai_results_and_finds_the_transcript() {
+        let raw = r#"{"idea":{"id":"idea_1"},"ai_results":[
+            {"id":"ai_1","revision":2,"kind":"caption","content":"Alt","created_at":"2026-01-01T00:00:02Z"},
+            {"id":"ai_2","revision":2,"kind":"transcript","content":"Hallo Welt.","created_at":"2026-01-01T00:00:01Z"}
+        ]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert_eq!(detail.ai_results.len(), 2);
+        let transcript = detail.transcript().expect("transcript");
+        assert_eq!(transcript.id, "ai_2");
+        assert_eq!(transcript.content, "Hallo Welt.");
+    }
+
+    #[test]
+    fn an_empty_transcript_does_not_count() {
+        let raw = r#"{"idea":{},"ai_results":[{"id":"ai_1","kind":"transcript","content":"  "}]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert!(detail.transcript().is_none());
     }
 }

@@ -46,6 +46,10 @@ impl ApiError {
                 "red_asset" => {
                     "Ein rot markiertes Bild kann nicht veröffentlicht werden.".to_owned()
                 }
+                "transcribe_disabled" => {
+                    "Diktat ist auf diesem Server nicht eingerichtet.".to_owned()
+                }
+                "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
                 "too_large" => "Die Datei ist zu groß.".to_owned(),
                 "unsupported" => "Dieser Dateityp wird nicht unterstützt.".to_owned(),
                 _ if message.is_empty() => "Die Anfrage wurde abgelehnt.".to_owned(),
@@ -191,8 +195,8 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AssetComment, Board, FromJson, Idea, IdeaDetail, Me, PendingShare, Published, entry,
-        object, to_json,
+        Asset, AssetComment, Board, FromJson, Idea, IdeaDetail, Me, PendingShare, Published,
+        TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -224,6 +228,23 @@ mod web {
                 idea: value
                     .get("idea")
                     .map(Idea::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct AssetEnvelope {
+        asset: Asset,
+    }
+
+    impl FromJson for AssetEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                asset: value
+                    .get("asset")
+                    .map(Asset::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -305,14 +326,14 @@ mod web {
         classify(status, &text)
     }
 
-    async fn upload_asset(csrf: &str, idea_id: &str, file: JsValue) -> Result<(), ApiError> {
+    async fn upload_asset(csrf: &str, idea_id: &str, file: JsValue) -> Result<Asset, ApiError> {
         let file: web_sys::File = file.dyn_into().map_err(|_| ApiError::Network)?;
         let name = file.name();
         let blob: web_sys::Blob = file.unchecked_into();
         let form = web_sys::FormData::new().map_err(|_| ApiError::Network)?;
         form.append_with_blob_and_filename("file", &blob, &name)
             .map_err(|_| ApiError::Network)?;
-        send(
+        let raw = send(
             "POST",
             &format!("/api/ideas/{idea_id}/assets"),
             Some(csrf),
@@ -320,7 +341,7 @@ mod web {
             Some(form),
         )
         .await?;
-        Ok(())
+        parse::<AssetEnvelope>(&raw).map(|answer| answer.asset)
     }
 
     async fn create_idea(csrf: &str, submission: &CaptureSubmission) -> Result<Idea, ApiError> {
@@ -616,6 +637,149 @@ mod web {
         });
     }
 
+    /// How often and how long the app waits for a transcription result.
+    const TRANSCRIPT_POLL_ATTEMPTS: u32 = 40;
+    const TRANSCRIPT_POLL_INTERVAL_MS: i32 = 3000;
+
+    /// Polls the idea detail until a transcript newer than `baseline` appears.
+    async fn poll_transcript(idea_id: &str, baseline: Option<String>) -> Result<String, String> {
+        let path = format!("/api/ideas/{idea_id}");
+        for attempt in 0..TRANSCRIPT_POLL_ATTEMPTS {
+            if attempt > 0 {
+                bridge::sleep_ms(TRANSCRIPT_POLL_INTERVAL_MS).await;
+            }
+            match send("GET", &path, None, None, None).await {
+                Ok(raw) => {
+                    let Ok(detail) = parse::<IdeaDetail>(&raw) else {
+                        continue;
+                    };
+                    let Some(result) = detail.ai_results.iter().find(|result| {
+                        result.kind == TRANSCRIPT_KIND && !result.content.trim().is_empty()
+                    }) else {
+                        continue;
+                    };
+                    if baseline.as_deref() != Some(result.id.as_str()) {
+                        return Ok(result.content.clone());
+                    }
+                }
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized.message()),
+                Err(ApiError::Forbidden) => return Err(ApiError::Forbidden.message()),
+                // A transient network or server error is retried with the next poll.
+                Err(_) => {}
+            }
+        }
+        Err(
+            "Die Transkription dauert zu lange. Du kannst sie erneut anfordern oder das Audio löschen."
+                .to_owned(),
+        )
+    }
+
+    /// Uploads the recording (once), requests the transcription and polls for it.
+    pub fn start_dictation(state: &mut State) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Some(idea_id) = state.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let seq = state.dictation_seq;
+        let asset_id = state.dictation_asset_id.clone();
+        let retry = state.dictation_requested;
+        let baseline = state
+            .detail
+            .ready()
+            .and_then(|detail| detail.transcript())
+            .map(|result| result.id.clone());
+        let file = if asset_id.is_none() {
+            bridge::recorded_audio_value()
+        } else {
+            None
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let asset_id = match asset_id {
+                Some(id) => id,
+                None => {
+                    let Some(file) = file else {
+                        handle.update_if(move |s, _| {
+                            s.apply_dictation_uploaded(
+                                seq,
+                                Err("Keine Aufnahme vorhanden.".to_owned()),
+                            )
+                        });
+                        return;
+                    };
+                    match upload_asset(&csrf, &idea_id, file).await {
+                        Ok(asset) => {
+                            bridge::clear_recorded_audio();
+                            let id = asset.id.clone();
+                            handle.update_if(move |s, _| s.apply_dictation_uploaded(seq, Ok(id)));
+                            asset.id
+                        }
+                        Err(err) => {
+                            handle.update_if(move |s, _| {
+                                s.apply_dictation_uploaded(seq, Err(err.message()))
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+            let path = format!("/api/ideas/{idea_id}/assets/{asset_id}/transcribe");
+            let body = to_json(&object([entry("retry", Value::Bool(retry))]))
+                .unwrap_or_else(|_| "{}".to_owned());
+            match send("POST", &path, Some(&csrf), Some(body), None).await {
+                Ok(_) => {
+                    handle.update_if(move |s, _| s.apply_dictation_requested(seq, Ok(())));
+                }
+                Err(err) => {
+                    handle.update_if(move |s, _| {
+                        s.apply_dictation_requested(seq, Err(err.message()))
+                    });
+                    return;
+                }
+            }
+            let result = poll_transcript(&idea_id, baseline).await;
+            handle.update_if(move |s, _| s.apply_dictation_transcript(seq, result));
+        });
+    }
+
+    /// Deletes the audio asset of the current attempt.
+    pub fn delete_dictation_asset(state: &mut State) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Some(id) = state.dictation_asset_id.clone() else {
+            return;
+        };
+        let seq = state.dictation_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/assets/{id}");
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.message());
+            handle.update_if(move |s, _| s.apply_dictation_deleted(seq, result));
+        });
+    }
+
+    /// Best-effort deletion when an attempt is dropped or repeated.
+    pub fn forget_asset(state: &State, id: &str) {
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let id = id.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/assets/{id}");
+            let _ = send("DELETE", &path, Some(&csrf), None, None).await;
+        });
+    }
+
     pub fn accept_share(state: &mut State, share: PendingShare) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -638,8 +802,9 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, create_board, delete_idea, forget_share, load_board, load_boards, load_idea,
-    load_ideas, load_me, publish_board, revoke_publication, save_capture, save_comment, save_idea,
+    accept_share, create_board, delete_dictation_asset, delete_idea, forget_asset, forget_share,
+    load_board, load_boards, load_idea, load_ideas, load_me, publish_board, revoke_publication,
+    save_capture, save_comment, save_idea, start_dictation,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -661,11 +826,15 @@ mod native {
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
     pub fn accept_share(_: &mut State, _: PendingShare) {}
     pub fn forget_share(_: f64) {}
+    pub fn start_dictation(_: &mut State) {}
+    pub fn delete_dictation_asset(_: &mut State) {}
+    pub fn forget_asset(_: &State, _: &str) {}
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, create_board, delete_idea, forget_share, load_board, load_boards, load_idea,
-    load_ideas, load_me, publish_board, revoke_publication, save_capture, save_comment, save_idea,
+    accept_share, create_board, delete_dictation_asset, delete_idea, forget_asset, forget_share,
+    load_board, load_boards, load_idea, load_ideas, load_me, publish_board, revoke_publication,
+    save_capture, save_comment, save_idea, start_dictation,
 };
 
 #[cfg(test)]
