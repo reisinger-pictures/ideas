@@ -92,7 +92,11 @@ func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
-	if a.Kind != "image" {
+	// A red mark blocks every derivative for third parties, even when the
+	// reader holds a grant on the idea; the owner still sees their own file.
+	// Yellow stays visible until the anonymized-preview approval exists
+	// (tracked in I05).
+	if a.Kind != "image" || (a.Red && a.OwnerID != user.ID) {
 		s.notFound(w, r)
 		return
 	}
