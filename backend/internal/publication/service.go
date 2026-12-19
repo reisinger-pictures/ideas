@@ -238,10 +238,10 @@ func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) (
 		for _, b := range sec.Blocks {
 			switch b.Kind {
 			case "text":
-				if out.Text != "" {
-					out.Text += "\n"
+				if strings.TrimSpace(b.Text) == "" {
+					continue
 				}
-				out.Text += b.Text
+				out.Blocks = append(out.Blocks, pdf.Block{Text: b.Text})
 			case "image":
 				name, ok := derivative[b.AssetID]
 				if !ok {
@@ -251,7 +251,7 @@ func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) (
 				if err != nil {
 					continue
 				}
-				out.Images = append(out.Images, pdf.Image{Path: path, Caption: b.Text})
+				out.Blocks = append(out.Blocks, pdf.Block{Image: &pdf.Image{Path: path, Caption: b.Text}})
 			}
 		}
 		doc.Sections = append(doc.Sections, out)

@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"image"
@@ -29,9 +30,10 @@ import (
 )
 
 type testApp struct {
-	t      *testing.T
-	server *httptest.Server
-	store  *store.Store
+	t       *testing.T
+	server  *httptest.Server
+	store   *store.Store
+	dataDir string
 }
 
 func newTestApp(t *testing.T) *testApp {
@@ -73,7 +75,7 @@ func newTestAppWith(t *testing.T, mutate func(*config.Config)) *testApp {
 	pub := &publication.Service{Store: st, DataDir: dataDir, PublicURL: cfg.PublicURL}
 	srv := httptest.NewServer(api.New(cfg, st, am, im, pub, logger).Routes())
 	t.Cleanup(srv.Close)
-	return &testApp{t: t, server: srv, store: st}
+	return &testApp{t: t, server: srv, store: st, dataDir: dataDir}
 }
 
 type testUser struct {
@@ -520,6 +522,90 @@ func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
 	}
 }
 
+func TestPublicationPDFKeepsBlockOrder(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Reihenfolge")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+	content := map[string]any{
+		"sections": []map[string]any{{
+			"title": "Kapitel",
+			"kind":  "gallery",
+			"blocks": []map[string]any{
+				{"kind": "text", "text": "Vorher"},
+				{"kind": "image", "asset_id": assetID, "text": "Bild"},
+				{"kind": "text", "text": "Nachher"},
+			},
+		}},
+	}
+	resp = a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("publish = %d", resp.StatusCode)
+	}
+	token := decode(t, resp)["token"].(string)
+
+	pdf := []byte(body(t, a.do(a.newClient(), http.MethodGet, "/p/"+token+"/pdf", nil, nil, "")))
+	page := pdfPageContent(pdf)
+	before := bytes.Index(page, utf16be("Vorher"))
+	image := bytes.Index(page, []byte(" Do Q"))
+	after := bytes.Index(page, utf16be("Nachher"))
+	if before < 0 || image < 0 || after < 0 {
+		t.Fatalf("missing parts in the PDF content: before=%d image=%d after=%d", before, image, after)
+	}
+	if !(before < image && image < after) {
+		t.Fatalf("block order changed: text=%d image=%d text=%d", before, image, after)
+	}
+}
+
+// utf16be encodes text the way fpdf writes UTF-8 font strings into a content
+// stream, so a test can look for it without parsing the whole PDF.
+func utf16be(s string) []byte {
+	var out []byte
+	for _, r := range s {
+		out = append(out, byte(r>>8), byte(r))
+	}
+	return out
+}
+
+// pdfPageContent returns the decompressed page content streams. The font and
+// image streams are skipped because only content streams contain text
+// operators.
+func pdfPageContent(data []byte) []byte {
+	var out []byte
+	for {
+		i := bytes.Index(data, []byte("stream\n"))
+		if i < 0 {
+			return out
+		}
+		data = data[i+len("stream\n"):]
+		j := bytes.Index(data, []byte("endstream"))
+		if j < 0 {
+			return out
+		}
+		raw := bytes.TrimSuffix(data[:j], []byte("\n"))
+		if zr, err := zlib.NewReader(bytes.NewReader(raw)); err == nil {
+			if plain, err := io.ReadAll(zr); err == nil && bytes.Contains(plain, []byte("Tj")) {
+				out = append(out, plain...)
+			}
+			zr.Close()
+		}
+		data = data[j+len("endstream"):]
+	}
+}
+
 func TestPublicationPasswordFlow(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")
@@ -583,9 +669,33 @@ func TestPublicationPasswordFlow(t *testing.T) {
 	resp.Body.Close()
 
 	resp = a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, "")
-	pdf := body(t, resp)
-	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(pdf, "%PDF-") {
+	pdf := []byte(body(t, resp))
+	if resp.StatusCode != http.StatusOK || !bytes.HasPrefix(pdf, []byte("%PDF-")) {
 		t.Fatalf("public pdf = %d", resp.StatusCode)
+	}
+	// The PDF embeds exactly the cleaned preview of the approved image, not
+	// the original upload with its file name and metadata.
+	var derivative string
+	if err := a.store.DB.QueryRow(
+		`SELECT derivative_name FROM publication_assets WHERE publication_id = ? AND asset_id = ?`,
+		pubID, assetID).Scan(&derivative); err != nil {
+		t.Fatalf("derivative: %v", err)
+	}
+	previewBytes, err := os.ReadFile(filepath.Join(a.dataDir, "media", "pub", pubID, derivative))
+	if err != nil {
+		t.Fatalf("read preview: %v", err)
+	}
+	if got := bytes.Count(pdf, []byte("/Subtype /Image")); got != 1 {
+		t.Fatalf("embedded images = %d, want 1", got)
+	}
+	if !bytes.Contains(pdf, previewBytes) {
+		t.Fatalf("the PDF must embed the cleaned preview bytes")
+	}
+	if bytes.Contains(pdf, []byte("strand.jpg")) {
+		t.Fatalf("the PDF leaks the original file name")
+	}
+	if bytes.Contains(pdf, []byte("Exif")) || bytes.Contains(pdf, []byte("http://ns.adobe.com/xap")) {
+		t.Fatalf("the PDF carries image metadata")
 	}
 
 	// Owner PDF endpoint works, and a second user cannot use it.
@@ -603,6 +713,16 @@ func TestPublicationPasswordFlow(t *testing.T) {
 	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("revoked link = %d", resp.StatusCode)
 	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked pdf = %d, want 404", resp.StatusCode)
+	}
+	// Unlike the public link, the owner PDF stays available after revocation:
+	// the stand and its data belong to the owner (see publicationPDF).
+	resp = a.do(alice.client, http.MethodGet, "/api/publications/"+pubID+"/pdf", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner pdf after revoke = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
 }
 
 func TestPublicationPasswordAttemptsAreLimited(t *testing.T) {
@@ -675,6 +795,15 @@ func TestExpiredPublicationIsGone(t *testing.T) {
 	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expired link = %d", resp.StatusCode)
 	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired pdf = %d, want 404", resp.StatusCode)
+	}
+	// The owner keeps the stand after expiry; only the public link is gone.
+	resp := a.do(alice.client, http.MethodGet, "/api/publications/"+pubID+"/pdf", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner pdf after expiry = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
 }
 
 func TestShareTargetRedirect(t *testing.T) {
