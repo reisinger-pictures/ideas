@@ -1,0 +1,188 @@
+package media
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"testing"
+)
+
+func testImage(w, h int) image.Image {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x * 20), G: uint8(y * 30), B: 90, A: 255})
+		}
+	}
+	return img
+}
+
+func makeJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, testImage(w, h), &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makePNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, testImage(w, h)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// insertSegment puts a JPEG segment directly after SOI.
+func insertSegment(data []byte, marker byte, payload []byte) []byte {
+	seg := []byte{0xff, marker}
+	var length [2]byte
+	binary.BigEndian.PutUint16(length[:], uint16(len(payload)+2))
+	seg = append(seg, length[:]...)
+	seg = append(seg, payload...)
+	out := make([]byte, 0, len(data)+len(seg))
+	out = append(out, data[:2]...)
+	out = append(out, seg...)
+	out = append(out, data[2:]...)
+	return out
+}
+
+func jpegWithOrientation(t *testing.T, orientation int) []byte {
+	t.Helper()
+	data := makeJPEG(t, 8, 6)
+	tiff := []byte{
+		'I', 'I', 42, 0, 8, 0, 0, 0,
+		1, 0,
+		0x12, 0x01, 3, 0, 1, 0, 0, 0, byte(orientation), 0, 0, 0,
+		0, 0, 0, 0,
+	}
+	payload := append([]byte("Exif\x00\x00"), tiff...)
+	return insertSegment(data, 0xe1, payload)
+}
+
+func jpegWithXMPLabel(t *testing.T, label string) []byte {
+	t.Helper()
+	data := makeJPEG(t, 8, 6)
+	xmp := []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmp:Label="` + label + `"/></rdf:RDF></x:xmpmeta>`)
+	return insertSegment(data, 0xe1, append([]byte("http://ns.adobe.com/xap/1.0/\x00"), xmp...))
+}
+
+func newImporter(t *testing.T, maxPixels int64) *Importer {
+	t.Helper()
+	return &Importer{DataDir: t.TempDir(), MaxBytes: 10 << 20, MaxPixels: maxPixels}
+}
+
+func TestSaveJPEGDerivesCleanPreview(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	res, err := im.Save(bytes.NewReader(makeJPEG(t, 40, 30)), "urlaub.jpg")
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if res.Kind != "image" || res.Width != 40 || res.Height != 30 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.Red || res.Yellow {
+		t.Fatalf("plain image must not be marked: %+v", res)
+	}
+	if _, err := os.Stat(OriginalPath(im.DataDir, res.StoredName)); err != nil {
+		t.Fatalf("original missing: %v", err)
+	}
+	if _, err := os.Stat(PreviewPath(im.DataDir, res.StoredName)); err != nil {
+		t.Fatalf("preview missing: %v", err)
+	}
+}
+
+func TestSavePNG(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	res, err := im.Save(bytes.NewReader(makePNG(t, 12, 9)), "grafik.png")
+	if err != nil {
+		t.Fatalf("save png: %v", err)
+	}
+	if res.Kind != "image" || res.Width != 12 || res.Height != 9 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestRedViaFileName(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	res, err := im.Save(bytes.NewReader(makeJPEG(t, 10, 10)), "strand-Rot.jpg")
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if !res.Red {
+		t.Fatalf("a -Rot file name must mark the asset red")
+	}
+}
+
+func TestRedAndYellowViaXMP(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	red, err := im.Save(bytes.NewReader(jpegWithXMPLabel(t, "Rot")), "bild.jpg")
+	if err != nil {
+		t.Fatalf("save red xmp: %v", err)
+	}
+	if !red.Red {
+		t.Fatalf("XMP label Rot must mark the asset red")
+	}
+	yellow, err := im.Save(bytes.NewReader(jpegWithXMPLabel(t, "Gelb")), "bild2.jpg")
+	if err != nil {
+		t.Fatalf("save yellow xmp: %v", err)
+	}
+	if yellow.Red || !yellow.Yellow {
+		t.Fatalf("XMP label Gelb must mark the asset yellow: %+v", yellow)
+	}
+}
+
+func TestEXIFOrientationIsApplied(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	res, err := im.Save(bytes.NewReader(jpegWithOrientation(t, 6)), "gedreht.jpg")
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if res.Width != 6 || res.Height != 8 {
+		t.Fatalf("orientation 6 must swap the dimensions, got %dx%d", res.Width, res.Height)
+	}
+}
+
+func TestOversizedPixelsRejected(t *testing.T) {
+	im := newImporter(t, 10)
+	_, err := im.Save(bytes.NewReader(makeJPEG(t, 20, 20)), "gross.jpg")
+	if !errors.Is(err, ErrTooManyPixels) {
+		t.Fatalf("expected ErrTooManyPixels, got %v", err)
+	}
+	if _, err := os.Stat(PreviewPath(im.DataDir, "unused")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("no preview must exist after a rejected image")
+	}
+}
+
+func TestCorruptImageRejected(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	data := append([]byte{0xff, 0xd8, 0xff, 0xe0}, bytes.Repeat([]byte{0x41}, 32)...)
+	_, err := im.Save(bytes.NewReader(data), "kaputt.jpg")
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported, got %v", err)
+	}
+}
+
+func TestTooLargeRejected(t *testing.T) {
+	im := &Importer{DataDir: t.TempDir(), MaxBytes: 8, MaxPixels: 1_000_000}
+	_, err := im.Save(bytes.NewReader(makeJPEG(t, 4, 4)), "gross.jpg")
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("expected ErrTooLarge, got %v", err)
+	}
+}
+
+func TestExifOrientationBoundsChecked(t *testing.T) {
+	if got := exifOrientation([]byte{0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff}); got != 0 {
+		t.Fatalf("corrupt exif must return 0, got %d", got)
+	}
+	if got := tiffOrientation([]byte("II*\x00\xff\xff\xff\xff")); got != 0 {
+		t.Fatalf("out of range IFD must return 0, got %d", got)
+	}
+}

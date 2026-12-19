@@ -1,0 +1,161 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
+)
+
+func chatServer(t *testing.T, content string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"role": "assistant", "content": content}},
+			},
+		})
+	}))
+}
+
+func TestCompleteValidatesSchema(t *testing.T) {
+	srv := chatServer(t, `{"title": "Ein Titel"}`)
+	defer srv.Close()
+	c := New(srv.URL, "", "test-model")
+	c.HTTP = srv.Client()
+	out, err := c.Complete(context.Background(), "system", "user", schemaFor("title"))
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if out["title"] != "Ein Titel" {
+		t.Fatalf("unexpected answer: %+v", out)
+	}
+}
+
+func TestCompleteAcceptsFencedJSON(t *testing.T) {
+	srv := chatServer(t, "```json\n{\"summary\": \"Kurz\"}\n```")
+	defer srv.Close()
+	c := New(srv.URL, "", "test-model")
+	c.HTTP = srv.Client()
+	out, err := c.Complete(context.Background(), "system", "user", schemaFor("summary"))
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if out["summary"] != "Kurz" {
+		t.Fatalf("unexpected answer: %+v", out)
+	}
+}
+
+func TestCompleteRejectsInvalidAnswers(t *testing.T) {
+	cases := []string{
+		`{"title": 42}`,
+		`{"title": "ok", "extra": "not allowed"}`,
+		`{"other": "missing title"}`,
+		`not json at all`,
+	}
+	for _, content := range cases {
+		srv := chatServer(t, content)
+		c := New(srv.URL, "", "test-model")
+		c.HTTP = srv.Client()
+		if _, err := c.Complete(context.Background(), "system", "user", schemaFor("title")); err == nil {
+			t.Errorf("answer %q must be rejected", content)
+		}
+		srv.Close()
+	}
+}
+
+func TestCompleteLimitViolation(t *testing.T) {
+	srv := chatServer(t, `{"tags": ["a", "b", "c", "d", "e", "f"]}`)
+	defer srv.Close()
+	c := New(srv.URL, "", "test-model")
+	c.HTTP = srv.Client()
+	if _, err := c.Complete(context.Background(), "system", "user", schemaFor("tags")); err == nil {
+		t.Fatalf("more than five tags must be rejected")
+	}
+}
+
+func TestUnconfigured(t *testing.T) {
+	c := New("", "", "")
+	if _, err := c.Complete(context.Background(), "s", "u", Schema{}); !errors.Is(err, ErrUnconfigured) {
+		t.Fatalf("expected ErrUnconfigured, got %v", err)
+	}
+}
+
+func TestHandlerStaleRevisionIsNoop(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	u, err := st.UpsertUser(ctx, "test", "a@example.test", "a@example.test", "A")
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	idea, err := st.CreateIdea(ctx, u.ID, "Titel", "Notiz", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	payload, _ := json.Marshal(JobPayload{IdeaID: idea.ID, Revision: 99, Kind: "title"})
+	h := Handler(New("", "", ""), st)
+	if err := h(ctx, store.Job{OwnerID: u.ID, Kind: "ai-variant", Payload: string(payload)}); err != nil {
+		t.Fatalf("a stale revision must be a silent no-op, got %v", err)
+	}
+	results, err := st.AIResults(ctx, u.ID, idea.ID)
+	if err != nil {
+		t.Fatalf("ai results: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("stale revision must not store a result: %+v", results)
+	}
+}
+
+func TestHandlerUnconfiguredFailsClearly(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	u, err := st.UpsertUser(ctx, "test", "a@example.test", "a@example.test", "A")
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	idea, err := st.CreateIdea(ctx, u.ID, "Titel", "Notiz", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	rev, err := st.IdeaRevision(ctx, idea.ID)
+	if err != nil {
+		t.Fatalf("revision: %v", err)
+	}
+	payload, _ := json.Marshal(JobPayload{IdeaID: idea.ID, Revision: rev, Kind: "summary"})
+	h := Handler(New("", "", ""), st)
+	err = h(ctx, store.Job{OwnerID: u.ID, Kind: "ai-variant", Payload: string(payload)})
+	if !errors.Is(err, ErrUnconfigured) {
+		t.Fatalf("expected ErrUnconfigured, got %v", err)
+	}
+}
+
+func TestPromptsContainOnlyIdeaText(t *testing.T) {
+	in := Input{Title: "Strand", Body: "Sonnenuntergang am Meer", Tags: []string{"urlaub"}}
+	for _, build := range []func(Input) (string, string){TitlePrompt, TagsPrompt, SummaryPrompt, PresentationPrompt, VariantsPrompt} {
+		_, user := build(in)
+		if !strings.Contains(user, "Strand") || !strings.Contains(user, "Sonnenuntergang am Meer") {
+			t.Fatalf("prompt lost the idea text: %q", user)
+		}
+		if strings.Contains(user, ".jpg") || strings.Contains(user, "/") {
+			t.Fatalf("prompt must not contain file names or paths: %q", user)
+		}
+	}
+}

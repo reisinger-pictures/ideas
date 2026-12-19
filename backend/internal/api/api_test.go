@@ -1,0 +1,625 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/api"
+	"github.com/reisinger-pictures/ideas/backend/internal/auth"
+	"github.com/reisinger-pictures/ideas/backend/internal/config"
+	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/publication"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
+)
+
+type testApp struct {
+	t      *testing.T
+	server *httptest.Server
+	store  *store.Store
+}
+
+func newTestApp(t *testing.T) *testApp {
+	t.Helper()
+	dataDir := t.TempDir()
+	webDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<html>SPA-INDEX</html>"), 0o600); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := config.Config{
+		Addr:           ":0",
+		DataDir:        dataDir,
+		WebDir:         webDir,
+		PublicURL:      "http://127.0.0.1",
+		SessionTTL:     time.Hour,
+		MaxUploadBytes: 5 << 20,
+		MaxPixels:      1_000_000,
+		TestMode:       true,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	am, err := auth.New(context.Background(), cfg, st)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	im := &media.Importer{DataDir: dataDir, MaxBytes: cfg.MaxUploadBytes, MaxPixels: cfg.MaxPixels}
+	pub := &publication.Service{Store: st, DataDir: dataDir, PublicURL: cfg.PublicURL}
+	srv := httptest.NewServer(api.New(cfg, st, am, im, pub, logger).Routes())
+	t.Cleanup(srv.Close)
+	return &testApp{t: t, server: srv, store: st}
+}
+
+type testUser struct {
+	id     string
+	email  string
+	csrf   string
+	client *http.Client
+}
+
+func (a *testApp) newClient() *http.Client {
+	a.t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		a.t.Fatalf("cookie jar: %v", err)
+	}
+	return &http.Client{
+		Jar:     jar,
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (a *testApp) do(c *http.Client, method, path string, body io.Reader, u *testUser, contentType string) *http.Response {
+	a.t.Helper()
+	req, err := http.NewRequest(method, a.server.URL+path, body)
+	if err != nil {
+		a.t.Fatalf("request: %v", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if u != nil && method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("X-CSRF-Token", u.csrf)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		a.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func (a *testApp) jsonRequest(u *testUser, method, path string, payload any) *http.Response {
+	a.t.Helper()
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			a.t.Fatalf("marshal: %v", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	return a.do(u.client, method, path, body, u, "application/json")
+}
+
+func decode(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return out
+}
+
+func body(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return string(raw)
+}
+
+func (a *testApp) login(email string) *testUser {
+	a.t.Helper()
+	c := a.newClient()
+	form := url.Values{"email": {email}, "name": {"Nutzer " + email}}
+	resp := a.do(c, http.MethodPost, "/auth/test-login", strings.NewReader(form.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		a.t.Fatalf("test login status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	me := decode(a.t, a.do(c, http.MethodGet, "/api/me", nil, nil, ""))
+	user, ok := me["user"].(map[string]any)
+	if !ok {
+		a.t.Fatalf("no user in /api/me: %+v", me)
+	}
+	return &testUser{id: user["id"].(string), email: email, csrf: me["csrf"].(string), client: c}
+}
+
+func (a *testApp) createIdea(u *testUser, title string) map[string]any {
+	a.t.Helper()
+	resp := a.jsonRequest(u, http.MethodPost, "/api/ideas", map[string]string{"title": title, "body": "Geheimer Text"})
+	if resp.StatusCode != http.StatusCreated {
+		a.t.Fatalf("create idea status = %d", resp.StatusCode)
+	}
+	out := decode(a.t, resp)
+	return out["idea"].(map[string]any)
+}
+
+func testJPEG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 32, 24))
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 32; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x * 5), G: uint8(y * 8), B: 120, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func (a *testApp) upload(u *testUser, ideaID, name string, data []byte) *http.Response {
+	a.t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, err := mw.CreateFormFile("file", name)
+	if err != nil {
+		a.t.Fatalf("multipart: %v", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		a.t.Fatalf("multipart write: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		a.t.Fatalf("multipart close: %v", err)
+	}
+	return a.do(u.client, http.MethodPost, "/api/ideas/"+ideaID+"/assets", &buf, u, mw.FormDataContentType())
+}
+
+func TestHealthzAndSPAFallback(t *testing.T) {
+	a := newTestApp(t)
+	c := a.newClient()
+
+	resp := a.do(c, http.MethodGet, "/healthz", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	for _, path := range []string{"/", "/ideas/abc", "/boards"} {
+		resp := a.do(c, http.MethodGet, path, nil, nil, "")
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body(t, resp), "SPA-INDEX") {
+			t.Fatalf("%s must fall back to index.html", path)
+		}
+	}
+	resp = a.do(c, http.MethodGet, "/api/does-not-exist", nil, nil, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown API path = %d", resp.StatusCode)
+	}
+	if strings.Contains(body(t, resp), "SPA-INDEX") {
+		t.Fatalf("API paths must never fall back to the SPA")
+	}
+}
+
+func TestCSRFRequiredForMutations(t *testing.T) {
+	a := newTestApp(t)
+	u := a.login("csrf@example.test")
+	req, err := http.NewRequest(http.MethodPost, a.server.URL+"/api/ideas", strings.NewReader(`{"title":"x"}`))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := u.client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("mutation without CSRF token = %d", resp.StatusCode)
+	}
+}
+
+func TestCrossAccountDenial(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+
+	idea := a.createIdea(alice, "Geheime Idee")
+	ideaID := idea["id"].(string)
+
+	if resp := a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign idea read = %d", resp.StatusCode)
+	}
+	resp := a.jsonRequest(bob, http.MethodPatch, "/api/ideas/"+ideaID, map[string]string{"title": "geklaut"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign idea patch = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(bob, http.MethodDelete, "/api/ideas/"+ideaID, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign idea delete = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Search never leaks another account's ideas.
+	search := decode(t, a.jsonRequest(bob, http.MethodGet, "/api/ideas?q=Geheime", nil))
+	if ideas := search["ideas"].([]any); len(ideas) != 0 {
+		t.Fatalf("foreign idea appeared in search: %+v", ideas)
+	}
+
+	up := a.upload(alice, ideaID, "strand.jpg", testJPEG(t))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("upload = %d", up.StatusCode)
+	}
+	asset := decode(t, up)["asset"].(map[string]any)
+	assetID := asset["id"].(string)
+
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign asset preview = %d", resp.StatusCode)
+	}
+	if resp := a.do(bob.client, http.MethodDelete, "/api/assets/"+assetID, nil, bob, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign asset delete = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(bob, http.MethodPost, "/api/ideas/"+ideaID+"/assets/"+assetID+"/comment", map[string]string{"raw": "x"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign comment = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(bob, http.MethodPost, "/api/ideas/"+ideaID+"/tags", map[string]any{"tags": []string{"x"}})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign tags = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(bob, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": bob.email})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign grant = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(bob, http.MethodPost, "/api/ideas/"+ideaID+"/person-links", map[string]string{"note": "x"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign person link = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// A board and a publication belong to their owner too.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Board"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	board := decode(t, resp)["board"].(map[string]any)
+	boardID := board["id"].(string)
+	if resp := a.jsonRequest(bob, http.MethodGet, "/api/boards/"+boardID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign board read = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("publish = %d", resp.StatusCode)
+	}
+	published := decode(t, resp)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+	if resp := a.do(bob.client, http.MethodGet, "/api/publications/"+pubID+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign publication pdf = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(bob, http.MethodPost, "/api/publications/"+pubID+"/revoke", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign publication revoke = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// An explicit read grant gives a read-only view without private sections.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": bob.email})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	detail := decode(t, a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if detail["role"] != "reader" {
+		t.Fatalf("granted role = %v", detail["role"])
+	}
+	// The reader view is minimal: no original file name and no content hash.
+	shared, _ := detail["assets"].([]any)
+	if len(shared) != 1 {
+		t.Fatalf("reader assets = %v", detail["assets"])
+	}
+	for _, hidden := range []string{"original_name", "sha256", "stored_name", "owner_id"} {
+		if _, ok := shared[0].(map[string]any)[hidden]; ok {
+			t.Fatalf("reader asset leaks %q: %+v", hidden, shared[0])
+		}
+	}
+	for _, forbidden := range []string{"grants", "person_links", "comments", "sources", "ai_results"} {
+		if _, ok := detail[forbidden]; ok {
+			t.Fatalf("reader must not see %q: %+v", forbidden, detail)
+		}
+	}
+	// The grant covers previews of the idea's assets.
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("granted reader preview = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(bob, http.MethodPatch, "/api/ideas/"+ideaID, map[string]string{"title": "x"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("a reader must not edit: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Revoking the grant closes the view again.
+	resp = a.jsonRequest(alice, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/"+bob.id, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke grant = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if resp := a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked grant still readable: %d", resp.StatusCode)
+	}
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked grant still serves previews: %d", resp.StatusCode)
+	}
+}
+
+func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) map[string]any {
+	a.t.Helper()
+	resp := a.jsonRequest(u, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})
+	if resp.StatusCode != http.StatusCreated {
+		a.t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	board := decode(a.t, resp)["board"].(map[string]any)
+	boardID := board["id"].(string)
+	content := map[string]any{
+		"sections": []map[string]any{{
+			"title": "Kapitel",
+			"kind":  "gallery",
+			"blocks": []map[string]any{
+				{"kind": "image", "asset_id": assetID, "text": "Strandbild"},
+				{"kind": "text", "text": "Eine Notiz"},
+			},
+		}},
+	}
+	resp = a.jsonRequest(u, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		a.t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(u, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": password, "expires_in_days": 1})
+	if resp.StatusCode != http.StatusCreated {
+		a.t.Fatalf("publish = %d", resp.StatusCode)
+	}
+	return decode(a.t, resp)
+}
+
+func TestPublicationPasswordFlow(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Strand")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "strand.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+
+	preview := a.do(alice.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, "")
+	if preview.StatusCode != http.StatusOK || preview.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("owner preview = %d %q", preview.StatusCode, preview.Header.Get("Content-Type"))
+	}
+	io.Copy(io.Discard, preview.Body)
+	preview.Body.Close()
+
+	published := a.publishBoard(alice, ideaID, assetID, "geheim")
+	token := published["token"].(string)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+
+	guest := a.newClient()
+	resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, "")
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "Passwort") {
+		t.Fatalf("locked page must ask for the password: %d", resp.StatusCode)
+	}
+	if strings.Contains(page, "Strandbild") {
+		t.Fatalf("locked page leaks the content")
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("locked media = %d", resp.StatusCode)
+	}
+
+	resp = a.do(guest, http.MethodPost, "/p/"+token+"/unlock",
+		strings.NewReader(url.Values{"password": {"falsch"}}.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = a.do(guest, http.MethodPost, "/p/"+token+"/unlock",
+		strings.NewReader(url.Values{"password": {"geheim"}}.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("unlock = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = a.do(guest, http.MethodGet, "/p/"+token, nil, nil, "")
+	page = body(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "Strandbild") || !strings.Contains(page, "Eine Notiz") {
+		t.Fatalf("unlocked page is missing content: %d", resp.StatusCode)
+	}
+
+	resp = a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, "")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("public media = %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	if cd := resp.Header.Get("Content-Disposition"); strings.Contains(cd, "strand") {
+		t.Fatalf("media must not leak the original name: %q", cd)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	resp = a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, "")
+	pdf := body(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(pdf, "%PDF-") {
+		t.Fatalf("public pdf = %d", resp.StatusCode)
+	}
+
+	// Owner PDF endpoint works, and a second user cannot use it.
+	resp = a.do(alice.client, http.MethodGet, "/api/publications/"+pubID+"/pdf", nil, nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(body(t, resp), "%PDF-") {
+		t.Fatalf("owner pdf = %d", resp.StatusCode)
+	}
+
+	// Revocation kills the link immediately.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/publications/"+pubID+"/revoke", nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked link = %d", resp.StatusCode)
+	}
+}
+
+func TestPublicationPasswordAttemptsAreLimited(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Grenzen")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	token := a.publishBoard(alice, ideaID, assetID, "geheim")["token"].(string)
+
+	guest := a.newClient()
+	wrong := strings.NewReader(url.Values{"password": {"falsch"}}.Encode())
+	for i := 0; i < 10; i++ {
+		resp := a.do(guest, http.MethodPost, "/p/"+token+"/unlock", wrong, nil, "application/x-www-form-urlencoded")
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d = %d", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	resp := a.do(guest, http.MethodPost, "/p/"+token+"/unlock",
+		strings.NewReader(url.Values{"password": {"geheim"}}.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("attempt after the limit = %d, want 429", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestRedBlockAfterPublish(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Rot")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	published := a.publishBoard(alice, ideaID, assetID, "")
+	token := published["token"].(string)
+
+	guest := a.newClient()
+	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public page before the red mark = %d", resp.StatusCode)
+	}
+	if _, err := a.store.DB.Exec(`UPDATE assets SET red = 1 WHERE id = ?`, assetID); err != nil {
+		t.Fatalf("mark red: %v", err)
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("a later red mark must kill the public page, got %d", resp.StatusCode)
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("a later red mark must kill public media, got %d", resp.StatusCode)
+	}
+}
+
+func TestExpiredPublicationIsGone(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Ablauf")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	published := a.publishBoard(alice, ideaID, assetID, "")
+	token := published["token"].(string)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+
+	if _, err := a.store.DB.Exec(`UPDATE publications SET expires_at = ? WHERE id = ?`,
+		store.FormatTime(time.Now().Add(-time.Hour)), pubID); err != nil {
+		t.Fatalf("expire: %v", err)
+	}
+	guest := a.newClient()
+	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired link = %d", resp.StatusCode)
+	}
+}
+
+func TestShareTargetRedirect(t *testing.T) {
+	a := newTestApp(t)
+	c := a.newClient()
+	form := url.Values{"url": {"https://example.test/bild"}, "title": {"Bild"}}
+	resp := a.do(c, http.MethodPost, "/share", strings.NewReader(form.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share target = %d", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, "/share/resume/") {
+		t.Fatalf("share target location = %q", loc)
+	}
+	resp.Body.Close()
+}
+
+func TestShareTargetStashRoundTrip(t *testing.T) {
+	a := newTestApp(t)
+	c := a.newClient()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("title", "Geteilt")
+	_ = mw.WriteField("text", "Ein Text")
+	part, err := mw.CreateFormFile("media", "notiz.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("hallo"))
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp := a.do(c, http.MethodPost, "/share", &buf, nil, mw.FormDataContentType())
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share target = %d", resp.StatusCode)
+	}
+	id := strings.TrimPrefix(resp.Header.Get("Location"), "/share/resume/")
+	resp.Body.Close()
+	if id == "" || id == resp.Header.Get("Location") {
+		t.Fatalf("share target has no stash id: %q", resp.Header.Get("Location"))
+	}
+
+	resp = a.do(c, http.MethodGet, "/share/pending/"+id+"/meta", nil, nil, "")
+	meta := decode(t, resp)
+	if meta["title"] != "Geteilt" || meta["text"] != "Ein Text" {
+		t.Fatalf("stash meta = %+v", meta)
+	}
+	resp = a.do(c, http.MethodGet, "/share/pending/"+id+"/files/0", nil, nil, "")
+	if resp.StatusCode != http.StatusOK || body(t, resp) != "hallo" {
+		t.Fatalf("stash file = %d", resp.StatusCode)
+	}
+	if resp := a.do(c, http.MethodDelete, "/share/pending/"+id, nil, nil, ""); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("stash delete = %d", resp.StatusCode)
+	}
+	if resp := a.do(c, http.MethodGet, "/share/pending/"+id+"/meta", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("deleted stash = %d", resp.StatusCode)
+	}
+}

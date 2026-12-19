@@ -11,7 +11,7 @@ Fotoideen erfassen, organisieren und als Moodboard teilen. Rune-PWA (Rust/WASM) 
 ## Gates
 
 - `ratchet check` with the rules in `ratchet.config.jsonc` (baseline in `ratchet.baseline.json`).
-- Go: `gofmt -l`, `go vet ./...`, `go test ./...`.
+- Go: `gofmt -l`, `go vet ./...`, `go test ./...` (all with `-tags sqlite_fts5`, FTS5 is required).
 - Rust/WASM: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` of the frontend crate.
 - Browser: Playwright end-to-end tests against the built app.
 - CI runs the same gates on every pull request and on main.

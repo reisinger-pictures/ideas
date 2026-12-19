@@ -1,0 +1,290 @@
+// Package publication freezes a board into an immutable snapshot, copies the
+// cleaned derivatives it shows and resolves public share tokens.
+package publication
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/pdf"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
+)
+
+var (
+	ErrRedAsset        = errors.New("a red marked asset cannot be published")
+	ErrPasswordTooLong = errors.New("password is too long")
+)
+
+// Snapshot is the immutable stand of a board at publish time.
+type Snapshot struct {
+	Version   int       `json:"version"`
+	Title     string    `json:"title"`
+	Template  string    `json:"template"`
+	CreatedAt string    `json:"created_at"`
+	Sections  []Section `json:"sections"`
+}
+
+type Section struct {
+	Title  string  `json:"title"`
+	Kind   string  `json:"kind"`
+	Blocks []Block `json:"blocks"`
+}
+
+type Block struct {
+	Kind    string `json:"kind"`
+	Text    string `json:"text,omitempty"`
+	AssetID string `json:"asset_id,omitempty"`
+}
+
+type Service struct {
+	Store     *store.Store
+	DataDir   string
+	PublicURL string
+}
+
+type Result struct {
+	Publication store.Publication
+	Token       string
+	URL         string
+}
+
+func NewToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// HashToken is what the database stores: the plain token only exists in the
+// share link.
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Publish freezes the board, copies every shown derivative and creates the
+// share link. The returned token is shown once and never stored.
+func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string, expiresAt time.Time) (Result, error) {
+	if len(password) > 72 {
+		return Result{}, ErrPasswordTooLong
+	}
+	board, err := s.Store.Board(ctx, ownerID, boardID)
+	if err != nil {
+		return Result{}, err
+	}
+	snapshot := Snapshot{
+		Version:   1,
+		Title:     board.Title,
+		Template:  board.Template,
+		CreatedAt: store.Now(),
+	}
+	derivatives := map[string]string{}
+	paths := map[string]string{}
+	for _, sec := range board.Sections {
+		out := Section{Title: sec.Title, Kind: sec.Kind}
+		for _, b := range sec.Blocks {
+			switch b.Kind {
+			case "text":
+				if strings.TrimSpace(b.Text) == "" {
+					continue
+				}
+				out.Blocks = append(out.Blocks, Block{Kind: "text", Text: b.Text})
+			case "image":
+				if b.AssetID == "" {
+					continue
+				}
+				a, err := s.Store.Asset(ctx, ownerID, b.AssetID)
+				if err != nil {
+					continue
+				}
+				if a.Kind != "image" {
+					continue
+				}
+				if a.Red {
+					return Result{}, ErrRedAsset
+				}
+				derivative := media.PreviewName(a.StoredName)
+				src := media.PreviewPath(s.DataDir, a.StoredName)
+				if _, err := os.Stat(src); err != nil {
+					continue
+				}
+				out.Blocks = append(out.Blocks, Block{Kind: "image", AssetID: a.ID, Text: b.Text})
+				derivatives[a.ID] = derivative
+				paths[a.ID] = src
+			}
+		}
+		snapshot.Sections = append(snapshot.Sections, out)
+	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		return Result{}, err
+	}
+
+	passwordHash := ""
+	if password != "" {
+		h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+		if err != nil {
+			return Result{}, err
+		}
+		passwordHash = string(h)
+	}
+	expires := ""
+	if !expiresAt.IsZero() {
+		expires = store.FormatTime(expiresAt)
+	}
+
+	pubID := store.NewID("pub_")
+	pubDir := filepath.Join(s.DataDir, "media", "pub", pubID)
+	if err := os.MkdirAll(pubDir, 0o750); err != nil {
+		return Result{}, err
+	}
+	cleanup := func() { _ = os.RemoveAll(pubDir) }
+	for assetID, derivative := range derivatives {
+		if err := copyFile(filepath.Join(pubDir, derivative), paths[assetID]); err != nil {
+			cleanup()
+			return Result{}, err
+		}
+	}
+
+	p, err := s.Store.CreatePublication(ctx, pubID, ownerID, boardID, string(raw), passwordHash, expires, derivatives)
+	if err != nil {
+		cleanup()
+		return Result{}, err
+	}
+	// Race check: a red mark may have landed between the check above and the
+	// snapshot commit. The public handler repeats this on every request.
+	if blocked, err := s.Store.PublicationBlocked(ctx, p.ID); err != nil || blocked {
+		_ = s.Store.RevokePublication(ctx, ownerID, p.ID)
+		cleanup()
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{}, ErrRedAsset
+	}
+
+	token, err := NewToken()
+	if err != nil {
+		_ = s.Store.RevokePublication(ctx, ownerID, p.ID)
+		cleanup()
+		return Result{}, err
+	}
+	if _, err := s.Store.CreateShareLink(ctx, ownerID, p.ID, HashToken(token)); err != nil {
+		_ = s.Store.RevokePublication(ctx, ownerID, p.ID)
+		cleanup()
+		return Result{}, err
+	}
+	return Result{
+		Publication: p,
+		Token:       token,
+		URL:         strings.TrimRight(s.PublicURL, "/") + "/p/" + token,
+	}, nil
+}
+
+// Resolve checks token, revocation, expiry and the current red status.
+func (s *Service) Resolve(ctx context.Context, token string) (store.Publication, Snapshot, error) {
+	if strings.TrimSpace(token) == "" {
+		return store.Publication{}, Snapshot{}, store.ErrNotFound
+	}
+	p, err := s.Store.PublicationByToken(ctx, HashToken(token))
+	if err != nil {
+		return store.Publication{}, Snapshot{}, err
+	}
+	var snap Snapshot
+	if err := json.Unmarshal([]byte(p.Snapshot), &snap); err != nil {
+		return store.Publication{}, Snapshot{}, fmt.Errorf("invalid publication snapshot: %w", err)
+	}
+	return p, snap, nil
+}
+
+// MediaPath maps a derivative of a publication to its file. Only base names
+// are accepted, so a token can never escape the publication directory.
+func (s *Service) MediaPath(publicationID, derivative string) (string, error) {
+	name := filepath.Base(derivative)
+	if derivative == "" || name != derivative || name == "." || name == ".." {
+		return "", store.ErrNotFound
+	}
+	return filepath.Join(s.DataDir, "media", "pub", publicationID, name), nil
+}
+
+// PDF renders the snapshot through the shared PDF layout.
+func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) ([]byte, error) {
+	rows, err := s.Store.PublicationAssets(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	derivative := map[string]string{}
+	for _, row := range rows {
+		derivative[row.AssetID] = row.DerivativeName
+	}
+	doc := pdf.Doc{Title: snap.Title, Subtitle: "Moodboard"}
+	for _, sec := range snap.Sections {
+		out := pdf.Section{Title: sec.Title}
+		for _, b := range sec.Blocks {
+			switch b.Kind {
+			case "text":
+				if out.Text != "" {
+					out.Text += "\n"
+				}
+				out.Text += b.Text
+			case "image":
+				name, ok := derivative[b.AssetID]
+				if !ok {
+					continue
+				}
+				path, err := s.MediaPath(p.ID, name)
+				if err != nil {
+					continue
+				}
+				out.Images = append(out.Images, pdf.Image{Path: path, Caption: b.Text})
+			}
+		}
+		doc.Sections = append(doc.Sections, out)
+	}
+	var buf bytes.Buffer
+	if err := pdf.Render(&buf, doc); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// PDFForToken resolves a public token and renders its PDF.
+func (s *Service) PDFForToken(ctx context.Context, token string) ([]byte, error) {
+	p, snap, err := s.Resolve(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	return s.PDF(ctx, p, snap)
+}
+
+func copyFile(dst, src string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, io.LimitReader(in, 100<<20)); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}

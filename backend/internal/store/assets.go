@@ -1,0 +1,138 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+type Asset struct {
+	ID           string `json:"id"`
+	OwnerID      string `json:"-"`
+	IdeaID       string `json:"idea_id"`
+	Kind         string `json:"kind"`
+	OriginalName string `json:"original_name"`
+	StoredName   string `json:"-"`
+	Mime         string `json:"mime"`
+	Bytes        int64  `json:"bytes"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	Sha256       string `json:"sha256"`
+	Red          bool   `json:"red"`
+	Yellow       bool   `json:"yellow"`
+	CreatedAt    string `json:"created_at"`
+}
+
+const assetCols = `id, owner_id, idea_id, kind, original_name, stored_name, mime, bytes, width, height, sha256, red, yellow, created_at`
+
+func scanAsset(row scanner) (Asset, error) {
+	var a Asset
+	err := row.Scan(&a.ID, &a.OwnerID, &a.IdeaID, &a.Kind, &a.OriginalName, &a.StoredName, &a.Mime,
+		&a.Bytes, &a.Width, &a.Height, &a.Sha256, &a.Red, &a.Yellow, &a.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Asset{}, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *Store) CreateAsset(ctx context.Context, a Asset) error {
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO assets (`+assetCols+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.OwnerID, a.IdeaID, a.Kind, a.OriginalName, a.StoredName, a.Mime, a.Bytes,
+		a.Width, a.Height, a.Sha256, a.Red, a.Yellow, a.CreatedAt)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `
+		INSERT INTO idea_assets (idea_id, asset_id, created_at)
+		SELECT idea_id, id, ? FROM assets WHERE id = ?`, Now(), a.ID)
+	return err
+}
+
+func (s *Store) Assets(ctx context.Context, ownerID, ideaID string) ([]Asset, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT `+assetCols+` FROM assets
+		WHERE idea_id = ? AND owner_id = ? ORDER BY created_at`, ideaID, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectAssets(rows)
+}
+
+func collectAssets(rows *sql.Rows) ([]Asset, error) {
+	out := []Asset{}
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Asset(ctx context.Context, ownerID, id string) (Asset, error) {
+	return scanAsset(s.DB.QueryRowContext(ctx,
+		`SELECT `+assetCols+` FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID))
+}
+
+// AssetAnyUser loads an asset without an owner restriction; callers must check
+// access themselves (shared read grant).
+func (s *Store) AssetAnyUser(ctx context.Context, id string) (Asset, error) {
+	return scanAsset(s.DB.QueryRowContext(ctx, `SELECT `+assetCols+` FROM assets WHERE id = ?`, id))
+}
+
+func (s *Store) AssetComment(ctx context.Context, ideaID, assetID string) (map[string]string, error) {
+	var raw, take, change, avoid string
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT raw_comment, comment_take, comment_change, comment_avoid
+		FROM idea_assets WHERE idea_id = ? AND asset_id = ?`, ideaID, assetID).Scan(&raw, &take, &change, &avoid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"raw": raw, "take": take, "change": change, "avoid": avoid}, nil
+}
+
+func (s *Store) UpdateAssetComment(ctx context.Context, ownerID, ideaID, assetID, raw, take, change, avoid string) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE idea_assets SET raw_comment = ?, comment_take = ?, comment_change = ?, comment_avoid = ?
+		WHERE idea_id = ? AND asset_id = ?
+		  AND idea_id IN (SELECT id FROM ideas WHERE owner_id = ?)`,
+		raw, take, change, avoid, ideaID, assetID, ownerID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return s.ReindexIdea(ctx, ideaID)
+}
+
+func (s *Store) DeleteAsset(ctx context.Context, ownerID, id string) (Asset, error) {
+	a, err := s.Asset(ctx, ownerID, id)
+	if err != nil {
+		return Asset{}, err
+	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+		return Asset{}, err
+	}
+	return a, nil
+}
+
+// PublicationAsset checks that assetID belongs to the immutable published
+// stand of the publication. It is the only path the public media handler uses.
+func (s *Store) PublicationAsset(ctx context.Context, publicationID, assetID string) (string, error) {
+	var derivative string
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT derivative_name FROM publication_assets
+		WHERE publication_id = ? AND asset_id = ?`, publicationID, assetID).Scan(&derivative)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return derivative, err
+}

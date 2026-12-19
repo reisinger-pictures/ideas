@@ -17,7 +17,7 @@ fi
 
 step "go"
 if command -v go >/dev/null && [ -d backend ]; then
-  (cd backend && gofmt -l . | tee /tmp/ideas-gofmt.txt && [ ! -s /tmp/ideas-gofmt.txt ] && go vet ./... && go test ./...)
+  (cd backend && gofmt -l . | tee /tmp/ideas-gofmt.txt && [ ! -s /tmp/ideas-gofmt.txt ] && go vet -tags sqlite_fts5 ./... && go test -tags sqlite_fts5 ./...)
 else
   skip "go not on PATH or backend/ absent (run in the container image)"
 fi

@@ -14,6 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The history rules read commits; a shallow clone hides their
+          # parents and turns the synthetic merge into an unverified commit.
+          fetch-depth: 0
       - name: Install pinned ratchet
         run: |
           set -euo pipefail
@@ -30,3 +34,74 @@ jobs:
       - name: Report
         if: always()
         run: ratchet report --format md >> "$GITHUB_STEP_SUMMARY"
+
+  backend:
+    name: Go backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet -tags sqlite_fts5 ./...
+      - name: Test
+        run: go test -tags sqlite_fts5 ./...
+
+  frontend:
+    name: Rune frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Wasm check
+        # The host test build never compiles the wasm-only modules (fetch
+        # bridge, share queue); this target does.
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --target wasm32-unknown-unknown -p ideas-web
+
+  stack:
+    name: Compose smoke and browser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the test stack
+        run: docker compose --profile test up -d --build test
+      - name: Health
+        run: curl -fsS --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:8081/healthz
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - name: Install E2E dependencies
+        working-directory: tests/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Browser tests
+        working-directory: tests/e2e
+        env:
+          E2E_BASE_URL: http://127.0.0.1:8081
+        run: npx playwright test
+      - name: Stack logs
+        if: always()
+        run: docker compose logs test
+      - name: Shut down
+        if: always()
+        run: docker compose --profile test down -v

@@ -1,0 +1,89 @@
+# Changelog
+
+Alle nennenswerten Änderungen an Ideas. Das Format ist an
+[Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt, die Versionierung folgt
+[Semantic Versioning](https://semver.org/lang/de/). Oberfläche und Benutzerhilfe sind deutsch,
+Code und Tests englisch.
+
+## [Unreleased]
+
+> **Kein Release.** Dieser Eintrag sammelt den Umfang von v0.1.0. Der Branch enthält die
+> Repository-Grundlage, das Datenmodell, Backend-Pakete, eine erste Rune-Inbox und die Web-Shell;
+> der v0.1.0-Umfang ist noch nicht vollständig. Die endgültigen Release Notes werden mit Issue
+> I17 abgeschlossen und mit I18 als GitHub Release veröffentlicht – bewusst ohne
+> vorweggenommenes Datum.
+
+### Added
+
+**Im Baum vorhanden**
+
+- Repository-Grundlage: `AGENTS.md`, `ratchet.config.jsonc`, `ratchet.baseline.json`,
+  CI-Gate (ratchet 0.8.1) und `scripts/check.sh` als lokaler Prüfeinstieg.
+- SQLite-Schema mit WAL, FTS5 und Fremdschlüsseln (`0001_init.sql`, `0002_indexes.sql`):
+  Benutzer, Ideen und Revisionen, Assets und bildbezogene Notizen, Quellen, Tags, private
+  Personenvermerke, interne Leserechte, Boards mit Kapiteln und Blöcken, Veröffentlichungen,
+  Share-Links, Auswahlen sowie persistente Jobs, KI-Ergebnisse und Sitzungen.
+- Eingebettete, transaktionale Migrationen und Abfragen für Ideen, Assets, Boards, Jobs,
+  Sessions und Benutzer.
+- Konfigurationspaket für alle `IDEAS_*`-Variablen mit Startvalidierung.
+- OIDC-Anmeldung (Authorization Code mit PKCE, State, Nonce), Allowlist inklusive
+  `email_verified`-Prüfung, serverseitige Sitzungen, CSRF-Schutz, Logout und ein auf Loopback
+  begrenzter Test-Login (private Container-Adressen nur mit explizitem Opt-in).
+- Medienimport mit Inhaltsprüfung, Größen- und Pixelgrenzen, EXIF-Orientierung, bereinigten
+  JPEG-Vorschauen sowie Erkennung der Rot-/Gelb-Marker aus Dateiname und XMP-Label.
+- Rune-PWA (Rust/WASM, CPU-Fallback für Browser ohne WebGPU): Inbox mit Fotokarten,
+  Texterfassung, Filter/Suche, Ideendetail mit Kommentaren und Bildnotizen, Moodboards,
+  Freigeben/Widerrufen und PDF; nativ headless getestet, Rune gepinnt auf
+  `594fa750d1bba3fdd0071c08f6d51f43c3ac8901`.
+- Go-API mit eigentümergebundenen Endpunkten, Leserechten, Linkimport (SSRF-sicher), Diktat-
+  Haken, KI-Adapter, unveränderlichen Veröffentlichungen mit widerrufbaren Gastseiten und
+  PDF-Erzeugung.
+- Web-Shell mit deutschem PWA-Manifest, Share Target (`/share`), Service Worker (nur öffentliche
+  App-Shell im Cache, Build-ID für Updates), Offline-Seite und generierten Icons.
+- `compose.yaml` mit App- und Testprofil, Healthcheck (`/healthz`), persistentem Volume,
+  mehrstufigem Dockerfile und `.env.example`.
+- Playwright-Suite unter `tests/e2e` (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF,
+  No-GPU-Pfad).
+
+**Für v0.1.0 vorgesehen (in Umsetzung)**
+
+- Erfassung per Einfügen/Ablegen am Desktop, offline gepufferte Entwürfe und
+  Synchronisation beim nächsten Öffnen.
+- Diktat-Bedienung mit lokaler Transkription und KI-Bedienung im Frontend.
+- Automatische Moodboards mit den drei Vorlagen.
+- Ende-zu-Ende-Tests in CI, Messungen zu Speicher und Laufzeit, Backup/Restore und die
+  vollständige Betriebsdokumentation.
+
+### Changed
+
+- Das Frontend wird als Rune-App (Rust/WASM) umgesetzt, nicht als klassisches Web-Framework.
+- Die Dokumentation wurde gegliedert: [README](README.md) für den Einstieg,
+  [docs/architecture.md](docs/architecture.md) für Entscheidungen und Datenmodell,
+  [docs/betrieb.md](docs/betrieb.md) für Installation und Betrieb.
+- Qualitätsverschlechterung wird durch eine Baseline-basierte Ratchet-Prüfung statt durch
+  punktuelle Ad-hoc-Prüfungen blockiert.
+
+### Security
+
+- OIDC Authorization Code mit PKCE, State und Nonce; Issuer und Audience werden validiert. Ein
+  gültiger Login eines nicht allowlisteten Kontos erzeugt keine Sitzung.
+- Cookies `HttpOnly` und `SameSite=Lax`, `Secure` bei HTTPS; CSRF-Token für schreibende
+  Anfragen und zusätzliche Origin-Prüfung.
+- Produktivstart ohne SSO-Konfiguration bricht mit Feldnamen ab; außerhalb des Testmodus
+  muss `IDEAS_PUBLIC_URL` ein echter öffentlicher Origin sein. Der Testmodus ist auf Loopback
+  begrenzt (private Adressen nur mit explizitem Opt-in) und nicht für den Produktivbetrieb
+  gedacht.
+- Uploads werden am tatsächlichen Inhalt geprüft und begrenzt; Vorschauen werden ohne
+  Originalmetadaten neu erzeugt, Rot/Gelb wird davor gelesen.
+- Private Objekte tragen `owner_id`; die Abfragen filtern darauf. Interne Leserechte sind
+  explizit, widerrufbar und liefern nur eine minimale Bildansicht ohne Originalnamen oder
+  Hashes; Personenvermerke gewähren keinen Zugriff.
+- Veröffentlichungen speichern nur den Hash des Share-Tokens, sind unveränderliche Snapshots
+  (Löschen eines Assets entfernt den veröffentlichten Stand nicht) und prüfen Rot bei jeder
+  Gastseite, jedem Medium, jedem PDF und beim Eigentümer-Export erneut. Share-Tokens werden in
+  Logs redigiert; API-Antworten sind `no-store`.
+- Passwortgeschützte Gastseiten begrenzen Rateversuche; Formulare mit `Origin: null` (durch
+  `Referrer-Policy: no-referrer`) werden über `Sec-Fetch-Site` statt über den fehlenden Origin
+  geprüft.
+- Tests und Dokumentation verwenden ausschließlich synthetische Daten.
+- Noch geplant: Backup/Restore (I17) und die abschließende Datenschutz-Regression in I16.

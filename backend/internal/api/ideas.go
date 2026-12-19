@@ -1,0 +1,400 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/linkimport"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
+)
+
+var ideaStatuses = map[string]bool{
+	"inbox": true, "developed": true, "planned": true, "done": true, "paused": true, "dropped": true,
+}
+
+func validStatus(s string) bool { return ideaStatuses[s] }
+
+func boolParam(v string) bool {
+	switch strings.ToLower(v) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func (s *Server) listIdeas(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	f := store.ListFilter{
+		OwnerID:  user.ID,
+		Query:    strings.TrimSpace(q.Get("q")),
+		Status:   q.Get("status"),
+		Tag:      q.Get("tag"),
+		Favorite: boolParam(q.Get("favorite")),
+		Archived: boolParam(q.Get("archived")),
+		Limit:    limit,
+		Offset:   offset,
+	}
+	if f.Status != "" && !validStatus(f.Status) {
+		s.fail(w, r, http.StatusBadRequest, "invalid_status", "unknown status")
+		return
+	}
+	ideas, err := s.store.ListIdeas(r.Context(), f)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	covers, err := s.store.IdeaCovers(r.Context(), user.ID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	for i := range ideas {
+		ideas[i].CoverAssetID = covers[ideas[i].ID]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ideas": ideas})
+}
+
+type createIdeaRequest struct {
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	ClientID  string `json:"client_id"`
+	SourceURL string `json:"source_url"`
+}
+
+func (s *Server) createIdea(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	var req createIdeaRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	req.Title = strings.TrimSpace(req.Title)
+	if len([]rune(req.Title)) > 300 || len([]rune(req.Body)) > 200_000 || len(req.ClientID) > 128 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "title, body or client id is too long")
+		return
+	}
+	sourceURL := strings.TrimSpace(req.SourceURL)
+	if sourceURL != "" {
+		u, err := url.Parse(sourceURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			s.fail(w, r, http.StatusBadRequest, "invalid_source_url", "source_url must be an http(s) link without credentials")
+			return
+		}
+	}
+	idea, err := s.store.CreateIdea(r.Context(), user.ID, req.Title, req.Body, req.ClientID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if sourceURL != "" {
+		sourceID, err := s.store.EnsureSource(r.Context(), idea.ID, sourceURL)
+		if err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		if _, err := s.store.EnqueueJob(r.Context(), user.ID, "link-import",
+			"link-import:"+sourceID, linkimport.JobPayload{IdeaID: idea.ID, URL: sourceURL}); err != nil {
+			s.internal(w, r, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"idea": idea})
+}
+
+type ideaDetail struct {
+	Idea        store.Idea                   `json:"idea"`
+	Role        string                       `json:"role"`
+	Assets      any                          `json:"assets"`
+	Sources     []map[string]string          `json:"sources,omitempty"`
+	Comments    map[string]map[string]string `json:"comments,omitempty"`
+	AIResults   []map[string]any             `json:"ai_results,omitempty"`
+	Grants      []map[string]string          `json:"grants,omitempty"`
+	PersonLinks []store.PersonLink           `json:"person_links,omitempty"`
+}
+
+func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	idea, owner, err := s.store.GetIdeaReadable(r.Context(), user.ID, id)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	detail := ideaDetail{Idea: idea, Role: "reader", Assets: []store.Asset{}}
+	if !owner {
+		assets, err := s.store.SharedAssets(r.Context(), id)
+		if err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		detail.Assets = assets
+		writeJSON(w, http.StatusOK, detail)
+		return
+	}
+	detail.Role = "owner"
+	assets, err := s.store.Assets(r.Context(), user.ID, id)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	detail.Assets = assets
+	if detail.Sources, err = s.store.Sources(r.Context(), id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	comments := map[string]map[string]string{}
+	for _, a := range assets {
+		c, err := s.store.AssetComment(r.Context(), id, a.ID)
+		if err == nil {
+			comments[a.ID] = c
+			continue
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			s.internal(w, r, err)
+			return
+		}
+	}
+	detail.Comments = comments
+	if detail.AIResults, err = s.store.AIResults(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if detail.Grants, err = s.store.Grants(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if detail.PersonLinks, err = s.store.PersonLinks(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+type updateIdeaRequest struct {
+	Title    *string `json:"title"`
+	Body     *string `json:"body"`
+	Status   *string `json:"status"`
+	Favorite *bool   `json:"favorite"`
+	Archived *bool   `json:"archived"`
+}
+
+func (s *Server) patchIdea(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	current, err := s.store.GetIdea(r.Context(), user.ID, id)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	var req updateIdeaRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	title, body, status := current.Title, current.Body, current.Status
+	favorite, archived := current.Favorite, current.Archived
+	if req.Title != nil {
+		title = strings.TrimSpace(*req.Title)
+	}
+	if req.Body != nil {
+		body = *req.Body
+	}
+	if req.Status != nil {
+		if !validStatus(*req.Status) {
+			s.fail(w, r, http.StatusBadRequest, "invalid_status", "unknown status")
+			return
+		}
+		status = *req.Status
+	}
+	if req.Favorite != nil {
+		favorite = *req.Favorite
+	}
+	if req.Archived != nil {
+		archived = *req.Archived
+	}
+	if len([]rune(title)) > 300 || len([]rune(body)) > 200_000 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "title or body is too long")
+		return
+	}
+	updated, err := s.store.UpdateIdea(r.Context(), user.ID, id, title, body, status, favorite, archived, user.ID)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"idea": updated})
+}
+
+func (s *Server) deleteIdea(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	assets, err := s.store.Assets(r.Context(), user.ID, id)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	if err := s.store.DeleteIdea(r.Context(), user.ID, id); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	for _, a := range assets {
+		refs, err := s.store.AssetRefs(r.Context(), a.StoredName)
+		if err == nil && refs == 0 {
+			s.media.Remove(a.StoredName)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type tagsRequest struct {
+	Tags []string `json:"tags"`
+}
+
+func (s *Server) setTags(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	var req tagsRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	if len(req.Tags) > 20 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "at most 20 tags")
+		return
+	}
+	for _, t := range req.Tags {
+		if len([]rune(t)) > 50 {
+			s.fail(w, r, http.StatusBadRequest, "invalid_input", "tag is too long")
+			return
+		}
+	}
+	if err := s.store.SetTags(r.Context(), user.ID, id, req.Tags); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	if err := s.store.ReindexIdea(r.Context(), id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	tags, err := s.store.Tags(r.Context(), user.ID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
+}
+
+func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
+	tags, err := s.store.Tags(r.Context(), session(r).User.ID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
+}
+
+type grantRequest struct {
+	Email string `json:"email"`
+}
+
+func (s *Server) createGrant(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	var req grantRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if email == "" {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "email is required")
+		return
+	}
+	if _, err := s.store.GetIdea(r.Context(), user.ID, id); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	grantee, err := s.store.UserByEmail(r.Context(), email)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(w, r, http.StatusNotFound, "unknown_user", "no account with this email")
+			return
+		}
+		s.internal(w, r, err)
+		return
+	}
+	if err := s.store.Grant(r.Context(), user.ID, id, grantee.ID); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"user_id": grantee.ID, "email": grantee.Email})
+}
+
+func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	grantee := r.PathValue("userID")
+	if _, err := s.store.GetIdea(r.Context(), user.ID, id); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	if err := s.store.RevokeGrant(r.Context(), user.ID, id, grantee); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type personLinkRequest struct {
+	Note string `json:"note"`
+}
+
+func (s *Server) addPersonLink(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	var req personLinkRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	note := strings.TrimSpace(req.Note)
+	if note == "" || len([]rune(note)) > 500 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "note must be 1 to 500 characters")
+		return
+	}
+	if err := s.store.AddPersonLink(r.Context(), user.ID, id, note); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"note": note})
+}
+
+type commentRequest struct {
+	Raw    string `json:"raw"`
+	Take   string `json:"take"`
+	Change string `json:"change"`
+	Avoid  string `json:"avoid"`
+}
+
+func (s *Server) commentAsset(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	ideaID := r.PathValue("id")
+	assetID := r.PathValue("assetID")
+	var req commentRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	if len([]rune(req.Raw)) > 2000 || len([]rune(req.Take)) > 1000 ||
+		len([]rune(req.Change)) > 1000 || len([]rune(req.Avoid)) > 1000 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "comment is too long")
+		return
+	}
+	if err := s.store.UpdateAssetComment(r.Context(), user.ID, ideaID, assetID, req.Raw, req.Take, req.Change, req.Avoid); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"raw": req.Raw, "take": req.Take, "change": req.Change, "avoid": req.Avoid})
+}

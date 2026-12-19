@@ -1,0 +1,61 @@
+# The single compose file of Ideas: the app, the disposable test server and any
+# future helper doubles as further profiles (never as separate files).
+#
+#   docker compose up -d --build            # app
+#   docker compose --profile test up -d --build test
+#
+# `.env` is optional: compose reads it for ${IDEAS_PORT} and forwards every
+# IDEAS_* variable to the containers (see .env.example).
+
+name: ideas
+
+x-ideas: &ideas
+  image: ideas:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    # Long syntax needs Compose >= 2.24. Without a .env the defaults from
+    # backend/internal/config apply.
+    - path: .env
+      required: false
+  healthcheck:
+    # The server always listens on :8080 inside the container; only the host
+    # port differs (IDEAS_PORT). wget is installed in the image for this.
+    test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
+
+services:
+  app:
+    <<: *ideas
+    restart: unless-stopped
+    ports:
+      - "${IDEAS_PORT:-8080}:8080"
+    volumes:
+      - ideas-data:/data
+
+  # Disposable loopback server for tests and local end-to-end runs: no OIDC
+  # (IDEAS_TEST_MODE=1), a different host port and an anonymous /data volume.
+  # Wipe it with `docker compose --profile test down -v`.
+  test:
+    <<: *ideas
+    profiles: ["test"]
+    environment:
+      IDEAS_TEST_MODE: "1"
+      # The loopback publish is the only way in from outside; inside the
+      # compose network a browser container reaches the service by name.
+      IDEAS_TEST_ALLOW_PRIVATE: "1"
+      # Origin and redirects. Default is the loopback publish; a containerized
+      # browser run in the compose network sets IDEAS_TEST_PUBLIC_URL to the
+      # service address it actually uses.
+      IDEAS_PUBLIC_URL: ${IDEAS_TEST_PUBLIC_URL:-http://127.0.0.1:8081}
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - /data
+
+volumes:
+  ideas-data:

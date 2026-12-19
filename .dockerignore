@@ -1,0 +1,30 @@
+# Keep the build context small and never leak local state or secrets.
+
+# Version control and CI
+.git
+.github
+
+# Local configuration and secrets (never in the image)
+.env
+.env.*
+*.local
+
+# Local runtime data (SQLite, media, models)
+data/
+
+# Host build outputs; everything is built inside the image
+target/
+**/target/
+web-dist/
+node_modules/
+**/node_modules/
+
+# Documentation and repository-only files
+docs/
+README.md
+CHANGELOG.md
+AGENTS.md
+
+# Host noise
+*.log
+.DS_Store
