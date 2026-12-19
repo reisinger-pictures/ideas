@@ -25,3 +25,70 @@ func TestValidateRequiresRealPublicOriginOutsideTestMode(t *testing.T) {
 		t.Fatalf("a real origin with OIDC must validate: %v", err)
 	}
 }
+
+func validProduction() Config {
+	return Config{
+		PublicURL: "https://ideas.example.test",
+		OIDC:      OIDC{Issuer: "https://sso.example.test", ClientID: "ideas", ClientSecret: "secret"},
+	}
+}
+
+// Outside test mode the public origin must be https: the session cookie is
+// only Secure behind TLS, so a plain http production origin is refused.
+func TestValidateRequiresHTTPSOutsideTestMode(t *testing.T) {
+	c := validProduction()
+	c.PublicURL = "http://ideas.example.test"
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("http production origin must be rejected with an https message, got %v", err)
+	}
+
+	c.PublicURL = "https://ideas.example.test"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("https production origin must validate: %v", err)
+	}
+
+	c.TestMode = true
+	c.PublicURL = "http://127.0.0.1:8080"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("test mode may use a loopback http origin: %v", err)
+	}
+}
+
+// A production start without SSO must name the missing field, one by one.
+func TestValidateNamesMissingOIDCField(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		field  string
+	}{
+		{"issuer", func(c *Config) { c.OIDC.Issuer = "" }, "IDEAS_OIDC_ISSUER"},
+		{"client id", func(c *Config) { c.OIDC.ClientID = "" }, "IDEAS_OIDC_CLIENT_ID"},
+		{"client secret", func(c *Config) { c.OIDC.ClientSecret = "" }, "IDEAS_OIDC_CLIENT_SECRET"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validProduction()
+			tc.mutate(&c)
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("missing %s must be named in the error, got %v", tc.field, err)
+			}
+		})
+	}
+}
+
+func TestCookiesSecureFollowsPublicOrigin(t *testing.T) {
+	c := Config{PublicURL: "https://ideas.example.test"}
+	if !c.CookiesSecure() {
+		t.Fatalf("an https origin must force Secure cookies")
+	}
+	c.PublicURL = "http://127.0.0.1:8080"
+	if c.CookiesSecure() {
+		t.Fatalf("a loopback http origin must not set Secure cookies")
+	}
+	c.SecureCookies = true
+	if !c.CookiesSecure() {
+		t.Fatalf("the explicit flag must still force Secure cookies")
+	}
+}
