@@ -64,3 +64,40 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: Wasm check
+        # The host test build never compiles the wasm-only modules (fetch
+        # bridge, share queue); this target does.
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --target wasm32-unknown-unknown -p ideas-web
+
+  stack:
+    name: Compose smoke and browser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the test stack
+        run: docker compose --profile test up -d --build test
+      - name: Health
+        run: curl -fsS --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:8081/healthz
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - name: Install E2E dependencies
+        working-directory: tests/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Browser tests
+        working-directory: tests/e2e
+        env:
+          E2E_BASE_URL: http://127.0.0.1:8081
+        run: npx playwright test
+      - name: Stack logs
+        if: always()
+        run: docker compose logs test
+      - name: Shut down
+        if: always()
+        run: docker compose --profile test down -v
