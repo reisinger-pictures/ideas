@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use rune::{Env, NetworkStatus, Runtime, TextEdit};
 
 use crate::api::{ApiError, CaptureOutcome};
+use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
     Asset, AssetComment, Board, Idea, IdeaDetail, Load, Me, PendingShare, Publication, Published,
     Route, Session, Source, User,
 };
-use crate::state::State;
+use crate::state::{DictationPhase, State};
 use crate::views::view;
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -201,6 +202,7 @@ fn detail_state() -> State {
                 avoid: "Vermeiden".to_owned(),
             },
         )]),
+        ai_results: Vec::new(),
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
@@ -341,4 +343,137 @@ fn offline_status_shows_the_german_banner() {
     rt.set_network_status(NetworkStatus::OFFLINE);
     rt.frame(1.0 / 60.0);
     assert!(rt.find("offline-banner").is_some());
+}
+
+// --- dictation -------------------------------------------------------------
+
+fn recorded_audio() -> RecordedAudio {
+    RecordedAudio {
+        name: "diktat.wav".to_owned(),
+        mime: "audio/wav".to_owned(),
+        size: 4096.0,
+    }
+}
+
+#[test]
+fn dictation_records_stops_and_discards() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    press(&mut rt, "dictation-record");
+    assert_eq!(rt.state.dictation, DictationPhase::Recording);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("dictation-stop").is_some());
+
+    press(&mut rt, "dictation-stop");
+    assert_eq!(rt.state.dictation, DictationPhase::Stopping);
+
+    assert!(rt.state.apply_recorded(Some(recorded_audio())));
+    assert_eq!(rt.state.dictation, DictationPhase::Recorded);
+    assert_eq!(rt.state.dictation_audio, Some(recorded_audio()));
+
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "dictation-discard");
+    assert_eq!(rt.state.dictation, DictationPhase::Idle);
+    assert!(rt.state.dictation_audio.is_none());
+}
+
+#[test]
+fn denied_microphone_keeps_the_text_input_usable() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    press(&mut rt, "dictation-record");
+    assert!(rt.state.apply_mic_start(MicStart::Denied));
+    assert_eq!(rt.state.dictation, DictationPhase::Idle);
+    assert!(
+        rt.state
+            .dictation_hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Mikrofon")
+    );
+
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("dictation-hint").is_some());
+    assert!(rt.find("detail-body").is_some());
+}
+
+#[test]
+fn empty_recording_returns_to_idle_with_a_hint() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Stopping;
+    assert!(state.apply_recorded(None));
+    assert_eq!(state.dictation, DictationPhase::Idle);
+    assert!(state.dictation_hint.is_some());
+}
+
+#[test]
+fn failed_transcription_offers_retry_and_delete() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Recorded;
+    state.dictation_audio = Some(recorded_audio());
+    state.transcribe_dictation();
+    assert_eq!(state.dictation, DictationPhase::Uploading);
+
+    let seq = state.dictation_seq;
+    assert!(state.apply_dictation_uploaded(seq, Ok("asset_audio".to_owned())));
+    assert_eq!(state.dictation, DictationPhase::Transcribing);
+    assert_eq!(state.dictation_asset_id.as_deref(), Some("asset_audio"));
+
+    assert!(state.apply_dictation_transcript(seq, Err("Zeitüberschreitung.".to_owned())));
+    assert_eq!(state.dictation, DictationPhase::Error);
+    assert_eq!(
+        state.dictation_error.as_deref(),
+        Some("Zeitüberschreitung.")
+    );
+
+    // Retry reuses the audio asset instead of recording a second clip.
+    state.repeat_dictation();
+    assert_eq!(state.dictation, DictationPhase::Transcribing);
+    assert_eq!(state.dictation_asset_id.as_deref(), Some("asset_audio"));
+
+    let seq = state.dictation_seq;
+    assert!(state.apply_dictation_transcript(seq, Err("Zeitüberschreitung.".to_owned())));
+    state.delete_dictation_audio();
+    assert_eq!(state.dictation, DictationPhase::Deleting);
+
+    let seq = state.dictation_seq;
+    assert!(state.apply_dictation_deleted(seq, Ok(())));
+    assert_eq!(state.dictation, DictationPhase::Idle);
+    assert!(state.dictation_asset_id.is_none());
+}
+
+#[test]
+fn accepting_a_transcript_prefills_raw_and_keeps_it() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Der Strand war leer.".to_owned());
+    state.dictation_asset_id = Some("asset_audio".to_owned());
+    state.accept_dictation();
+
+    let draft = state.comment_draft("asset_1").expect("draft");
+    assert_eq!(draft.raw.text, "Der Strand war leer.");
+    assert_eq!(
+        state.dictation_transcript.as_deref(),
+        Some("Der Strand war leer.")
+    );
+    assert!(state.dictation_accepted);
+    assert_eq!(state.dictation, DictationPhase::Deleting);
+
+    let seq = state.dictation_seq;
+    assert!(state.apply_dictation_deleted(seq, Ok(())));
+    assert!(state.dictation_asset_id.is_none());
+    assert_eq!(state.dictation, DictationPhase::Ready);
+}
+
+#[test]
+fn stale_dictation_answers_are_dropped() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Transcribing;
+    let seq = state.dictation_seq;
+    state.discard_dictation();
+    assert!(!state.apply_dictation_transcript(seq, Ok("alt".to_owned())));
+    assert!(state.dictation_transcript.is_none());
+    assert_eq!(state.dictation, DictationPhase::Idle);
 }

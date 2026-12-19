@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use rune::{AppHandle, ImageCache, TextEdit};
 
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
-use crate::bridge::{self, PickedFile};
+use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AssetComment, Board, Idea, IdeaDetail, IdeaFilter, Load, Me, PendingShare, Published, Route,
     Session, User, status_label,
@@ -69,6 +69,29 @@ impl CommentDraft {
     }
 }
 
+/// The dictation flow of the idea detail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DictationPhase {
+    #[default]
+    Idle,
+    /// The microphone records.
+    Recording,
+    /// The recording is being turned into an uploadable file.
+    Stopping,
+    /// The audio is ready to be uploaded.
+    Recorded,
+    /// The audio asset is being uploaded.
+    Uploading,
+    /// The transcription job runs; the app polls the idea detail.
+    Transcribing,
+    /// A transcript is available for review.
+    Ready,
+    /// The last attempt failed; retry or delete is offered.
+    Error,
+    /// The audio asset is being deleted.
+    Deleting,
+}
+
 /// Everything one running app instance holds.
 pub struct State {
     /// Handle back into this state; `None` in headless tests.
@@ -102,6 +125,16 @@ pub struct State {
     pub detail_error: Option<String>,
     pub comment_drafts: Vec<(String, CommentDraft)>,
     pub comment_busy: HashSet<String>,
+    pub dictation: DictationPhase,
+    pub dictation_audio: Option<RecordedAudio>,
+    pub dictation_asset_id: Option<String>,
+    pub dictation_transcript: Option<String>,
+    pub dictation_accepted: bool,
+    pub dictation_hint: Option<String>,
+    pub dictation_error: Option<String>,
+    /// Whether the transcribe request was already accepted for this asset.
+    pub dictation_requested: bool,
+    pub dictation_seq: u64,
     pub boards: Load<Vec<Board>>,
     pub boards_seq: u64,
     pub board: Load<Board>,
@@ -152,6 +185,15 @@ impl Default for State {
             detail_error: None,
             comment_drafts: Vec::new(),
             comment_busy: HashSet::new(),
+            dictation: DictationPhase::Idle,
+            dictation_audio: None,
+            dictation_asset_id: None,
+            dictation_transcript: None,
+            dictation_accepted: false,
+            dictation_hint: None,
+            dictation_error: None,
+            dictation_requested: false,
+            dictation_seq: 0,
             boards: Load::Idle,
             boards_seq: 0,
             board: Load::Idle,
@@ -256,6 +298,12 @@ impl State {
     }
 
     fn logged_out(&mut self) {
+        if matches!(
+            self.dictation,
+            DictationPhase::Recording | DictationPhase::Stopping
+        ) {
+            self.discard_dictation();
+        }
         self.session = Session::LoggedOut;
         self.route = Route::Inbox;
         self.inbox = Load::Idle;
@@ -390,6 +438,9 @@ impl State {
     // --- idea detail ------------------------------------------------------
 
     pub fn open_idea(&mut self, id: &str) {
+        if self.current_idea_id() != Some(id) && self.dictation != DictationPhase::Idle {
+            self.discard_dictation();
+        }
         self.route = Route::Idea(id.to_owned());
         self.detail = Load::Loading;
         self.detail_error = None;
@@ -426,6 +477,9 @@ impl State {
     }
 
     pub fn close_detail(&mut self) {
+        if self.dictation != DictationPhase::Idle {
+            self.discard_dictation();
+        }
         self.route = Route::Inbox;
         self.detail = Load::Idle;
         self.detail_seq = Self::next(&mut self.detail_seq);
@@ -571,6 +625,279 @@ impl State {
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.detail_error = Some(err.message()),
+        }
+        true
+    }
+
+    // --- dictation --------------------------------------------------------
+
+    /// Starts a new recording when the dictation card is idle.
+    pub fn record_dictation(&mut self) {
+        if self.dictation != DictationPhase::Idle {
+            return;
+        }
+        self.dictation_seq = Self::next(&mut self.dictation_seq);
+        self.dictation = DictationPhase::Recording;
+        self.dictation_audio = None;
+        self.dictation_transcript = None;
+        self.dictation_accepted = false;
+        self.dictation_requested = false;
+        self.dictation_error = None;
+        self.dictation_hint = None;
+        bridge::start_recording(self);
+    }
+
+    /// Applies the browser's microphone answer to a pending recording.
+    pub fn apply_mic_start(&mut self, outcome: MicStart) -> bool {
+        if self.dictation != DictationPhase::Recording {
+            return false;
+        }
+        match outcome {
+            MicStart::Started => return false,
+            MicStart::Denied => {
+                self.dictation_hint =
+                    Some("Kein Mikrofonzugriff. Du kannst weiterhin Text eingeben.".to_owned());
+            }
+            MicStart::Missing => {
+                self.dictation_hint =
+                    Some("Kein Mikrofon gefunden. Du kannst weiterhin Text eingeben.".to_owned());
+            }
+            MicStart::Unsupported => {
+                self.dictation_hint = Some(
+                    "Dieser Browser unterstützt kein Diktat. Du kannst weiterhin Text eingeben."
+                        .to_owned(),
+                );
+            }
+            MicStart::Failed => {
+                self.dictation_hint = Some(
+                    "Das Mikrofon konnte nicht gestartet werden. Du kannst weiterhin Text eingeben."
+                        .to_owned(),
+                );
+            }
+        }
+        self.dictation = DictationPhase::Idle;
+        true
+    }
+
+    /// Stops the microphone; the recorded audio arrives through [`Self::apply_recorded`].
+    pub fn stop_dictation(&mut self) {
+        if self.dictation != DictationPhase::Recording {
+            return;
+        }
+        self.dictation = DictationPhase::Stopping;
+        bridge::stop_recording(self);
+    }
+
+    /// Applies the recorded file (or an empty recording).
+    pub fn apply_recorded(&mut self, audio: Option<RecordedAudio>) -> bool {
+        if self.dictation != DictationPhase::Stopping {
+            return false;
+        }
+        match audio {
+            Some(audio) if audio.size > 0.0 => {
+                self.dictation_audio = Some(audio);
+                self.dictation = DictationPhase::Recorded;
+            }
+            _ => {
+                self.dictation = DictationPhase::Idle;
+                self.dictation_hint =
+                    Some("Die Aufnahme war leer. Bitte noch einmal aufnehmen.".to_owned());
+            }
+        }
+        true
+    }
+
+    /// Drops the current attempt; an already uploaded audio asset is removed too.
+    pub fn discard_dictation(&mut self) {
+        if self.dictation == DictationPhase::Deleting {
+            return;
+        }
+        if matches!(
+            self.dictation,
+            DictationPhase::Recording | DictationPhase::Stopping
+        ) {
+            bridge::cancel_recording();
+        }
+        if let Some(id) = self.dictation_asset_id.take() {
+            api::forget_asset(self, &id);
+        }
+        bridge::clear_recorded_audio();
+        self.dictation_seq = Self::next(&mut self.dictation_seq);
+        self.dictation = DictationPhase::Idle;
+        self.dictation_audio = None;
+        self.dictation_transcript = None;
+        self.dictation_accepted = false;
+        self.dictation_requested = false;
+        self.dictation_error = None;
+        self.dictation_hint = None;
+    }
+
+    /// Retries the transcription of the existing audio, or records a new clip.
+    pub fn repeat_dictation(&mut self) {
+        if matches!(
+            self.dictation,
+            DictationPhase::Recording
+                | DictationPhase::Stopping
+                | DictationPhase::Uploading
+                | DictationPhase::Transcribing
+                | DictationPhase::Deleting
+        ) {
+            return;
+        }
+        if !self.dictation_accepted && self.dictation_asset_id.is_some() {
+            // The audio exists: a second clip would leave the first one behind.
+            self.dictation_seq = Self::next(&mut self.dictation_seq);
+            self.dictation = DictationPhase::Transcribing;
+            self.dictation_error = None;
+            api::start_dictation(self);
+            return;
+        }
+        self.discard_dictation();
+        self.record_dictation();
+    }
+
+    /// Uploads the recording and requests its transcription.
+    pub fn transcribe_dictation(&mut self) {
+        if self.dictation != DictationPhase::Recorded {
+            return;
+        }
+        self.dictation_seq = Self::next(&mut self.dictation_seq);
+        self.dictation_error = None;
+        self.dictation = DictationPhase::Uploading;
+        api::start_dictation(self);
+    }
+
+    pub fn apply_dictation_uploaded(&mut self, seq: u64, result: Result<String, String>) -> bool {
+        if seq != self.dictation_seq {
+            return false;
+        }
+        match result {
+            Ok(asset_id) => {
+                self.dictation_asset_id = Some(asset_id);
+                self.dictation = DictationPhase::Transcribing;
+            }
+            Err(message) => {
+                self.dictation = DictationPhase::Error;
+                self.dictation_error = Some(message);
+            }
+        }
+        true
+    }
+
+    pub fn apply_dictation_requested(&mut self, seq: u64, result: Result<(), String>) -> bool {
+        if seq != self.dictation_seq {
+            return false;
+        }
+        match result {
+            Ok(()) => self.dictation_requested = true,
+            Err(message) => {
+                self.dictation = DictationPhase::Error;
+                self.dictation_error = Some(message);
+            }
+        }
+        true
+    }
+
+    pub fn apply_dictation_transcript(&mut self, seq: u64, result: Result<String, String>) -> bool {
+        if seq != self.dictation_seq {
+            return false;
+        }
+        match result {
+            Ok(transcript) => {
+                self.dictation_transcript = Some(transcript);
+                self.dictation = DictationPhase::Ready;
+                self.dictation_error = None;
+            }
+            Err(message) => {
+                self.dictation = DictationPhase::Error;
+                self.dictation_error = Some(message);
+            }
+        }
+        true
+    }
+
+    /// The asset whose raw comment receives the transcript: the first picture,
+    /// else the first non-audio file.
+    pub fn dictation_note_target(&self) -> Option<String> {
+        let detail = self.detail.ready()?;
+        detail
+            .assets
+            .iter()
+            .find(|asset| asset.kind == "image")
+            .or_else(|| {
+                detail.assets.iter().find(|asset| {
+                    asset.kind != "audio"
+                        && Some(asset.id.as_str()) != self.dictation_asset_id.as_deref()
+                })
+            })
+            .map(|asset| asset.id.clone())
+    }
+
+    /// Copies the transcript into the raw comment field; the transcript stays.
+    pub fn accept_dictation(&mut self) {
+        if self.dictation != DictationPhase::Ready || self.dictation_accepted {
+            return;
+        }
+        let Some(transcript) = self.dictation_transcript.clone() else {
+            return;
+        };
+        let Some(target) = self.dictation_note_target() else {
+            self.dictation_error =
+                Some("Es gibt keine Datei, der die Notiz zugeordnet werden kann.".to_owned());
+            return;
+        };
+        self.comment_draft_mut(&target).raw.replace_text(transcript);
+        self.dictation_accepted = true;
+        if self.dictation_asset_id.is_some() {
+            self.dictation = DictationPhase::Deleting;
+            api::delete_dictation_asset(self);
+        }
+    }
+
+    /// Deletes the audio asset of the current attempt.
+    pub fn delete_dictation_audio(&mut self) {
+        if !matches!(
+            self.dictation,
+            DictationPhase::Ready | DictationPhase::Error
+        ) {
+            return;
+        }
+        if self.dictation_asset_id.is_none() {
+            self.discard_dictation();
+            return;
+        }
+        self.dictation = DictationPhase::Deleting;
+        api::delete_dictation_asset(self);
+    }
+
+    pub fn apply_dictation_deleted(&mut self, seq: u64, result: Result<(), String>) -> bool {
+        if seq != self.dictation_seq {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(id) = self.dictation_asset_id.take() {
+                    if let Load::Ready(detail) = &mut self.detail {
+                        detail.assets.retain(|asset| asset.id != id);
+                    }
+                    self.comment_drafts.retain(|(asset_id, _)| asset_id != &id);
+                }
+                self.dictation = if self.dictation_transcript.is_some() {
+                    DictationPhase::Ready
+                } else {
+                    DictationPhase::Idle
+                };
+                self.dictation_audio = None;
+                self.dictation_error = None;
+            }
+            Err(message) => {
+                self.dictation = if self.dictation_transcript.is_some() {
+                    DictationPhase::Ready
+                } else {
+                    DictationPhase::Error
+                };
+                self.dictation_error = Some(message);
+            }
         }
         true
     }

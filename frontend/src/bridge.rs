@@ -1,10 +1,22 @@
-//! Browser bridge: IndexedDB share queue, the hidden file input and UUIDs.
+//! Browser bridge: IndexedDB share queue, the hidden file input, the
+//! microphone and UUIDs.
 //!
 //! Everything here is a thin wrapper over `bridge.js`. The wasm build talks to
 //! the browser; native builds keep the same state-facing functions as no-ops so
 //! the headless tests compile and exercise the pure state transitions.
 
 use crate::state::State;
+
+/// A size in a short human form.
+fn size_label(bytes: f64) -> String {
+    if bytes >= 1_048_576.0 {
+        format!("{:.1} MB", bytes / 1_048_576.0)
+    } else if bytes >= 1024.0 {
+        format!("{:.0} KB", bytes / 1024.0)
+    } else {
+        format!("{} B", bytes as i64)
+    }
+}
 
 /// Metadata of the file picked for the next capture.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,12 +28,47 @@ pub struct PickedFile {
 
 impl PickedFile {
     pub fn size_label(&self) -> String {
-        if self.size >= 1_048_576.0 {
-            format!("{:.1} MB", self.size / 1_048_576.0)
-        } else if self.size >= 1024.0 {
-            format!("{:.0} KB", self.size / 1024.0)
-        } else {
-            format!("{} B", self.size as i64)
+        size_label(self.size)
+    }
+}
+
+/// Metadata of one recorded dictation clip.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedAudio {
+    pub name: String,
+    pub mime: String,
+    pub size: f64,
+}
+
+impl RecordedAudio {
+    pub fn size_label(&self) -> String {
+        size_label(self.size)
+    }
+}
+
+/// How asking for the microphone ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicStart {
+    /// The microphone records.
+    Started,
+    /// The browser denied the permission.
+    Denied,
+    /// No microphone is available.
+    Missing,
+    /// The browser has no MediaRecorder or getUserMedia.
+    Unsupported,
+    /// Any other failure.
+    Failed,
+}
+
+impl MicStart {
+    #[cfg(target_arch = "wasm32")]
+    fn from_code(code: &str) -> Self {
+        match code {
+            "denied" => Self::Denied,
+            "missing" => Self::Missing,
+            "unsupported" => Self::Unsupported,
+            _ => Self::Failed,
         }
     }
 }
@@ -72,10 +119,89 @@ pub fn clear_picked_file() {
     store_picked_file(None);
 }
 
-/// The picked `File`, for the upload task. Runs on the UI thread.
+/// Asks for the microphone and starts recording; the answer comes back into state.
+pub fn start_recording(state: &mut State) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = match await_promise(js::start_recording()).await {
+                Some(value) => {
+                    let ok = js_sys::Reflect::get(&value, &wasm_bindgen::JsValue::from_str("ok"))
+                        .ok()
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    if ok {
+                        MicStart::Started
+                    } else {
+                        let reason = js_sys::Reflect::get(
+                            &value,
+                            &wasm_bindgen::JsValue::from_str("reason"),
+                        )
+                        .ok()
+                        .and_then(|value| value.as_string())
+                        .unwrap_or_default();
+                        MicStart::from_code(&reason)
+                    }
+                }
+                None => MicStart::Failed,
+            };
+            handle.update_if(move |s, _| s.apply_mic_start(outcome));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = state;
+    }
+}
+
+/// Stops the microphone; the recorded file comes back into state.
+pub fn stop_recording(state: &mut State) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let value = await_promise(js::stop_recording()).await;
+            let file = value.filter(|value| !value.is_null() && !value.is_undefined());
+            let info = file.as_ref().map(recorded_info);
+            if let Some(file) = file {
+                store_recorded_audio(Some(file));
+            }
+            handle.update_if(move |s, _| s.apply_recorded(info));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = state;
+    }
+}
+
+/// Stops and drops a running recording.
+pub fn cancel_recording() {
+    #[cfg(target_arch = "wasm32")]
+    js::cancel_recording();
+}
+
+/// The recorded `File`, for the upload task. Runs on the UI thread.
 #[cfg(target_arch = "wasm32")]
-pub fn picked_file_value() -> Option<wasm_bindgen::JsValue> {
-    PICKED_FILE.with(|slot| slot.borrow().clone())
+pub fn recorded_audio_value() -> Option<wasm_bindgen::JsValue> {
+    RECORDED_AUDIO.with(|slot| slot.borrow().clone())
+}
+
+/// Forgets the recorded file once it is uploaded or discarded.
+pub fn clear_recorded_audio() {
+    #[cfg(target_arch = "wasm32")]
+    store_recorded_audio(None);
+}
+
+/// Waits without blocking the UI thread; used between transcript polls.
+#[cfg(target_arch = "wasm32")]
+pub async fn sleep_ms(ms: i32) {
+    await_promise(js::sleep(f64::from(ms))).await;
 }
 
 /// A fresh client id for one idempotent create request.
@@ -104,6 +230,14 @@ mod js {
         pub fn delete_share(id: f64) -> js_sys::Promise;
         #[wasm_bindgen(js_name = pickFile)]
         pub fn pick_file(accept: &str) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = startRecording)]
+        pub fn start_recording() -> js_sys::Promise;
+        #[wasm_bindgen(js_name = stopRecording)]
+        pub fn stop_recording() -> js_sys::Promise;
+        #[wasm_bindgen(js_name = cancelRecording)]
+        pub fn cancel_recording();
+        #[wasm_bindgen(js_name = sleep)]
+        pub fn sleep(ms: f64) -> js_sys::Promise;
         #[wasm_bindgen(js_name = randomUuid)]
         pub fn random_uuid() -> String;
     }
@@ -207,21 +341,37 @@ mod imp {
             .unwrap_or(0.0);
         super::PickedFile { name, mime, size }
     }
+
+    pub fn recorded_info(file: &JsValue) -> super::RecordedAudio {
+        let info = file_info(file);
+        super::RecordedAudio {
+            name: info.name,
+            mime: info.mime,
+            size: info.size,
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub use imp::{
     ShareEntry, await_promise, delete_share, file_info, pick_file as pick_file_value,
-    read_pending_share_list, read_share,
+    read_pending_share_list, read_share, recorded_info,
 };
 
 #[cfg(target_arch = "wasm32")]
 std::thread_local! {
     static PICKED_FILE: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
         const { std::cell::RefCell::new(None) };
+    static RECORDED_AUDIO: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(target_arch = "wasm32")]
 fn store_picked_file(file: Option<wasm_bindgen::JsValue>) {
     PICKED_FILE.with(|slot| *slot.borrow_mut() = file);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_recorded_audio(file: Option<wasm_bindgen::JsValue>) {
+    RECORDED_AUDIO.with(|slot| *slot.borrow_mut() = file);
 }
