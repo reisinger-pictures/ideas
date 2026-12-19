@@ -1,0 +1,59 @@
+// The gates of Ideas. Each rule counts one defect class; the baseline may only
+// move in the allowed direction and every move is reviewed.
+// Count commands print one integer; no shell is involved unless written out.
+[
+  { "preset": "agent-rules" },
+  {
+    "name": "ideas",
+    "rules": {
+      "todo-markers": {
+        "class": "unfinished work",
+        "incident": "prevention: no instance in this project yet - a TODO in shipped code is a promise nobody tracks",
+        "unit": "markers",
+        "direction": "ceiling",
+        "baseline": "auto",
+        "tier": "fast",
+        "description": "counts TODO/FIXME markers in Go, Rust, JS and shell sources",
+        "count": {
+          "command": [
+            "sh",
+            "-c",
+            "grep -rInE 'TODO|FIXME' --include='*.go' --include='*.rs' --include='*.js' --include='*.mjs' --include='*.sh' backend frontend web scripts 2>/dev/null | wc -l | tr -d '[:space:]'"
+          ]
+        }
+      },
+      "rust-unsafe": {
+        "class": "unsafe Rust in the product UI",
+        "incident": "prevention: no instance in this project yet - the frontend must stay reviewable as safe Rust",
+        "unit": "occurrences",
+        "direction": "ceiling",
+        "baseline": "fixed",
+        "tier": "fast",
+        "description": "textual match of 'unsafe' in frontend Rust sources (a comment counts too, so the count can only be too high)",
+        "count": {
+          "command": [
+            "sh",
+            "-c",
+            "grep -rI --include='*.rs' -o 'unsafe' frontend/src 2>/dev/null | wc -l | tr -d '[:space:]'"
+          ]
+        }
+      },
+      "go-panic": {
+        "class": "panic instead of a clean error in the server",
+        "incident": "prevention: no instance in this project yet - a request must fail with a status, never crash the process",
+        "unit": "occurrences",
+        "direction": "ceiling",
+        "baseline": "fixed",
+        "tier": "fast",
+        "description": "textual match of 'panic(' in backend Go sources",
+        "count": {
+          "command": [
+            "sh",
+            "-c",
+            "grep -rI --include='*.go' -o 'panic(' backend 2>/dev/null | wc -l | tr -d '[:space:]'"
+          ]
+        }
+      }
+    }
+  }
+]

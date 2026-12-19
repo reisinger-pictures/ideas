@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    name: ratchet gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned ratchet
+        run: |
+          set -euo pipefail
+          VERSION=0.8.1
+          BASE="https://github.com/all-the-rest/ratchet-cli/releases/download/v${VERSION}"
+          ASSET="ratchet-${VERSION}-linux-x86_64.tar.gz"
+          curl -fsSLO "$BASE/$ASSET"
+          curl -fsSLO "$BASE/checksums.txt"
+          sha256sum --ignore-missing --check checksums.txt
+          tar -xzf "$ASSET"
+          install -m 0755 ratchet /usr/local/bin/ratchet
+      - name: Check gates
+        run: ratchet check --no-ratchet
+      - name: Report
+        if: always()
+        run: ratchet report --format md >> "$GITHUB_STEP_SUMMARY"

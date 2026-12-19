@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "rules": {
+    "gates-untouched": {
+      "value": 0
+    },
+    "go-panic": {
+      "value": 0
+    },
+    "plan-status-line": {
+      "value": 0
+    },
+    "rule-file-max-lines": {
+      "value": 28
+    },
+    "rule-file-name": {
+      "value": 0
+    },
+    "rule-file-present": {
+      "value": 1
+    },
+    "rust-unsafe": {
+      "value": 0
+    },
+    "todo-markers": {
+      "value": 0
+    },
+    "unverified-commits": {
+      "value": 0
+    }
+  }
+}

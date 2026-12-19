@@ -1,0 +1,18 @@
+# Rust/Cargo
+/target/
+**/target/
+
+# Built web assets
+/web-dist/
+
+# Runtime data (SQLite, media, models)
+/data/
+
+# Local configuration and secrets
+.env
+.env.local
+*.local
+
+# Logs and editor noise
+*.log
+.DS_Store
