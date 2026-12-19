@@ -198,6 +198,12 @@ pub fn clear_recorded_audio() {
     store_recorded_audio(None);
 }
 
+/// The picked `File`, for the upload task. Runs on the UI thread.
+#[cfg(target_arch = "wasm32")]
+pub fn picked_file_value() -> Option<wasm_bindgen::JsValue> {
+    PICKED_FILE.with(|slot| slot.borrow().clone())
+}
+
 /// Waits without blocking the UI thread; used between transcript polls.
 #[cfg(target_arch = "wasm32")]
 pub async fn sleep_ms(ms: i32) {
