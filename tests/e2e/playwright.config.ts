@@ -5,9 +5,11 @@ import { defineConfig, devices } from '@playwright/test';
  * is deliberately no `webServer` entry here.
  *
  * E2E_BASE_URL points at the running app; the default matches the published
- * port of the compose test profile.
+ * address of the compose test profile. It must be the exact origin the server
+ * knows as IDEAS_PUBLIC_URL (127.0.0.1, not localhost), otherwise the Origin
+ * check rejects mutations.
  */
-const baseURL = process.env.E2E_BASE_URL ?? 'http://localhost:8081';
+const baseURL = process.env.E2E_BASE_URL ?? 'http://127.0.0.1:8081';
 
 export default defineConfig({
   testDir: '.',
@@ -35,7 +37,14 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'], headless: true },
+      use: {
+        ...devices['Desktop Chrome'],
+        headless: true,
+        // Headless Chromium exposes WebGPU only with this flag (the wasm app
+        // needs it). Software rasterization via SwiftShader supplies the
+        // adapter when no GPU is present.
+        launchOptions: { args: ['--enable-unsafe-webgpu'] },
+      },
     },
   ],
 });
