@@ -14,6 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The history rules read commits; a shallow clone hides their
+          # parents and turns the synthetic merge into an unverified commit.
+          fetch-depth: 0
       - name: Install pinned ratchet
         run: |
           set -euo pipefail
