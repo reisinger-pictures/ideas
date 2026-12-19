@@ -65,7 +65,7 @@ zu sichern und zu debuggen. *Status: Grundgerüst im Baum.*
 WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
 die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
 transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
-(`store.Open`, `migrations/0001_init.sql`, `migrations/0002_indexes.sql`).*
+(`store.Open`, `migrations/0001_init.sql` bis `migrations/0004_asset_identity.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
 Der Webserver kann nur ausdrücklich erzeugte, bereinigte Ableitungen ausliefern. Originale,
@@ -167,7 +167,14 @@ Tabellen hängen über `owner_id` an `users`.
 
 `0002_indexes.sql` ergänzt einen eindeutigen Index auf `sources(idea_id, url)` (idempotenter
 Linkimport) und einen Index auf `publication_assets(asset_id)` für die Sperrprüfung pro
-Veröffentlichung.
+Veröffentlichung. `0003_publication_snapshot.sql` löst die Veröffentlichungs-Medien vom
+Asset-Lebenszyklus. `0004_asset_identity.sql` macht Uploads idempotent: eindeutig über
+`(owner_id, idea_id, sha256)`, sodass ein wiederholter Upload dieselbe Asset-Zeile trifft und
+`store.CreateAsset` beide Inserts in einer Transaktion ausführt.
+
+Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
+`TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
+`PRAGMA integrity_check`) nachgewiesen.
 
 ## API-Oberfläche (Zielbild)
 
@@ -195,8 +202,8 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql`, `0002_indexes.sql`) und Abfragen für Ideen, Assets, Boards, Jobs, Sessions,
-  Benutzer und Extras.
+  (`0001_init.sql` bis `0004_asset_identity.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  Sessions, Benutzer und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.
 - `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
@@ -217,8 +224,9 @@ Vorhanden:
   `scripts/check.sh`, CI-Workflow.
 
 In Arbeit bzw. noch nicht vollständig: Browser-Abnahme der PWA (E2E in CI), Diktat- und
-KI-Bedienung im Frontend, Moodboard-Vorlagen und Backup/Restore im Betrieb. Der Milestone v0.1.0
-führt den Detailstand.
+KI-Bedienung im Frontend sowie Moodboard-Vorlagen. Backup und Restore des Daten-Volumes sind
+dagegen im Betrieb dokumentiert und im Test nachgewiesen. Der Milestone v0.1.0 führt den
+Detailstand.
 
 ## Offene Risiken
 
