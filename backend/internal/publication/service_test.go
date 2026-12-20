@@ -98,7 +98,7 @@ func raceFixture(t *testing.T) (*Service, *store.Store, string, string, string) 
 	if err != nil {
 		t.Fatalf("board: %v", err)
 	}
-	if err := st.ReplaceBoardContent(ctx, u.ID, board.ID, []store.Section{{
+	if err := st.ReplaceBoardContent(ctx, u.ID, board.ID, nil, nil, []store.Section{{
 		Title: "Kapitel", Kind: "gallery",
 		Blocks: []store.Block{{Kind: "image", AssetID: asset.ID, Text: "Strandbild"}},
 	}}); err != nil {

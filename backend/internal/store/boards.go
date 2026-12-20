@@ -151,9 +151,10 @@ func (s *Store) Boards(ctx context.Context, ownerID string) ([]Board, error) {
 	return out, nil
 }
 
-// ReplaceBoardContent writes sections and blocks in one transaction. Every
-// referenced asset must belong to the owner.
-func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string, sections []Section) error {
+// ReplaceBoardContent writes sections and blocks in one transaction; optional
+// title and template update the board itself. Every referenced asset and idea
+// must belong to the owner.
+func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string, title, template *string, sections []Section) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -211,6 +212,16 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE boards SET updated_at = ? WHERE id = ?`, Now(), boardID); err != nil {
 		return err
+	}
+	if title != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE boards SET title = ? WHERE id = ?`, *title, boardID); err != nil {
+			return err
+		}
+	}
+	if template != nil && *template != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE boards SET template = ? WHERE id = ?`, *template, boardID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

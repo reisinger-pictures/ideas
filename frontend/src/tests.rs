@@ -10,8 +10,8 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 use crate::api::{ApiError, CaptureOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    Asset, AssetComment, Board, Idea, IdeaDetail, Load, Me, PendingShare, Publication, Published,
-    Route, Session, Source, User,
+    Asset, AssetComment, Block, Board, Idea, IdeaDetail, Load, Me, PendingShare, Publication,
+    Published, Route, Section, Session, Source, User,
 };
 use crate::state::{DictationPhase, SaveState, State};
 use crate::views::view;
@@ -44,6 +44,57 @@ fn idea(id: &str, title: &str) -> Idea {
         status: "inbox".to_owned(),
         ..Idea::default()
     }
+}
+
+fn covered_idea(id: &str, title: &str, cover: &str) -> Idea {
+    Idea {
+        cover_asset_id: cover.to_owned(),
+        ..idea(id, title)
+    }
+}
+
+fn board_state() -> State {
+    let mut state = ready_state();
+    state.route = Route::Board("board_1".to_owned());
+    state.board_seq = 1;
+    let board = Board {
+        id: "board_1".to_owned(),
+        title: "Sommer".to_owned(),
+        template: "hero".to_owned(),
+        sections: vec![
+            Section {
+                id: "sec_1".to_owned(),
+                title: "Erster".to_owned(),
+                kind: "gallery".to_owned(),
+                blocks: vec![
+                    Block {
+                        kind: "text".to_owned(),
+                        text: "Hallo".to_owned(),
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: "image".to_owned(),
+                        asset_id: "asset_1".to_owned(),
+                        text: "Bild".to_owned(),
+                        ..Block::default()
+                    },
+                ],
+            },
+            Section {
+                id: "sec_2".to_owned(),
+                title: "Zweiter".to_owned(),
+                kind: "gallery".to_owned(),
+                blocks: Vec::new(),
+            },
+        ],
+        ..Board::default()
+    };
+    assert!(state.apply_board(1, Ok(board)));
+    state.inbox = Load::Ready(vec![
+        covered_idea("idea_1", "Strand", "asset_1"),
+        idea("idea_2", "Hafen"),
+    ]);
+    state
 }
 
 fn asset(id: &str) -> Asset {
@@ -536,6 +587,131 @@ fn board_publish_shows_links_and_revoke_hides_them() {
     assert!(rt.state.apply_revoked(1, Ok(())));
     assert!(rt.state.publication.is_none());
     assert!(rt.state.publication_revoked);
+}
+
+#[test]
+fn board_drafts_start_clean_and_track_every_edit() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    assert!(!rt.state.board_dirty());
+
+    rt.state.board_title.replace_text("Neuer Titel");
+    assert!(rt.state.board_dirty());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    press(&mut rt, "board-save");
+    assert!(rt.state.board_busy);
+    let seq = rt.state.board_seq;
+    let mut saved = rt.state.board.ready().expect("board").clone();
+    saved.title = "Neuer Titel".to_owned();
+    assert!(rt.state.apply_board_saved(seq, Ok(saved)));
+    assert!(!rt.state.board_busy);
+    assert!(!rt.state.board_dirty());
+    assert!(rt.state.board_saved);
+
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "template-pairs");
+    assert_eq!(rt.state.board_template, "pairs");
+    assert!(rt.state.board_dirty());
+}
+
+#[test]
+fn board_sections_and_blocks_can_be_reordered_and_edited() {
+    let mut state = board_state();
+
+    state.move_section(0, 1);
+    assert_eq!(state.board_sections[0].title.text, "Zweiter");
+    state.move_section(1, -1);
+    assert_eq!(state.board_sections[0].title.text, "Erster");
+
+    state.move_block(0, 0, 1);
+    assert_eq!(state.board_sections[0].blocks[0].text.text, "Bild");
+    assert_eq!(state.board_sections[0].blocks[1].text.text, "Hallo");
+
+    state.add_text_block(0);
+    assert_eq!(state.board_sections[0].blocks.len(), 3);
+    state.remove_block(0, 2);
+    assert_eq!(state.board_sections[0].blocks.len(), 2);
+
+    state.add_section();
+    assert_eq!(state.board_sections.len(), 3);
+    state.remove_section(1);
+    assert_eq!(state.board_sections.len(), 2);
+
+    // An idea from the inbox lands in the target section, as image or text.
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_idea_block("idea_2", false);
+    let blocks = &state.board_sections[1].blocks;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].kind, "image");
+    assert_eq!(blocks[0].asset_id, "asset_1");
+    assert_eq!(blocks[0].idea_id, "idea_1");
+    assert_eq!(blocks[1].kind, "text");
+    assert!(blocks[1].text.text.contains("Hafen"));
+
+    state.toggle_block_pinned(1, 0);
+    assert!(state.board_sections[1].blocks[0].pinned);
+    assert!(state.board_dirty());
+}
+
+#[test]
+fn board_delete_arms_then_leaves_the_board() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    press(&mut rt, "board-delete");
+    assert!(rt.state.board_delete_armed);
+    press(&mut rt, "board-delete");
+    assert!(rt.state.board_busy);
+    let seq = rt.state.board_seq;
+    assert!(rt.state.apply_board_deleted(seq, Ok(())));
+    assert_eq!(rt.state.route, Route::Boards);
+    assert_eq!(rt.state.board, Load::Idle);
+    assert!(rt.state.boards.is_loading());
+}
+
+#[test]
+fn selection_mode_collects_ideas_for_a_moodboard() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![
+        covered_idea("idea_1", "Strand", "asset_1"),
+        idea("idea_2", "Hafen"),
+    ]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "select-mode");
+    assert!(rt.state.selecting);
+    press(&mut rt, "idea-idea_1");
+    assert!(rt.state.selected_ideas.contains("idea_1"));
+    // Selecting never opens the idea.
+    assert_eq!(rt.state.route, Route::Inbox);
+    press(&mut rt, "idea-idea_2");
+    assert_eq!(rt.state.selected_ideas.len(), 2);
+
+    rt.invalidate();
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+    }
+    press(&mut rt, "moodboard-create");
+    assert!(rt.state.moodboard_busy);
+    let seq = rt.state.moodboard_seq;
+    assert!(
+        !rt.state
+            .apply_moodboard(seq.saturating_sub(1), Ok(Board::default()))
+    );
+    let board = Board {
+        id: "board_9".to_owned(),
+        title: "Moodboard (2 Ideen)".to_owned(),
+        ..Board::default()
+    };
+    assert!(rt.state.apply_moodboard(seq, Ok(board)));
+    assert!(!rt.state.moodboard_busy);
+    assert!(!rt.state.selecting);
+    assert!(rt.state.selected_ideas.is_empty());
+    assert_eq!(rt.state.route, Route::Board("board_9".to_owned()));
 }
 
 #[test]
