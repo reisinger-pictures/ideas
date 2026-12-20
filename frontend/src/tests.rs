@@ -315,6 +315,9 @@ fn detail_edits_are_saved_and_deleted_through_the_state() {
 
     press(&mut rt, "favorite");
     assert!(rt.state.detail_favorite);
+    // Only the current status is shown until the choice is opened.
+    assert!(rt.find("status-planned").is_none());
+    press(&mut rt, "status-toggle");
     press(&mut rt, "status-planned");
     assert_eq!(rt.state.detail_status, "planned");
     assert!(rt.state.detail_dirty());
@@ -1694,7 +1697,9 @@ fn link_picker_is_rendered_with_selectable_candidates() {
     assert!(rt.find("link-import").is_some());
     assert!(rt.find("candidate-lcan_1").is_some());
     assert!(rt.find("link-import-selected").is_some());
-    press(&mut rt, "candidate-lcan_2");
+    // The detail view focuses the title field: a bare pointer press would be
+    // spent leaving that focus, so the candidate is clicked semantically.
+    rt.click("candidate-lcan_2");
     assert!(rt.state.link_selected.contains("lcan_2"));
 }
 

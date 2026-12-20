@@ -27,7 +27,7 @@ test.describe.serial('Moodboard-Editor', () => {
     await test.step('Moodboard aus einer Idee anlegen und bearbeiten', async () => {
       await ideaCard(page, firstTitle).click();
       await waitForTextbox(page, 'Titel');
-      await page.getByRole('button', { name: 'Moodboard', exact: true }).click();
+      await page.getByRole('button', { name: 'Ins Moodboard', exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
 
       const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });

@@ -283,6 +283,8 @@ pub struct State {
     pub detail_title: TextEdit,
     pub detail_body: TextEdit,
     pub detail_status: String,
+    /// The full status choice is open; otherwise only the current one shows.
+    pub detail_status_open: bool,
     pub detail_favorite: bool,
     pub detail_archived: bool,
     pub detail_busy: bool,
@@ -413,6 +415,7 @@ impl Default for State {
             detail_title: TextEdit::new(""),
             detail_body: TextEdit::new(""),
             detail_status: "inbox".to_owned(),
+            detail_status_open: false,
             detail_favorite: false,
             detail_archived: false,
             detail_busy: false,
@@ -883,6 +886,7 @@ impl State {
         self.detail = Load::Loading;
         self.detail_error = None;
         self.delete_armed = false;
+        self.detail_status_open = false;
         self.publication = None;
         self.detail_busy = false;
         self.leave_after_save = false;
