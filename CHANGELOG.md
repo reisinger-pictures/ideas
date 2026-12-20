@@ -35,6 +35,10 @@ Code und Tests englisch.
   Texterfassung, Filter/Suche, Ideendetail mit Kommentaren und Bildnotizen, Moodboards,
   Freigeben/Widerrufen und PDF; nativ headless getestet, Rune gepinnt auf
   `594fa750d1bba3fdd0071c08f6d51f43c3ac8901`.
+- KI-Bedienung im Ideendetail: Titel-, Zusammenfassungs- und Variantenvorschläge anfordern,
+  Varianten vergleichen und übernehmen (mit Rückgängig), sichtbarer Nicht-eingerichtet-Zustand
+  ohne stillen Cloud-Fallback; revisionsgebundene Jobs über `POST /api/ideas/{id}/ai` und
+  `GET /api/jobs/{id}`.
 - Go-API mit eigentümergebundenen Endpunkten, Leserechten, Linkimport (SSRF-sicher), Diktat-
   Haken, KI-Adapter, unveränderlichen Veröffentlichungen mit widerrufbaren Gastseiten und
   PDF-Erzeugung.
@@ -54,7 +58,7 @@ Code und Tests englisch.
 
 - Erfassung per Einfügen/Ablegen am Desktop, offline gepufferte Entwürfe und
   Synchronisation beim nächsten Öffnen.
-- Diktat-Bedienung mit lokaler Transkription und KI-Bedienung im Frontend.
+- Diktat-Bedienung mit lokaler Transkription.
 - Automatische Moodboards mit den drei Vorlagen.
 - Ende-zu-Ende-Tests in CI, Messungen zu Speicher und Laufzeit und die vollständige
   Betriebsdokumentation.

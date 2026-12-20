@@ -12,7 +12,7 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AssetComment, Block, Board, BoardContent, Idea, IdeaDetail, IdeaFilter, Load, Me,
+    AIResult, AssetComment, Block, Board, BoardContent, Idea, IdeaDetail, IdeaFilter, Load, Me,
     MoodboardPlan, PendingShare, Published, Route, Section, Session, User, split_tags,
     status_label,
 };
@@ -158,6 +158,76 @@ pub enum DictationPhase {
     Deleting,
 }
 
+/// The AI suggestion flow of the idea detail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AiPhase {
+    #[default]
+    Idle,
+    /// The request is on its way to the server.
+    Requesting,
+    /// The job runs; the app polls its status.
+    Waiting,
+    /// Suggestions are available for the compare view.
+    Ready,
+    /// The last attempt failed; the message is in [`AiVariants::error`].
+    Error,
+    /// The server has no AI adapter configured.
+    Unconfigured,
+}
+
+impl AiPhase {
+    /// A request is running and the buttons stay disabled.
+    pub fn is_busy(self) -> bool {
+        matches!(self, Self::Requesting | Self::Waiting)
+    }
+}
+
+/// The editor values before a suggestion was applied, for undo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiUndo {
+    pub title: String,
+    pub body: String,
+    pub tags: String,
+}
+
+/// The AI suggestion state machine of the idea detail. Every answer carries
+/// the sequence number of its request, so a late answer never wins.
+#[derive(Clone, Debug, Default)]
+pub struct AiVariants {
+    pub phase: AiPhase,
+    /// The requested result kind ("title", "variants", "summary", ...).
+    pub kind: String,
+    pub seq: u64,
+    /// Newest result id of the kind before the request; older results are ignored.
+    pub baseline: Option<String>,
+    pub variants: Vec<String>,
+    pub selected: Option<usize>,
+    pub error: Option<String>,
+    /// Set after applying a suggestion; undo restores these values.
+    pub undo: Option<AiUndo>,
+}
+
+impl AiVariants {
+    pub fn busy(&self) -> bool {
+        self.phase.is_busy()
+    }
+
+    /// A suggestion is selected and can be applied.
+    pub fn can_apply(&self) -> bool {
+        self.phase == AiPhase::Ready && self.selected.is_some()
+    }
+
+    /// The selected suggestion text.
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selected
+            .and_then(|index| self.variants.get(index))
+            .map(String::as_str)
+    }
+}
+
+/// German text for a server without an AI adapter.
+pub const AI_NOT_CONFIGURED: &str = "KI ist nicht eingerichtet. Hans oder ein OpenAI-kompatibler Adapter braucht IDEAS_AI_BASE_URL und IDEAS_AI_MODEL.";
+
 /// Everything one running app instance holds.
 pub struct State {
     /// Handle back into this state; `None` in headless tests.
@@ -217,6 +287,8 @@ pub struct State {
     /// Whether the transcribe request was already accepted for this asset.
     pub dictation_requested: bool,
     pub dictation_seq: u64,
+    /// The AI suggestion state machine of the detail.
+    pub ai: AiVariants,
     pub boards: Load<Vec<Board>>,
     pub boards_seq: u64,
     pub board: Load<Board>,
@@ -315,6 +387,7 @@ impl Default for State {
             dictation_error: None,
             dictation_requested: false,
             dictation_seq: 0,
+            ai: AiVariants::default(),
             boards: Load::Idle,
             boards_seq: 0,
             board: Load::Idle,
@@ -484,6 +557,7 @@ impl State {
         self.selecting = false;
         self.selected_ideas.clear();
         self.moodboard_busy = false;
+        self.reset_ai();
         self.reset_board_drafts();
         // The queue and the draft are account-bound: hide them at once. Their
         // stored copies are untouched and return with the same account.
@@ -722,6 +796,7 @@ impl State {
         self.detail_tags_busy = false;
         self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
         self.dictation_target = DictationTarget::Idea;
+        self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
     }
@@ -797,6 +872,7 @@ impl State {
         self.save_state = SaveState::Idle;
         self.detail_tags_busy = false;
         self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
         }
@@ -1462,6 +1538,164 @@ impl State {
             }
         }
         true
+    }
+
+    // --- AI suggestions ---------------------------------------------------
+
+    /// Whether the server has an AI adapter configured.
+    pub fn ai_enabled(&self) -> bool {
+        self.session.me().is_some_and(|me| me.ai_enabled)
+    }
+
+    /// Drops the AI panel of the previous idea; the sequence number keeps
+    /// stale answers out.
+    fn reset_ai(&mut self) {
+        let seq = Self::next(&mut self.ai.seq);
+        self.ai = AiVariants {
+            seq,
+            ..AiVariants::default()
+        };
+    }
+
+    /// Requests suggestions of one kind for the open idea.
+    pub fn request_ai(&mut self, kind: &str) {
+        if self.ai.busy() {
+            return;
+        }
+        let Some(id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.ai.kind = kind.to_owned();
+        self.ai.variants.clear();
+        self.ai.selected = None;
+        self.ai.error = None;
+        self.ai.undo = None;
+        if !self.ai_enabled() {
+            self.ai.phase = AiPhase::Unconfigured;
+            self.ai.error = Some(AI_NOT_CONFIGURED.to_owned());
+            return;
+        }
+        self.ai.seq = Self::next(&mut self.ai.seq);
+        self.ai.baseline = self
+            .detail
+            .ready()
+            .and_then(|detail| detail.newest_ai_result(kind))
+            .map(|result| result.id.clone());
+        self.ai.phase = AiPhase::Requesting;
+        api::request_ai(self, &id, kind);
+    }
+
+    pub fn apply_ai_requested(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+        if seq != self.ai.seq {
+            return false;
+        }
+        match result {
+            Ok(()) => self.ai.phase = AiPhase::Waiting,
+            Err(ApiError::Unauthorized) => {
+                self.logged_out();
+                return true;
+            }
+            Err(ApiError::Client { code, .. }) if code == "ai_disabled" => {
+                self.ai.phase = AiPhase::Unconfigured;
+                self.ai.error = Some(AI_NOT_CONFIGURED.to_owned());
+            }
+            Err(err) => {
+                self.ai.phase = AiPhase::Error;
+                self.ai.error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Applies the polled result: compare view on, result merged into the detail.
+    pub fn apply_ai_result(&mut self, seq: u64, result: Result<AIResult, String>) -> bool {
+        if seq != self.ai.seq {
+            return false;
+        }
+        match result {
+            Ok(result) => {
+                let suggestions = result.suggestions();
+                if suggestions.is_empty() {
+                    self.ai.phase = AiPhase::Error;
+                    self.ai.error = Some("Die KI-Antwort war leer oder ungültig.".to_owned());
+                    return true;
+                }
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail
+                        .ai_results
+                        .retain(|existing| existing.id != result.id);
+                    detail.ai_results.insert(0, result);
+                }
+                self.ai.variants = suggestions;
+                self.ai.selected = None;
+                self.ai.error = None;
+                self.ai.phase = AiPhase::Ready;
+            }
+            Err(message) => {
+                self.ai.phase = AiPhase::Error;
+                self.ai.error = Some(message);
+            }
+        }
+        true
+    }
+
+    /// Picks one suggestion of the compare view.
+    pub fn select_ai_variant(&mut self, index: usize) {
+        if self.ai.phase == AiPhase::Ready && index < self.ai.variants.len() {
+            self.ai.selected = Some(index);
+        }
+    }
+
+    /// Writes the selected suggestion into the editor and remembers the old
+    /// values for undo. The autosave persists it like any other edit.
+    pub fn apply_ai_variant(&mut self) {
+        if !self.ai.can_apply() {
+            return;
+        }
+        let Some(text) = self.ai.selected_text().map(str::to_owned) else {
+            return;
+        };
+        let undo = AiUndo {
+            title: self.detail_title.text.clone(),
+            body: self.detail_body.text.clone(),
+            tags: self.detail_tags.text.clone(),
+        };
+        match self.ai.kind.as_str() {
+            "title" => self.detail_title.replace_text(text),
+            "tags" => {
+                let mut tags = split_tags(&self.detail_tags.text);
+                for tag in split_tags(&text) {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+                self.detail_tags.replace_text(tags.join(", "));
+            }
+            _ => self.detail_body.replace_text(text),
+        }
+        self.ai.undo = Some(undo);
+        self.ai.selected = None;
+        self.note_detail_edit();
+    }
+
+    /// Restores the editor values from before the applied suggestion.
+    pub fn undo_ai_variant(&mut self) {
+        let Some(undo) = self.ai.undo.take() else {
+            return;
+        };
+        self.detail_title.replace_text(undo.title);
+        self.detail_body.replace_text(undo.body);
+        self.detail_tags.replace_text(undo.tags);
+        self.note_detail_edit();
+    }
+
+    /// Closes the AI panel; an applied suggestion stays in the editor.
+    pub fn dismiss_ai(&mut self) {
+        let seq = Self::next(&mut self.ai.seq);
+        self.ai = AiVariants {
+            seq,
+            ..AiVariants::default()
+        };
     }
 
     // --- boards -----------------------------------------------------------
