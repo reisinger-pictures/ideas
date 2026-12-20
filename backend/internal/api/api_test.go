@@ -1491,3 +1491,134 @@ func TestShareTargetStashRoundTrip(t *testing.T) {
 		t.Fatalf("deleted stash = %d", resp.StatusCode)
 	}
 }
+
+func TestLinkCandidatesPreviewImportAndDismiss(t *testing.T) {
+	a := newTestApp(t)
+	u := a.login("link@example.test")
+	idea := a.createIdea(u, "Link")
+	ideaID := idea["id"].(string)
+	ctx := context.Background()
+	sourceID, err := a.store.EnsureSource(ctx, ideaID, "https://example.test/seite")
+	if err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	if err := a.store.SetSourceStatus(ctx, sourceID, "ready", ""); err != nil {
+		t.Fatalf("source status: %v", err)
+	}
+	data := testJPEG(t)
+	preview := []byte("cleaned-preview")
+	if err := a.store.ReplaceLinkCandidates(ctx, sourceID, []store.NewLinkCandidate{{
+		LinkCandidate: store.LinkCandidate{
+			ID: "lcan_1", IdeaID: ideaID, SourceID: sourceID,
+			URL: "https://example.test/bild.jpg", Bytes: int64(len(data)),
+			Width: 32, Height: 24, CreatedAt: store.Now(),
+		},
+		OwnerID: u.id, Data: data, Preview: preview,
+	}}); err != nil {
+		t.Fatalf("candidates: %v", err)
+	}
+
+	status := decode(t, a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID+"/link-import", nil))
+	if candidates, _ := status["candidates"].([]any); len(candidates) != 1 {
+		t.Fatalf("status candidates = %+v", status)
+	}
+
+	resp := a.do(u.client, http.MethodGet, "/api/link-candidates/lcan_1/preview", nil, nil, "")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("preview status = %d, type = %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	if got := []byte(body(t, resp)); !bytes.Equal(got, preview) {
+		t.Fatalf("preview body = %q", got)
+	}
+
+	other := a.login("other@example.test")
+	resp = a.do(other.client, http.MethodGet, "/api/link-candidates/lcan_1/preview", nil, nil, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign preview = %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = a.jsonRequest(u, http.MethodPost, "/api/ideas/"+ideaID+"/link-candidates/import", map[string][]string{"ids": {"lcan_1"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("import = %d: %s", resp.StatusCode, body(t, resp))
+	}
+	imported := decode(t, resp)
+	if assets, _ := imported["assets"].([]any); len(assets) != 1 {
+		t.Fatalf("imported assets = %+v", imported)
+	}
+	detail := decode(t, a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if assets, _ := detail["assets"].([]any); len(assets) != 1 {
+		t.Fatalf("detail assets = %+v", detail["assets"])
+	}
+	if _, ok := detail["link_candidates"]; ok {
+		t.Fatalf("imported candidates must be gone: %+v", detail["link_candidates"])
+	}
+
+	// A second staged candidate can be dismissed without becoming an asset.
+	if err := a.store.ReplaceLinkCandidates(ctx, sourceID, []store.NewLinkCandidate{{
+		LinkCandidate: store.LinkCandidate{
+			ID: "lcan_2", IdeaID: ideaID, SourceID: sourceID,
+			URL: "https://example.test/zwei.jpg", Bytes: int64(len(data)),
+			Width: 32, Height: 24, CreatedAt: store.Now(),
+		},
+		OwnerID: u.id, Data: data, Preview: preview,
+	}}); err != nil {
+		t.Fatalf("second candidate: %v", err)
+	}
+	resp = a.jsonRequest(u, http.MethodPost, "/api/ideas/"+ideaID+"/link-candidates/dismiss", nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("dismiss = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	status = decode(t, a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID+"/link-import", nil))
+	if candidates, _ := status["candidates"].([]any); len(candidates) != 0 {
+		t.Fatalf("dismissed candidates are still listed: %+v", candidates)
+	}
+}
+
+func TestLinkImportRetryKeepsTheSource(t *testing.T) {
+	a := newTestApp(t)
+	u := a.login("retry@example.test")
+	idea := a.createIdea(u, "Link")
+	ideaID := idea["id"].(string)
+
+	resp := a.jsonRequest(u, http.MethodPost, "/api/ideas/"+ideaID+"/link-import", map[string]string{"url": "https://example.test/quelle"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start import = %d: %s", resp.StatusCode, body(t, resp))
+	}
+	resp.Body.Close()
+
+	status := decode(t, a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID+"/link-import", nil))
+	sources, _ := status["sources"].([]any)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %+v", status["sources"])
+	}
+	source := sources[0].(map[string]any)
+	if source["url"] != "https://example.test/quelle" || source["status"] != "pending" {
+		t.Fatalf("source = %+v", source)
+	}
+
+	// A retry does not create a second source or a second job.
+	resp = a.jsonRequest(u, http.MethodPost, "/api/ideas/"+ideaID+"/link-import", map[string]string{"url": "https://example.test/quelle"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("retry = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	status = decode(t, a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID+"/link-import", nil))
+	if sources, _ := status["sources"].([]any); len(sources) != 1 {
+		t.Fatalf("retry stacked sources: %+v", sources)
+	}
+	var jobs int
+	if err := a.store.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE kind = 'link-import'`).Scan(&jobs); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if jobs != 1 {
+		t.Fatalf("jobs = %d, want 1", jobs)
+	}
+
+	resp = a.jsonRequest(u, http.MethodPost, "/api/ideas/"+ideaID+"/link-import", map[string]string{"url": "file:///etc/passwd"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid url = %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+}

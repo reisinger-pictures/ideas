@@ -110,6 +110,34 @@ func (im *Importer) Save(r io.Reader, originalName string) (Result, error) {
 	return res, nil
 }
 
+// CleanPreview turns a fetched image into a metadata-free JPEG preview and
+// returns its upright pixel size. It applies the same pixel limit as Save but
+// stores nothing; link candidates are shown with it before they become assets.
+func (im *Importer) CleanPreview(data []byte) ([]byte, int, int, error) {
+	maxPixels := int64(24_000_000)
+	if im != nil && im.MaxPixels > 0 {
+		maxPixels = im.MaxPixels
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, 0, 0, ErrUnsupported
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxPixels {
+		return nil, 0, 0, ErrTooManyPixels
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, ErrUnsupported
+	}
+	img = applyOrientation(img, exifOrientation(data))
+	width, height := img.Bounds().Dx(), img.Bounds().Dy()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, resizeMax(img, 800), &jpeg.Options{Quality: 82}); err != nil {
+		return nil, 0, 0, err
+	}
+	return buf.Bytes(), width, height, nil
+}
+
 func (im *Importer) prepareImage(res *Result, data []byte, maxPixels int64) error {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {

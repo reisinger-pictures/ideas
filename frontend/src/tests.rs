@@ -11,11 +11,12 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    AIResult, Asset, AssetComment, Block, Board, Idea, IdeaDetail, Load, Me, PendingShare,
-    Publication, Published, Route, Section, Session, Source, User,
+    AIResult, Asset, AssetComment, Block, Board, Grant, Idea, IdeaDetail, LinkCandidate,
+    LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section, Session, Source,
+    User,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
-use crate::state::{AiPhase, DictationPhase, SaveState, State};
+use crate::state::{AiPhase, DictationPhase, DictationTarget, LinkPhase, SaveState, State};
 use crate::views::view;
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -117,6 +118,17 @@ fn runtime(state: State) -> Runtime<State> {
 }
 
 fn press(rt: &mut Runtime<State>, key: &str) {
+    // The detail is a scroll view: bring a target below the viewport into
+    // sight before clicking it, like a user would.
+    if let Some((_, y)) = rt.find(key)
+        && y >= SIZE.1
+    {
+        rt.pointer_move(SIZE.0 / 2.0, SIZE.1 / 2.0);
+        rt.wheel(SIZE.0 / 2.0, SIZE.1 / 2.0, -(y - SIZE.1 + 80.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -178,7 +190,12 @@ fn capture_keeps_the_draft_until_the_answer_arrives() {
     rt.frame(1.0 / 60.0);
     press(&mut rt, "capture-save");
     let seq = rt.state.capture_seq;
-    assert!(rt.state.apply_capture(seq, CaptureOutcome::Saved));
+    assert!(rt.state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
     assert!(rt.state.draft_title.text.is_empty());
     assert!(rt.state.capture_client_id.is_none());
 }
@@ -245,8 +262,9 @@ fn detail_state() -> State {
         sources: vec![Source {
             url: "https://example.test/quelle".to_owned(),
             title: "Quelle".to_owned(),
-            fetched_at: String::new(),
+            ..Source::default()
         }],
+        link_candidates: Vec::new(),
         comments: HashMap::from([(
             "asset_1".to_owned(),
             AssetComment {
@@ -257,6 +275,7 @@ fn detail_state() -> State {
             },
         )]),
         ai_results: Vec::new(),
+        grants: Vec::new(),
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
@@ -270,6 +289,23 @@ fn detail_view_renders_assets_comments_and_sources() {
     assert!(rt.find("asset-asset_1").is_some());
     assert!(rt.find("comment-asset_1-take").is_some());
     assert!(rt.find("source-0").is_some());
+}
+
+#[test]
+fn detail_view_shows_stored_ai_results_read_only() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.ai_results.push(AIResult {
+            id: "ai_1".to_owned(),
+            revision: 1,
+            kind: "summary".to_owned(),
+            content: r#"{"summary":"Zwei Bilder am Strand."}"#.to_owned(),
+            created_at: "2026-01-02T03:04:05Z".to_owned(),
+        });
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("ai-result-ai_1").is_some());
 }
 
 #[test]
@@ -514,8 +550,13 @@ fn comment_editor_saves_through_the_state() {
         .comment_draft_mut("asset_1")
         .take
         .replace_text("Neue Sicht");
+    rt.state.note_comment_edit("asset_1");
+    assert!(rt.state.comment_dirty("asset_1"));
+
     rt.state.save_comment("asset_1");
-    assert!(rt.state.comment_busy.contains("asset_1"));
+    let draft = rt.state.comment_draft("asset_1").expect("draft");
+    assert!(draft.busy);
+    assert!(!draft.saved);
 
     let answer = AssetComment {
         raw: "Notiz".to_owned(),
@@ -524,9 +565,199 @@ fn comment_editor_saves_through_the_state() {
         avoid: "Vermeiden".to_owned(),
     };
     assert!(rt.state.apply_comment("asset_1", Ok(answer.clone())));
-    assert!(!rt.state.comment_busy.contains("asset_1"));
+    let draft = rt.state.comment_draft("asset_1").expect("draft");
+    assert!(!draft.busy);
+    assert!(draft.saved);
+    assert!(draft.error.is_none());
+    assert!(!rt.state.comment_dirty("asset_1"));
     let detail = rt.state.detail.ready().expect("detail");
     assert_eq!(detail.comments.get("asset_1"), Some(&answer));
+}
+
+#[test]
+fn a_failed_comment_save_keeps_the_draft_and_its_error() {
+    let mut state = detail_state();
+    state
+        .comment_draft_mut("asset_1")
+        .raw
+        .replace_text("Neue Notiz");
+    state.note_comment_edit("asset_1");
+    state.save_comment("asset_1");
+    assert!(state.apply_comment("asset_1", Err(ApiError::Server)));
+
+    let draft = state.comment_draft("asset_1").expect("draft");
+    assert!(!draft.busy);
+    assert!(!draft.saved);
+    assert_eq!(
+        draft.error.as_deref(),
+        Some("Der Server konnte die Anfrage nicht verarbeiten. Bitte später erneut versuchen.")
+    );
+    assert_eq!(draft.raw.text, "Neue Notiz");
+    assert!(state.comment_dirty("asset_1"));
+
+    // Editing clears the error and a retry sends the kept draft again.
+    state.note_comment_edit("asset_1");
+    assert!(
+        state
+            .comment_draft("asset_1")
+            .expect("draft")
+            .error
+            .is_none()
+    );
+    state.save_comment("asset_1");
+    assert!(state.comment_draft("asset_1").expect("draft").busy);
+}
+
+#[test]
+fn yellow_approval_is_confirmed_through_the_state() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].yellow = true;
+    }
+
+    state.approve_yellow("asset_1");
+    assert_eq!(state.yellow_busy.as_deref(), Some("asset_1"));
+    let seq = state.yellow_seq;
+
+    // A second press while the request runs is ignored.
+    state.approve_yellow("asset_1");
+    assert_eq!(state.yellow_seq, seq);
+
+    // A failure clears the busy flag, keeps the asset unapproved and shows why.
+    assert!(state.apply_yellow_approval(seq, "asset_1", Err(ApiError::Network)));
+    assert!(state.yellow_busy.is_none());
+    assert!(state.yellow_error.is_some());
+    assert!(!state.detail.ready().expect("detail").assets[0].yellow_approved);
+
+    // The retry succeeds and refreshes the asset from the answer.
+    state.approve_yellow("asset_1");
+    let seq = state.yellow_seq;
+    let mut approved = asset("asset_1");
+    approved.yellow = true;
+    approved.yellow_approved = true;
+    assert!(state.apply_yellow_approval(seq, "asset_1", Ok(approved)));
+    assert!(state.yellow_busy.is_none());
+    assert!(state.yellow_error.is_none());
+    assert!(state.detail.ready().expect("detail").assets[0].yellow_approved);
+
+    // An approved asset sends nothing more; a late answer is dropped.
+    state.approve_yellow("asset_1");
+    assert!(state.yellow_busy.is_none());
+    assert!(!state.apply_yellow_approval(seq - 1, "asset_1", Err(ApiError::Network)));
+}
+
+#[test]
+fn a_red_asset_never_offers_the_approval() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].red = true;
+        detail.assets[0].yellow = true;
+    }
+    state.approve_yellow("asset_1");
+    assert!(state.yellow_busy.is_none());
+    assert_eq!(state.yellow_seq, 0);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-approve-asset_1").is_none());
+}
+
+#[test]
+fn yellow_asset_shows_the_owner_control() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].yellow = true;
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-approve-asset_1").is_some());
+    rt.state.approve_yellow("asset_1");
+    assert_eq!(rt.state.yellow_busy.as_deref(), Some("asset_1"));
+}
+
+#[test]
+fn grants_are_added_listed_and_revoked() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("grant-email").is_some());
+    assert!(rt.find("grant-add").is_some());
+
+    // An empty input is refused without a request.
+    let seq = rt.state.grant_seq;
+    rt.state.add_grant();
+    assert!(rt.state.grant_error.is_some());
+    assert_eq!(rt.state.grant_seq, seq);
+    assert!(!rt.state.grant_busy);
+
+    rt.state.grant_email.replace_text(" Leser@Example.Test ");
+    rt.state.add_grant();
+    assert!(rt.state.grant_busy);
+    let seq = rt.state.grant_seq;
+    let created = Grant {
+        user_id: "user_2".to_owned(),
+        email: "leser@example.test".to_owned(),
+        ..Grant::default()
+    };
+    assert!(rt.state.apply_grant_created(seq, Ok(created)));
+    assert!(!rt.state.grant_busy);
+    assert!(rt.state.grant_email.text.is_empty());
+    let detail = rt.state.detail.ready().expect("detail");
+    assert_eq!(detail.grants.len(), 1);
+    assert!(detail.grants[0].is_active());
+    assert_eq!(detail.grants[0].email, "leser@example.test");
+
+    // A failed revoke keeps the grant active and shows the error.
+    rt.state.revoke_grant("user_2");
+    assert_eq!(rt.state.grant_revoke_busy.as_deref(), Some("user_2"));
+    let seq = rt.state.grant_revoke_seq;
+    assert!(
+        rt.state
+            .apply_grant_revoked(seq, "user_2", Err(ApiError::Network))
+    );
+    assert!(rt.state.grant_revoke_busy.is_none());
+    assert!(rt.state.grant_revoke_error.is_some());
+    assert!(rt.state.detail.ready().expect("detail").grants[0].is_active());
+
+    // The retry revokes it; the row stays as an audit entry.
+    rt.state.revoke_grant("user_2");
+    let seq = rt.state.grant_revoke_seq;
+    assert!(rt.state.apply_grant_revoked(seq, "user_2", Ok(())));
+    assert!(!rt.state.detail.ready().expect("detail").grants[0].is_active());
+
+    // An unknown email keeps a clear German message.
+    rt.state.grant_email.replace_text("fremd@example.test");
+    rt.state.add_grant();
+    let seq = rt.state.grant_seq;
+    assert!(rt.state.apply_grant_created(
+        seq,
+        Err(ApiError::Client {
+            code: "unknown_user".to_owned(),
+            message: "no account with this email".to_owned(),
+        })
+    ));
+    assert_eq!(
+        rt.state.grant_error.as_deref(),
+        Some("Zu dieser E-Mail-Adresse gibt es kein Konto.")
+    );
+}
+
+#[test]
+fn a_missing_idea_reports_a_german_grant_error() {
+    let mut state = detail_state();
+    state.grant_email.replace_text("leser@example.test");
+    state.add_grant();
+    let seq = state.grant_seq;
+    assert!(state.apply_grant_created(
+        seq,
+        Err(ApiError::Client {
+            code: "not_found".to_owned(),
+            message: "not found".to_owned(),
+        })
+    ));
+    assert_eq!(
+        state.grant_error.as_deref(),
+        Some("Die Idee wurde nicht gefunden.")
+    );
 }
 
 #[test]
@@ -1194,15 +1425,39 @@ fn failed_transcription_offers_retry_and_delete() {
 }
 
 #[test]
-fn accepting_a_transcript_prefills_raw_and_keeps_it() {
+fn dictation_targets_the_idea_note_by_default_and_switches_to_an_asset() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Der Strand war leer.".to_owned());
+    assert_eq!(state.dictation_target, DictationTarget::Idea);
+    assert_eq!(state.dictation_target_label(), "Idee-Notiz");
+    assert!(state.can_accept_dictation());
+
+    state.select_dictation_target(DictationTarget::Asset("asset_1".to_owned()));
+    assert_eq!(state.dictation_target_label(), "Bild „strand.jpg“");
+    assert_eq!(state.dictation_target_asset(), Some("asset_1"));
+    assert!(state.can_accept_dictation());
+
+    // A target that vanished from the detail cannot be accepted.
+    state.select_dictation_target(DictationTarget::Asset("asset_gone".to_owned()));
+    assert!(!state.can_accept_dictation());
+    state.accept_dictation();
+    assert!(!state.dictation_accepted);
+    assert!(state.dictation_error.is_some());
+}
+
+#[test]
+fn accepting_a_transcript_appends_to_the_selected_asset_note() {
     let mut state = detail_state();
     state.dictation = DictationPhase::Ready;
     state.dictation_transcript = Some("Der Strand war leer.".to_owned());
     state.dictation_asset_id = Some("asset_audio".to_owned());
+    state.select_dictation_target(DictationTarget::Asset("asset_1".to_owned()));
     state.accept_dictation();
 
     let draft = state.comment_draft("asset_1").expect("draft");
-    assert_eq!(draft.raw.text, "Der Strand war leer.");
+    assert_eq!(draft.raw.text, "Notiz\nDer Strand war leer.");
+    assert!(!draft.saved);
     assert_eq!(
         state.dictation_transcript.as_deref(),
         Some("Der Strand war leer.")
@@ -1214,6 +1469,37 @@ fn accepting_a_transcript_prefills_raw_and_keeps_it() {
     assert!(state.apply_dictation_deleted(seq, Ok(())));
     assert!(state.dictation_asset_id.is_none());
     assert_eq!(state.dictation, DictationPhase::Ready);
+    // The note target is not the deleted audio asset, so it stays selected.
+    assert_eq!(state.dictation_target_asset(), Some("asset_1"));
+}
+
+#[test]
+fn accepting_a_transcript_without_a_selection_appends_to_the_idea_note() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Der Strand war leer.".to_owned());
+    state.accept_dictation();
+
+    assert_eq!(state.detail_body.text, "Eine Notiz\nDer Strand war leer.");
+    assert_eq!(state.save_state, SaveState::Pending);
+    assert!(state.dictation_accepted);
+    // No audio asset: the finished transcript stays for further use.
+    assert_eq!(state.dictation, DictationPhase::Ready);
+}
+
+#[test]
+fn deleting_the_audio_resets_a_target_on_it() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Text".to_owned());
+    state.dictation_asset_id = Some("asset_audio".to_owned());
+    state.select_dictation_target(DictationTarget::Asset("asset_audio".to_owned()));
+    state.delete_dictation_audio();
+    assert_eq!(state.dictation, DictationPhase::Deleting);
+
+    let seq = state.dictation_seq;
+    assert!(state.apply_dictation_deleted(seq, Ok(())));
+    assert_eq!(state.dictation_target, DictationTarget::Idea);
 }
 
 #[test]
@@ -1227,6 +1513,29 @@ fn stale_dictation_answers_are_dropped() {
     assert_eq!(state.dictation, DictationPhase::Idle);
 }
 
+// --- link import -----------------------------------------------------------
+
+fn candidate(id: &str, url: &str) -> LinkCandidate {
+    LinkCandidate {
+        id: id.to_owned(),
+        source_id: "src_1".to_owned(),
+        url: url.to_owned(),
+        bytes: 2048,
+        width: 1200,
+        height: 630,
+    }
+}
+
+fn ready_source() -> Source {
+    Source {
+        url: "https://example.test/seite".to_owned(),
+        title: "Seite".to_owned(),
+        fetched_at: "2026-01-01T00:00:00Z".to_owned(),
+        status: "ready".to_owned(),
+        error: String::new(),
+    }
+}
+
 // --- AI suggestions --------------------------------------------------------
 
 fn ai_result(kind: &str, content: &str) -> AIResult {
@@ -1237,6 +1546,172 @@ fn ai_result(kind: &str, content: &str) -> AIResult {
         content: content.to_owned(),
         created_at: String::new(),
     }
+}
+
+#[test]
+fn link_picker_preselects_the_lead_and_toggles() {
+    let mut state = detail_state();
+    state.link_seq = 5;
+    assert!(state.apply_link_status(
+        5,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/eins.jpg"),
+                candidate("lcan_2", "https://example.test/zwei.jpg"),
+            ],
+        })
+    ));
+    assert_eq!(state.link_phase, LinkPhase::Ready);
+    assert!(state.link_selected.contains("lcan_1"));
+    assert!(!state.link_selected.contains("lcan_2"));
+
+    state.toggle_link_candidate("lcan_2");
+    assert!(state.link_selected.contains("lcan_2"));
+    state.toggle_link_candidate("lcan_1");
+    assert!(!state.link_selected.contains("lcan_1"));
+
+    state.select_all_link_candidates(true);
+    assert_eq!(state.link_selected.len(), 2);
+    state.select_all_link_candidates(false);
+    assert!(state.link_selected.is_empty());
+}
+
+#[test]
+fn stale_link_status_is_dropped() {
+    let mut state = detail_state();
+    state.link_phase = LinkPhase::Idle;
+    state.link_seq = 3;
+    assert!(!state.apply_link_status(2, Ok(LinkStatus::default())));
+    assert_eq!(state.link_phase, LinkPhase::Idle);
+}
+
+#[test]
+fn link_fetch_error_offers_retry() {
+    let mut state = detail_state();
+    state.link_url = TextEdit::new("https://example.test/seite");
+    state.start_link_import();
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+    let seq = state.link_seq;
+    assert!(state.apply_link_started(seq, Err(ApiError::Network)));
+    assert_eq!(state.link_phase, LinkPhase::Error);
+    assert!(state.link_error.is_some());
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("link-retry").is_some());
+    assert!(rt.find("link-url").is_some());
+}
+
+#[test]
+fn a_link_timeout_keeps_the_url_for_a_retry() {
+    let mut state = detail_state();
+    state.link_url = TextEdit::new("https://example.test/seite");
+    state.start_link_import();
+    let seq = state.link_seq;
+    assert!(state.apply_link_timeout(seq));
+    assert_eq!(state.link_phase, LinkPhase::Error);
+    assert_eq!(state.link_url.text, "https://example.test/seite");
+}
+
+#[test]
+fn selecting_candidates_saves_them_as_assets() {
+    let mut state = detail_state();
+    state.link_seq = 7;
+    assert!(state.apply_link_status(
+        7,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![candidate("lcan_1", "https://example.test/eins.jpg")],
+        })
+    ));
+    state.import_link_candidates();
+    assert_eq!(state.link_phase, LinkPhase::Saving);
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Ok(vec![asset("asset_2")])));
+    assert_eq!(state.link_phase, LinkPhase::Idle);
+    let detail = state.detail.ready().expect("detail");
+    assert!(detail.assets.iter().any(|a| a.id == "asset_2"));
+    assert!(state.comment_draft("asset_2").is_some());
+    assert!(state.link_candidates.is_empty());
+}
+
+#[test]
+fn failed_candidate_import_keeps_the_picker() {
+    let mut state = detail_state();
+    state.link_seq = 7;
+    assert!(state.apply_link_status(
+        7,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![candidate("lcan_1", "https://example.test/eins.jpg")],
+        })
+    ));
+    state.import_link_candidates();
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Err(ApiError::Server)));
+    assert_eq!(state.link_phase, LinkPhase::Ready);
+    assert_eq!(state.link_candidates.len(), 1);
+    assert!(state.link_error.is_some());
+}
+
+#[test]
+fn a_pending_source_starts_the_import_and_prefills_the_url() {
+    let mut state = ready_state();
+    state.route = Route::Idea("idea_1".to_owned());
+    state.detail_seq = 1;
+    let detail = IdeaDetail {
+        idea: idea("idea_1", "Titel"),
+        role: "owner".to_owned(),
+        sources: vec![Source {
+            url: "https://example.test/seite".to_owned(),
+            status: "pending".to_owned(),
+            ..Source::default()
+        }],
+        ..IdeaDetail::default()
+    };
+    assert!(state.apply_idea(1, Ok(detail)));
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+    assert_eq!(state.link_url.text, "https://example.test/seite");
+}
+
+#[test]
+fn link_picker_is_rendered_with_selectable_candidates() {
+    let mut state = detail_state();
+    state.link_seq = 7;
+    assert!(state.apply_link_status(
+        7,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/eins.jpg"),
+                candidate("lcan_2", "https://example.test/zwei.jpg"),
+            ],
+        })
+    ));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("link-import").is_some());
+    assert!(rt.find("candidate-lcan_1").is_some());
+    assert!(rt.find("link-import-selected").is_some());
+    press(&mut rt, "candidate-lcan_2");
+    assert!(rt.state.link_selected.contains("lcan_2"));
+}
+
+#[test]
+fn a_captured_link_opens_the_idea() {
+    let mut state = ready_state();
+    state.draft_title = TextEdit::new("Link");
+    state.draft_url = TextEdit::new("https://example.test/seite");
+    assert!(state.start_capture().is_some());
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_7".to_owned(),
+        }
+    ));
+    assert_eq!(state.route, Route::Idea("idea_7".to_owned()));
 }
 
 #[test]
