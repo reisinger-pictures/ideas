@@ -46,6 +46,8 @@ func (s *Server) setUnlocked(w http.ResponseWriter, publicationID string) error 
 
 type pageView struct {
 	Title    string
+	Intro    string
+	Outro    string
 	PDFURL   string
 	Sections []sectionView
 }
@@ -87,7 +89,7 @@ func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
 // pageViewFor maps a snapshot to the guest page model. The two URL callbacks
 // are the only difference between the public page and the owner preview.
 func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string, pdfURL string) pageView {
-	view := pageView{Title: snap.Title, PDFURL: pdfURL}
+	view := pageView{Title: snap.Title, Intro: snap.Intro, Outro: snap.Outro, PDFURL: pdfURL}
 	for _, sec := range snap.Sections {
 		sv := sectionView{Title: sec.Title}
 		for _, b := range sec.Blocks {

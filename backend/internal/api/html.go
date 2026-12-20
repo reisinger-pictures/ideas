@@ -17,8 +17,13 @@ figure { margin: 0 0 18px; background: var(--card); border: 1px solid var(--line
 figure img { display: block; width: 100%; height: auto; }
 figcaption { padding: 10px 12px; color: var(--muted); font-size: 0.92rem; }
 p.text { margin: 0 0 14px; white-space: pre-wrap; }
+p.intro { margin: 0 0 28px; white-space: pre-wrap; }
+p.outro { margin: 32px 0 0; white-space: pre-wrap; }
 footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); }
 footer a { color: inherit; }
+footer.closing { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+footer.closing .meta { color: var(--muted); margin: 0; font-size: 0.9rem; }
+footer.closing a.pdf { display: inline-block; padding: 10px 16px; border: 1px solid var(--line); border-radius: 999px; text-decoration: none; background: var(--card); }
 form.unlock { max-width: 360px; margin: 15vh auto 0; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
 form.unlock h1 { font-size: 1.2rem; margin: 0 0 16px; }
 form.unlock input { width: 100%; padding: 10px 12px; font-size: 1rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
@@ -42,6 +47,7 @@ const publicPageHTML = `<!doctype html>
 <h1>{{.Title}}</h1>
 <p class="meta">Geteiltes Moodboard</p>
 </header>
+{{if .Intro}}<p class="intro">{{.Intro}}</p>{{end}}
 {{range .Sections}}
 <section>
 <h2>{{.Title}}</h2>
@@ -57,7 +63,11 @@ const publicPageHTML = `<!doctype html>
 {{end}}
 </section>
 {{end}}
-<footer><a href="{{.PDFURL}}">Als PDF herunterladen</a></footer>
+{{if .Outro}}<p class="outro">{{.Outro}}</p>{{end}}
+<footer class="closing">
+<p class="meta">Zum Mitnehmen</p>
+<a class="pdf" href="{{.PDFURL}}">Moodboard als PDF</a>
+</footer>
 </main>
 </body>
 </html>

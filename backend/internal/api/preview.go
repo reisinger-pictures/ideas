@@ -12,7 +12,9 @@ import (
 // publication. It shares the exact builder Publish uses.
 func (s *Server) previewBuild(w http.ResponseWriter, r *http.Request) (publication.Built, bool) {
 	user := session(r).User
-	built, err := s.pub.Build(r.Context(), user.ID, r.PathValue("id"))
+	query := r.URL.Query()
+	built, err := s.pub.Build(r.Context(), user.ID, r.PathValue("id"),
+		query.Get("intro"), query.Get("outro"))
 	if err != nil {
 		switch {
 		case errors.Is(err, publication.ErrRedAsset):

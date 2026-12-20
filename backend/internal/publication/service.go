@@ -38,10 +38,14 @@ type Snapshot struct {
 	Title   string `json:"title"`
 	// Author is the public sender identity captured at publish time. It is a
 	// display name, never the account address.
-	Author    string    `json:"author,omitempty"`
-	Template  string    `json:"template"`
-	CreatedAt string    `json:"created_at"`
-	Sections  []Section `json:"sections"`
+	Author    string `json:"author,omitempty"`
+	Template  string `json:"template"`
+	CreatedAt string `json:"created_at"`
+	// Intro and Outro are the owner's optional personal words on the guest
+	// page, captured when the board is shared.
+	Intro    string    `json:"intro,omitempty"`
+	Outro    string    `json:"outro,omitempty"`
+	Sections []Section `json:"sections"`
 }
 
 type Section struct {
@@ -95,7 +99,7 @@ func HashToken(token string) string {
 // Build renders the current board into an immutable snapshot without writing
 // anything. Publish and the owner preview share it, so the preview shows
 // exactly what a later publication would contain.
-func (s *Service) Build(ctx context.Context, ownerID, boardID string) (Built, error) {
+func (s *Service) Build(ctx context.Context, ownerID, boardID, intro, outro string) (Built, error) {
 	board, err := s.Store.Board(ctx, ownerID, boardID)
 	if err != nil {
 		return Built{}, err
@@ -107,6 +111,8 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID string) (Built, er
 			Author:    s.authorName(ctx, ownerID),
 			Template:  board.Template,
 			CreatedAt: store.Now(),
+			Intro:     intro,
+			Outro:     outro,
 		},
 		Derivatives: map[string]string{},
 		Paths:       map[string]string{},
@@ -156,11 +162,11 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID string) (Built, er
 
 // Publish freezes the board, copies every shown derivative and creates the
 // share link. The returned token is shown once and never stored.
-func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string, expiresAt time.Time) (Result, error) {
+func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string, expiresAt time.Time, intro, outro string) (Result, error) {
 	if len(password) > 72 {
 		return Result{}, ErrPasswordTooLong
 	}
-	built, err := s.Build(ctx, ownerID, boardID)
+	built, err := s.Build(ctx, ownerID, boardID, intro, outro)
 	if err != nil {
 		return Result{}, err
 	}
