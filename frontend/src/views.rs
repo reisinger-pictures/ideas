@@ -2347,20 +2347,28 @@ fn ai_compare(state: &State, t: Theme, dark: bool) -> El {
     );
     for (index, variant) in state.ai.variants.iter().enumerate() {
         let selected = state.ai.selected == Some(index);
+        // The marker and the word carry the selection; the fill only supports it.
+        let heading = if selected {
+            format!("✓ Variante {} · ausgewählt", index + 1)
+        } else {
+            format!("Variante {}", index + 1)
+        };
+        let name = format!("{heading}: {}", variant_preview(variant));
         list = list.child(
             el().key(format!("ai-variant-{index}"))
                 .role("button")
-                .label(format!("Variante {}", index + 1))
+                .label(name)
+                .checked(selected)
                 .w_full()
                 .padding(10.0)
                 .radius(10.0)
                 .fill(if selected { t.control_track } else { t.card })
                 .on_press(move |s: &mut State| s.select_ai_variant(index))
-                .child(
-                    text(format!("Variante {}", index + 1))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                )
+                .child(text(heading).font(type_::LABEL).color(if selected {
+                    t.text
+                } else {
+                    t.text_secondary
+                }))
                 .child(text(variant.clone()).font(type_::BODY).color(t.text)),
         );
     }
@@ -2373,7 +2381,7 @@ fn ai_compare(state: &State, t: Theme, dark: bool) -> El {
             .child(
                 action(
                     "ai-apply",
-                    "Ausgewählte Variante übernehmen",
+                    &ai_apply_label(state),
                     state.ai.can_apply(),
                     true,
                     t,
@@ -2393,6 +2401,33 @@ fn ai_compare(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(|s: &mut State| s.dismiss_ai()),
             ),
     )
+}
+
+/// A one-line preview of a suggestion for the button name; the card still
+/// shows the full text.
+fn variant_preview(variant: &str) -> String {
+    const MAX: usize = 48;
+    let flat = variant.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= MAX {
+        return flat;
+    }
+    let mut short: String = flat.chars().take(MAX).collect();
+    short.push('…');
+    short
+}
+
+/// Names the apply action by the variant and the field it changes; a bare
+/// "übernehmen" would leave both open.
+fn ai_apply_label(state: &State) -> String {
+    let target = match state.ai.kind.as_str() {
+        "title" => "Titel",
+        "tags" => "Tags",
+        _ => "Notiz",
+    };
+    match state.ai.selected {
+        Some(index) => format!("Variante {} als {target} übernehmen", index + 1),
+        None => format!("Variante als {target} übernehmen"),
+    }
 }
 
 /// The edited value the variants are compared with, shortened for the header.

@@ -137,6 +137,15 @@ fn press(rt: &mut Runtime<State>, key: &str) {
     rt.frame(1.0 / 60.0);
 }
 
+/// The explicit name of the element keyed `key`, as assistive tech reads it.
+fn element_label(rt: &Runtime<State>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .and_then(|element| element.label)
+        .unwrap_or_default()
+}
+
 #[test]
 fn logged_out_entry_does_not_offer_the_boards() {
     // The boards list needs a session; before the login the entry stays a
@@ -2161,6 +2170,16 @@ fn ai_result(kind: &str, content: &str) -> AIResult {
     }
 }
 
+/// A detail with a finished AI request of `kind` and its parsed suggestions.
+fn ai_ready_state(kind: &str, content: &str) -> State {
+    let mut state = detail_state();
+    state.request_ai(kind);
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    assert!(state.apply_ai_result(seq, Ok(ai_result(kind, content))));
+    state
+}
+
 #[test]
 fn link_picker_preselects_the_lead_and_toggles() {
     let mut state = detail_state();
@@ -2497,6 +2516,51 @@ fn ai_compare_view_lists_the_variants() {
     assert_eq!(rt.state.ai.selected, Some(1));
     press(&mut rt, "ai-apply");
     assert!(rt.state.ai.undo.is_some());
+}
+
+#[test]
+fn ai_variant_selection_is_visible_without_colour_and_named_by_its_text() {
+    let state = ai_ready_state(
+        "variants",
+        r#"{"variants":["Meer bei Nacht","Hafen im Nebel"]}"#,
+    );
+    let mut rt = Runtime::new(state, view, (390.0, 4000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // The name carries the suggestion, not just its number.
+    assert!(element_label(&rt, "ai-variant-0").contains("Meer bei Nacht"));
+    assert!(!element_label(&rt, "ai-variant-0").contains("ausgewählt"));
+
+    press(&mut rt, "ai-variant-1");
+    let selected = element_label(&rt, "ai-variant-1");
+    assert!(selected.contains("Hafen im Nebel"), "{selected}");
+    // The selection is readable as text, independent of the fill.
+    assert!(selected.contains("ausgewählt"), "{selected}");
+    assert!(!element_label(&rt, "ai-variant-0").contains("ausgewählt"));
+}
+
+#[test]
+fn ai_apply_action_names_the_variant_and_the_target_field() {
+    let state = ai_ready_state("variants", r#"{"variants":["Meer bei Nacht"]}"#);
+    let mut rt = Runtime::new(state, view, (390.0, 4000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(
+        element_label(&rt, "ai-apply"),
+        "Variante als Notiz übernehmen"
+    );
+    press(&mut rt, "ai-variant-0");
+    assert_eq!(
+        element_label(&rt, "ai-apply"),
+        "Variante 1 als Notiz übernehmen"
+    );
+
+    let state = ai_ready_state("title", r#"{"title":"Neuer Titel"}"#);
+    let mut rt = Runtime::new(state, view, (390.0, 4000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt, "ai-variant-0");
+    assert_eq!(
+        element_label(&rt, "ai-apply"),
+        "Variante 1 als Titel übernehmen"
+    );
 }
 
 #[test]
