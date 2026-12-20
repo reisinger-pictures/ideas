@@ -787,7 +787,14 @@ mod web {
         Ok(parse::<BoardEnvelope>(&raw)?.board)
     }
 
-    pub fn publish_board(state: &mut State, id: &str, password: String, expires: i32) {
+    pub fn publish_board(
+        state: &mut State,
+        id: &str,
+        password: String,
+        expires: i32,
+        intro: String,
+        outro: String,
+    ) {
         let Some(handle) = state.handle.clone() else {
             return;
         };
@@ -798,6 +805,8 @@ mod web {
         let body = object([
             entry("password", Value::String(password)),
             entry("expires_in_days", Value::Int(i64::from(expires))),
+            entry("intro", Value::String(intro)),
+            entry("outro", Value::String(outro)),
         ]);
         let Ok(body) = to_json(&body) else {
             return;
@@ -1306,7 +1315,7 @@ mod native {
     pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
     pub fn delete_board(_: &mut State, _: &str) {}
     pub fn create_moodboard(_: &mut State, _: MoodboardPlan) {}
-    pub fn publish_board(_: &mut State, _: &str, _: String, _: i32) {}
+    pub fn publish_board(_: &mut State, _: &str, _: String, _: i32, _: String, _: String) {}
     pub fn revoke_publication(_: &mut State, _: &str) {}
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
     pub fn accept_share(_: &mut State, _: PendingShare) {}

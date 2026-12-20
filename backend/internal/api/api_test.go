@@ -1070,7 +1070,7 @@ func TestUnapprovedYellowBlocksPublication(t *testing.T) {
 		t.Fatalf("approval = %d", resp.StatusCode)
 	}
 	resp.Body.Close()
-	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": "", "intro": "Willkommen im Sommer", "outro": "Danke fürs Schauen"})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("publish approved yellow = %d", resp.StatusCode)
 	}
@@ -1079,8 +1079,13 @@ func TestUnapprovedYellowBlocksPublication(t *testing.T) {
 	pubID := published["publication"].(map[string]any)["id"].(string)
 
 	guest := a.newClient()
-	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusOK {
+	resp = a.do(guest, http.MethodGet, "/p/"+token, nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("public page = %d", resp.StatusCode)
+	}
+	page := string(body(t, resp))
+	if !strings.Contains(page, "Willkommen im Sommer") || !strings.Contains(page, "Danke fürs Schauen") {
+		t.Fatalf("public page misses intro/outro: %s", page)
 	}
 	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("public media = %d", resp.StatusCode)

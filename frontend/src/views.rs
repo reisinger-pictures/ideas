@@ -5,7 +5,7 @@ use rune::{Align, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_inp
 
 use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
-    STATUS_EDIT, STATUS_FILTERS, Session, Source, status_label, template_label,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -3422,11 +3422,22 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                         ),
                     )
                     .child(
-                        action("copy-url", "Link kopieren", true, false, t, dark).on_press(
-                            move |_s: &mut State, tx: &mut Tx| {
-                                tx.copy(url_copy.clone());
+                        action(
+                            "copy-url",
+                            if state.link_copied {
+                                "Link kopiert ✓"
+                            } else {
+                                "Link kopieren"
                             },
-                        ),
+                            true,
+                            false,
+                            t,
+                            dark,
+                        )
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.link_copied = true;
+                            tx.copy(url_copy.clone());
+                        }),
                     )
                     .child(action("open-pdf", "PDF", true, false, t, dark).on_press(
                         move |_s: &mut State, tx: &mut Tx| {
@@ -3488,23 +3499,83 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     ),
             )
             .child(
-                row().w_full().gap(8.0).center_y().child(
-                    action(
-                        "publish",
-                        if state.board_busy {
-                            "Veröffentlicht …"
-                        } else if published.is_some() {
-                            "Erneut veröffentlichen"
-                        } else {
-                            "Veröffentlichen"
-                        },
-                        !state.board_busy,
-                        true,
-                        t,
-                        dark,
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(caption("Einleitung für deine Gäste (optional)", t))
+                    .child(
+                        field(
+                            &state.board_intro,
+                            "board-intro",
+                            "Einleitung für deine Gäste (optional)",
+                            "Ein paar persönliche Worte zum Anfang",
+                            false,
+                            t,
+                        )
+                        .on_edit(|s: &mut State| &mut s.board_intro),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(caption("Schlussnotiz (optional)", t))
+                    .child(
+                        field(
+                            &state.board_outro,
+                            "board-outro",
+                            "Schlussnotiz (optional)",
+                            "Ein Wort zum Schluss",
+                            false,
+                            t,
+                        )
+                        .on_edit(|s: &mut State| &mut s.board_outro),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        action(
+                            "guest-preview",
+                            "So sehen es deine Gäste",
+                            true,
+                            false,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let Route::Board(id) = &s.route else {
+                                return;
+                            };
+                            let url = format!(
+                                "/api/boards/{}/publication-preview?intro={}&outro={}",
+                                id,
+                                percent_encode(s.board_intro.text.trim()),
+                                percent_encode(s.board_outro.text.trim()),
+                            );
+                            let _ = tx.open_url(&url);
+                        }),
                     )
-                    .on_press(|s: &mut State| s.publish_board()),
-                ),
+                    .child(
+                        action(
+                            "publish",
+                            if state.board_busy {
+                                "Veröffentlicht …"
+                            } else if published.is_some() {
+                                "Erneut veröffentlichen"
+                            } else {
+                                "Veröffentlichen"
+                            },
+                            !state.board_busy,
+                            true,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State| s.publish_board()),
+                    ),
             );
         if published.is_some() {
             card = card

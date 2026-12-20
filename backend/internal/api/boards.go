@@ -135,6 +135,8 @@ func (s *Server) deleteBoard(w http.ResponseWriter, r *http.Request) {
 type publishRequest struct {
 	Password      string `json:"password"`
 	ExpiresInDays int    `json:"expires_in_days"`
+	Intro         string `json:"intro"`
+	Outro         string `json:"outro"`
 }
 
 func (s *Server) publishBoard(w http.ResponseWriter, r *http.Request) {
@@ -148,11 +150,16 @@ func (s *Server) publishBoard(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusBadRequest, "invalid_input", "expires_in_days must be between 0 and 3650")
 		return
 	}
+	intro, outro := strings.TrimSpace(req.Intro), strings.TrimSpace(req.Outro)
+	if len([]rune(intro)) > 1000 || len([]rune(outro)) > 1000 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "intro and outro must be at most 1000 characters")
+		return
+	}
 	var expires time.Time
 	if req.ExpiresInDays > 0 {
 		expires = time.Now().Add(time.Duration(req.ExpiresInDays) * 24 * time.Hour)
 	}
-	res, err := s.pub.Publish(r.Context(), user.ID, boardID, req.Password, expires)
+	res, err := s.pub.Publish(r.Context(), user.ID, boardID, req.Password, expires, intro, outro)
 	if err != nil {
 		switch {
 		case errors.Is(err, publication.ErrRedAsset):

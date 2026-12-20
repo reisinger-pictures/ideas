@@ -355,6 +355,9 @@ pub struct State {
     pub board_seq: u64,
     pub board_password: TextEdit,
     pub board_expires: TextEdit,
+    /// Optional personal words on the guest page.
+    pub board_intro: TextEdit,
+    pub board_outro: TextEdit,
     pub board_busy: bool,
     pub board_error: Option<String>,
     /// The editable copy of the open board.
@@ -378,6 +381,8 @@ pub struct State {
     pub publication_revoked: bool,
     /// The share settings are expanded; a published board leads with its guest view.
     pub publication_more_open: bool,
+    /// The guest link was just copied: the button confirms it in place.
+    pub link_copied: bool,
     /// The account the queued shares and the draft below belong to.
     pub share_account: Option<String>,
     /// Queued shares of [`Self::share_account`] only, deduplicated.
@@ -482,6 +487,8 @@ impl Default for State {
             board_seq: 0,
             board_password: TextEdit::new(""),
             board_expires: TextEdit::new("0"),
+            board_intro: TextEdit::new(""),
+            board_outro: TextEdit::new(""),
             board_busy: false,
             board_error: None,
             board_title: TextEdit::new(""),
@@ -500,6 +507,7 @@ impl Default for State {
             publication: None,
             publication_revoked: false,
             publication_more_open: false,
+            link_copied: false,
             share_account: None,
             pending_shares: Vec::new(),
             share_in_flight: None,
@@ -2359,6 +2367,7 @@ impl State {
         self.board_saved = false;
         self.publication = None;
         self.publication_more_open = false;
+        self.link_copied = false;
         self.publication_revoked = false;
         // The idea picker of the board editor needs the inbox list.
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
@@ -2845,7 +2854,9 @@ impl State {
             .parse::<i32>()
             .unwrap_or(0)
             .clamp(0, 3650);
-        api::publish_board(self, &id, password, expires);
+        let intro = self.board_intro.text.trim().to_owned();
+        let outro = self.board_outro.text.trim().to_owned();
+        api::publish_board(self, &id, password, expires, intro, outro);
     }
 
     pub fn apply_published(&mut self, seq: u64, result: Result<Published, ApiError>) -> bool {
@@ -2857,6 +2868,7 @@ impl State {
             Ok(published) => {
                 self.publication = Some(published);
                 self.publication_revoked = false;
+                self.link_copied = false;
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.board_error = Some(err.message()),
@@ -2885,6 +2897,7 @@ impl State {
         match result {
             Ok(()) => {
                 self.publication = None;
+                self.link_copied = false;
                 self.publication_revoked = true;
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
