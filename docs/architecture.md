@@ -149,7 +149,7 @@ Tabellen hängen über `owner_id` an `users`.
 | `users` | SSO-Konto (Issuer, Subject, E-Mail, Anzeigename) | Wurzel |
 | `ideas` | Idee mit Titel, Text, Status, Favorit, Archiv, Client-ID | `owner_id` |
 | `idea_revisions` | nachvollziehbare Fassungen einer Idee | über `idea_id` |
-| `assets` | Original-Metadaten (Art, MIME, Größe, Maße, SHA-256, Rot/Gelb) | `owner_id`, `idea_id` |
+| `assets` | Original-Metadaten (Art, MIME, Größe, Maße, SHA-256, Rot/Gelb, Gelb-Freigabe) | `owner_id`, `idea_id` |
 | `idea_assets` | Zuordnung Bild ↔ Idee mit Rohtext und Übernehmen/Ändern/Vermeiden | über beide |
 | `sources` | importierte Links mit Titel und Abrufzeit | über `idea_id` |
 | `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
@@ -202,7 +202,7 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0004_asset_identity.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  (`0001_init.sql` bis `0005_yellow_approval.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
   Sessions, Benutzer und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.
@@ -250,6 +250,11 @@ Detailstand.
 - Uploads werden am tatsächlichen Inhalt geprüft, nicht an der Endung; Größe, Pixelzahl und
   Format sind begrenzt.
 - Metadaten werden vor jeder Ausgabe an Dritte entfernt; Rot/Gelb wird vor dem Entfernen gelesen.
+- Gelb markierte Bilder werden erst nach ausdrücklicher Freigabe durch den Eigentümer geteilt. Die
+  Vorschau ist dabei bereits anonymisiert (ohne Originaldateiname, GPS- oder Kamerametadaten);
+  die Freigabe bestätigt genau diese bereinigte Vorschau. Ohne Freigabe gelten sie wie gesperrt
+  (keine Leseransicht, keine Vorschau für Dritte, keine Veröffentlichung, kein PDF).
+- Rot markierte Bilder bleiben gesperrt, auch wenn zusätzlich ein Gelb-Marker gesetzt ist.
 - Secrets werden nie geloggt (`config.String()` gibt nur Ja/Nein-Zustände aus).
 - Keine Fremdtracker auf Gastseiten, keine Tokens in Logs, keine öffentlichen Caches.
 

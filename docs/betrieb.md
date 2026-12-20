@@ -220,7 +220,8 @@ Es gibt in v0.1.0 kein Rate-Limiting in der App; der Proxy kann es übernehmen. 
 - Originale sind über den Webserver nicht erreichbar; ausgeliefert werden nur bereinigte
   Vorschauen.
 - Rot markierte Bilder verlassen den Dienst nie (keine Freigabe, KI, Export).
-- Gelbe Bilder nur als anonymisierte Vorschau weitergeben.
+- Gelbe Bilder nur als anonymisierte Vorschau weitergeben, und erst nachdem der Eigentümer diese
+  Vorschau ausdrücklich freigegeben hat (ohne Freigabe gelten sie wie gesperrt).
 - Gastseiten zeigen ausschließlich den veröffentlichten Stand; keine Fremdtracker.
 - Ein konfigurierter KI-Adapter ist ein externer Dienst: Texte und zulässige Bilder werden dorthin übertragen. Betreiberin oder Betreiber entscheidet über die Nutzung; Rot-markierte Assets sind ausgeschlossen.
 - Backups und Logs wie private Daten behandeln.

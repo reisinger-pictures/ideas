@@ -39,7 +39,7 @@ umgesetzt.
 | Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Im Baum: Vergabe, Widerruf und schreibgeschützte Leseransicht (I12) |
 | Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` (I13) |
 | PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Im Baum, Download aus App und Gastseite (I14) |
-| Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau | Zentrale Durchsetzung in Import, KI, Gastseiten, Medien und PDF im Baum (I05) |
+| Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau nach ausdrücklicher Freigabe durch den Eigentümer | Zentrale Durchsetzung in Import, KI, Gastseiten, Medien und PDF im Baum (I05) |
 | Anmeldung | Authentik per OIDC, getrennte Benutzerkonten, Allowlist | OIDC-Code mit PKCE, Sessions und CSRF im Baum; Ende-zu-Ende mit echtem IdP offen (I04) |
 | Betrieb | Ein `compose.yaml`, Healthcheck, Backup und Restore | App- und Testprofil mit Healthcheck im Baum; Backup/Restore in ein leeres Volume mit Integritätsprüfung demonstriert (I17) |
 
