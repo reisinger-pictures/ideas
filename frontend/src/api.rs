@@ -562,6 +562,30 @@ mod web {
         });
     }
 
+    /// Sends only the favourite flag, so stale editor text is never written.
+    pub fn set_idea_favorite(state: &mut State, id: &str, favorite: bool) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.favorite_seq;
+        let body = object([entry("favorite", Value::Bool(favorite))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/ideas/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Idea, ApiError> =
+                match send("PATCH", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<IdeaEnvelope>(&raw).map(|answer| answer.idea),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_idea_favorite(seq, result));
+        });
+    }
+
     pub fn delete_idea(state: &mut State, id: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -1290,8 +1314,8 @@ pub use web::{
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
     poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_tags, start_dictation, start_link_import,
-    upload_link_screenshot,
+    save_capture, save_comment, save_idea, save_tags, set_idea_favorite, start_dictation,
+    start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1304,6 +1328,7 @@ mod native {
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
     pub fn save_idea(_: &mut State, _: &str) {}
     pub fn save_tags(_: &mut State, _: &str) {}
+    pub fn set_idea_favorite(_: &mut State, _: &str, _: bool) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
     pub fn approve_yellow(_: &mut State, _: &str) {}
@@ -1336,8 +1361,8 @@ pub use native::{
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
     poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_tags, start_dictation, start_link_import,
-    upload_link_screenshot,
+    save_capture, save_comment, save_idea, save_tags, set_idea_favorite, start_dictation,
+    start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

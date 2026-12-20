@@ -5,7 +5,8 @@ use rune::{Align, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_inp
 
 use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
-    STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, status_label, template_label,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, split_tags, status_label,
+    template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -443,6 +444,14 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     if !empty || state.selecting {
         page = page.child(selection_bar(state, t, dark));
     }
+    if let Some(error) = &state.favorite_error {
+        page = page.child(notice(
+            "favorite-error",
+            error,
+            t.control_track,
+            tok::accent(2, dark),
+        ));
+    }
     page.child(
         col()
             .key("ideas")
@@ -462,6 +471,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         || !state.draft_url.text.trim().is_empty()
         || state.picked_file.is_some()
         || state.capture_error.is_some()
+        || state.capture_notice.is_some()
         || state.capture_busy
         || state.draft.is_some();
     // With ideas on screen the full form would push the collection down: one
@@ -612,6 +622,15 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(|s: &mut State| s.save_capture()),
             ),
     );
+    if let Some(notice) = &state.capture_notice {
+        card = card.child(
+            el().key("capture-notice").role("status").w_full().child(
+                text(notice.clone())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+        );
+    }
     if let Some(error) = &state.capture_error {
         card = card.child(
             text(error.clone())
@@ -801,17 +820,36 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
 fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
     if !state.selecting {
         let ready = matches!(state.inbox, Load::Ready(_));
-        return row().w_full().gap(8.0).center_y().child(
-            action(
-                "select-mode",
-                "Moodboard zusammenstellen",
-                ready,
-                false,
-                t,
-                dark,
+        return row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                action(
+                    "select-mode",
+                    "Moodboard zusammenstellen",
+                    ready,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.start_selection()),
             )
-            .on_press(|s: &mut State| s.start_selection()),
-        );
+            .child(
+                action(
+                    "discover",
+                    "Neu entdecken",
+                    state.can_discover(),
+                    false,
+                    t,
+                    dark,
+                )
+                .label("Eine ältere Idee neu entdecken")
+                .on_press(|s: &mut State| {
+                    s.discover_older_idea();
+                }),
+            );
     }
     let count = match &state.inbox {
         Load::Ready(ideas) => ideas.len(),
@@ -933,6 +971,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     let selecting = state.selecting;
     let selected = state.selected_ideas.contains(&idea.id);
     let scale = cx.env().scale;
+    let highlighted = state.highlighted_idea.as_deref() == Some(idea.id.as_str());
     let mut content = col().gap(4.0).grow(1.0).shrink();
     let mut title_row = row().gap(6.0).center_y().child(
         text(idea.title.clone())
@@ -956,9 +995,6 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
             }),
         );
     }
-    if idea.favorite {
-        title_row = title_row.child(text("★").font(type_::LABEL).color(tok::accent(3, dark)));
-    }
     content = content.child(title_row);
     if !idea.summary().is_empty() {
         content = content.child(
@@ -968,8 +1004,8 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 .max_h(40.0),
         );
     }
-    let mut tags = row().gap(6.0).flex_wrap();
-    tags = tags.child(
+    let mut meta = row().gap(6.0).flex_wrap();
+    meta = meta.child(
         text(status_label(&idea.status).to_owned())
             .font(type_::LABEL)
             .color(t.text)
@@ -979,7 +1015,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
             .fill(t.control_track),
     );
     if idea.archived {
-        tags = tags.child(
+        meta = meta.child(
             text("Archiviert")
                 .font(type_::LABEL)
                 .color(t.text_secondary)
@@ -989,51 +1025,13 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 .fill(t.control_track),
         );
     }
-    for tag in idea.tags.iter().take(3) {
-        tags = tags.child(
-            text(tag.clone())
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .px(8.0)
-                .py(3.0)
-                .radius(8.0)
-                .fill(t.control_track),
-        );
-    }
-    if idea.tags.len() > 3 {
-        tags = tags.child(
-            text(format!("+{}", idea.tags.len() - 3))
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .px(8.0)
-                .py(3.0)
-                .radius(8.0)
-                .fill(t.control_track),
-        );
-    }
-    content = content.child(tags);
+    content = content.child(meta);
 
     // Photo card: the first visible image of the idea, loaded through the
-    // access-checked preview endpoint.
-    let mut card_body = row().w_full().gap(10.0).center_y();
-    if !idea.cover_asset_id.is_empty()
-        && let Some(cache) = state.images.as_ref()
-    {
-        let preview = cache.url(
-            &format!("/api/assets/{}/preview", idea.cover_asset_id),
-            56.0,
-            scale,
-        );
-        card_body = card_body.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
-    }
-    card_body = card_body.child(content);
-    if !selecting {
-        // The card opens the detail view; the chevron makes that affordance
-        // visible.
-        card_body = card_body.child(text("›").font(type_::TITLE).color(t.text_secondary));
-    }
-
-    row()
+    // access-checked preview endpoint. Only this head opens the idea; the
+    // footer keeps its own controls.
+    let head_id = id.clone();
+    let mut head = row()
         .key(format!("idea-{id}"))
         .role("button")
         .label(if selecting {
@@ -1052,17 +1050,88 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
         })
         .w_full()
         .gap(10.0)
-        .padding(14.0)
-        .radius(12.0)
-        .fill(t.card)
+        .center_y()
         .on_press(move |s: &mut State| {
             if s.selecting {
-                s.toggle_idea_selected(&id);
+                s.toggle_idea_selected(&head_id);
             } else {
-                s.open_idea(&id);
+                s.open_idea(&head_id);
             }
-        })
-        .child(card_body)
+        });
+    if !idea.cover_asset_id.is_empty()
+        && let Some(cache) = state.images.as_ref()
+    {
+        let preview = cache.url(
+            &format!("/api/assets/{}/preview", idea.cover_asset_id),
+            56.0,
+            scale,
+        );
+        head = head.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+    }
+    head = head.child(content);
+    if !selecting {
+        // The card opens the detail view; the chevron makes that affordance
+        // visible.
+        head = head.child(text("›").font(type_::TITLE).color(t.text_secondary));
+    }
+
+    let mut card = col()
+        .key(format!("idea-card-{id}"))
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(12.0)
+        .fill(if highlighted { t.control_track } else { t.card })
+        .child(head);
+    if !selecting {
+        let favorite = idea.favorite;
+        let favorite_id = idea.id.clone();
+        let busy = state.favorite_busy.as_deref() == Some(idea.id.as_str());
+        let mut footer = row().w_full().gap(6.0).flex_wrap().center_y();
+        footer = footer.child(
+            chip(
+                &format!("idea-favorite-{id}"),
+                if favorite {
+                    "★ Favorit"
+                } else {
+                    "☆ Favorit"
+                },
+                favorite,
+                t,
+                dark,
+            )
+            .label(if favorite {
+                "Aus Favoriten entfernen"
+            } else {
+                "Zu Favoriten hinzufügen"
+            })
+            .disabled(busy)
+            .on_press(move |s: &mut State| s.toggle_idea_favorite(&favorite_id)),
+        );
+        for tag in idea.tags.iter().take(3) {
+            let filter = tag.clone();
+            footer = footer.child(
+                chip(
+                    &format!("idea-tag-{id}-{tag}"),
+                    tag,
+                    state.filter.tag.as_deref() == Some(tag.as_str()),
+                    t,
+                    dark,
+                )
+                .label(format!("Nach Tag filtern: {tag}"))
+                .on_press(move |s: &mut State| s.set_tag_filter(Some(filter.clone()))),
+            );
+        }
+        if idea.tags.len() > 3 {
+            footer = footer.child(
+                text(format!("+{}", idea.tags.len() - 3))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        card = card.child(footer);
+    }
+    card
 }
 
 // --- idea detail -----------------------------------------------------------
@@ -1390,12 +1459,45 @@ fn tags_editor(
                     .on_press(|s: &mut State| s.save_tags()),
                 ),
         );
+        // Quick picks: what the account used lately, without repeating tags
+        // that already stand in the input.
+        let current = split_tags(&state.detail_tags.text);
+        let recent: Vec<String> = state
+            .recent_tag_choices()
+            .into_iter()
+            .filter(|tag| !current.contains(tag))
+            .take(8)
+            .collect();
+        if !recent.is_empty() {
+            let mut picks = row().w_full().gap(6.0).flex_wrap();
+            for tag in recent {
+                let add = tag.clone();
+                picks = picks.child(
+                    chip(&format!("recent-tag-{tag}"), &tag, false, t, dark)
+                        .label(format!("Tag {tag} übernehmen"))
+                        .on_press(move |s: &mut State| s.add_detail_tag(&add)),
+                );
+            }
+            card = card.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text("Zuletzt verwendet")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(picks),
+            );
+        }
     }
     if state.detail_tags_saved {
         card = card.child(
-            text("Tags gespeichert.")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            el().key("tags-saved").role("status").child(
+                text("Tags gespeichert.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
         );
     }
     if let Some(error) = &state.detail_tags_error {

@@ -21,6 +21,12 @@ use crate::shares::{self, OfflineDraft};
 /// How long the idea detail waits after the last edit before it saves.
 pub const AUTOSAVE_DEBOUNCE_MS: u64 = 800;
 
+/// How long the freshly captured card stays highlighted.
+pub const HIGHLIGHT_SECONDS: f64 = 4.0;
+
+/// How many recently used tags the editors remember.
+const RECENT_TAGS_MAX: usize = 12;
+
 /// The German message of a failed grant request. A missing idea is more
 /// precise than the generic not-found text of the transport.
 fn grant_error(err: &ApiError) -> String {
@@ -267,6 +273,12 @@ pub struct State {
     pub route: Route,
     pub inbox: Load<Vec<Idea>>,
     pub inbox_seq: u64,
+    /// The idea whose favourite toggle is in flight (one at a time).
+    pub favorite_busy: Option<String>,
+    pub favorite_seq: u64,
+    pub favorite_error: Option<String>,
+    /// Advances with every "Neu entdecken" press for a changing pick.
+    pub discover_seq: u64,
     pub filter: IdeaFilter,
     pub search: TextEdit,
     pub draft_title: TextEdit,
@@ -284,6 +296,12 @@ pub struct State {
     pub capture_idea_id: Option<String>,
     pub capture_submitted: Option<CaptureSubmission>,
     pub capture_error: Option<String>,
+    /// Calm confirmation after a capture, shown inside the capture card.
+    pub capture_notice: Option<String>,
+    pub capture_notice_deadline: Option<f64>,
+    /// The freshly saved card, highlighted until its deadline passes.
+    pub highlighted_idea: Option<String>,
+    pub highlight_deadline: Option<f64>,
     pub detail: Load<IdeaDetail>,
     pub detail_seq: u64,
     pub detail_title: TextEdit,
@@ -310,6 +328,8 @@ pub struct State {
     pub detail_tags_seq: u64,
     /// The tags sent with the running request, applied to the detail on success.
     pub detail_tags_submitted: Vec<String>,
+    /// Tags the account used lately, for the tag editor's quick picks.
+    pub recent_tags: Vec<String>,
     pub comment_drafts: Vec<(String, CommentDraft)>,
     pub comment_busy: HashSet<String>,
     /// The asset whose yellow approval is in flight.
@@ -414,6 +434,10 @@ impl Default for State {
             route: Route::Inbox,
             inbox: Load::Idle,
             inbox_seq: 0,
+            favorite_busy: None,
+            favorite_seq: 0,
+            favorite_error: None,
+            discover_seq: 0x9e37_79b9_7f4a_7c15,
             filter: IdeaFilter::default(),
             search: TextEdit::new(""),
             draft_title: TextEdit::new(""),
@@ -428,6 +452,10 @@ impl Default for State {
             capture_idea_id: None,
             capture_submitted: None,
             capture_error: None,
+            capture_notice: None,
+            capture_notice_deadline: None,
+            highlighted_idea: None,
+            highlight_deadline: None,
             detail: Load::Idle,
             detail_seq: 0,
             detail_title: TextEdit::new(""),
@@ -449,6 +477,7 @@ impl Default for State {
             detail_tags_error: None,
             detail_tags_seq: 0,
             detail_tags_submitted: Vec::new(),
+            recent_tags: Vec::new(),
             comment_drafts: Vec::new(),
             comment_busy: HashSet::new(),
             yellow_busy: None,
@@ -654,6 +683,14 @@ impl State {
         self.detail = Load::Idle;
         self.board = Load::Idle;
         self.boards = Load::Idle;
+        self.favorite_busy = None;
+        self.favorite_seq = self.favorite_seq.wrapping_add(1);
+        self.favorite_error = None;
+        self.capture_notice = None;
+        self.capture_notice_deadline = None;
+        self.highlighted_idea = None;
+        self.highlight_deadline = None;
+        self.recent_tags.clear();
         self.detail_busy = false;
         self.detail_tags_busy = false;
         self.yellow_busy = None;
@@ -701,6 +738,8 @@ impl State {
         self.draft_saved = None;
         self.draft_title.clear();
         self.draft_url.clear();
+        // Tags belong to the account that used them.
+        self.recent_tags.clear();
         bridge::remember_account(account);
         bridge::load_pending_shares(self);
         bridge::load_draft(self);
@@ -723,10 +762,23 @@ impl State {
                 // The selection only ever points at ideas of the visible list.
                 self.selected_ideas
                     .retain(|id| ideas.iter().any(|idea| &idea.id == id));
+                // A highlight never outlives the card it marks (e.g. when a
+                // filter hides the freshly saved idea).
+                if let Some(id) = &self.highlighted_idea
+                    && !ideas.iter().any(|idea| &idea.id == id)
+                {
+                    self.highlighted_idea = None;
+                    self.highlight_deadline = None;
+                }
                 self.inbox = Load::Ready(ideas);
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.inbox = Load::Failed(err.message()),
+            Err(err) => {
+                // No card will show the highlight after a failed reload.
+                self.highlighted_idea = None;
+                self.highlight_deadline = None;
+                self.inbox = Load::Failed(err.message());
+            }
         }
         true
     }
@@ -752,6 +804,9 @@ impl State {
     }
 
     pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        if let Some(tag) = &tag {
+            self.remember_tag(tag);
+        }
         self.filter.tag = tag;
         self.load_ideas();
     }
@@ -776,6 +831,181 @@ impl State {
         tags.sort();
         tags.dedup();
         tags
+    }
+
+    /// Moves one tag to the front of the recently used list.
+    fn remember_tag(&mut self, tag: &str) {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return;
+        }
+        self.recent_tags.retain(|existing| existing != tag);
+        self.recent_tags.insert(0, tag.to_owned());
+        self.recent_tags.truncate(RECENT_TAGS_MAX);
+    }
+
+    /// Tags offered while editing: the recently used ones first, then the tags
+    /// of the shown ideas (the list is ordered by last change).
+    pub fn recent_tag_choices(&self) -> Vec<String> {
+        let mut tags = self.recent_tags.clone();
+        if let Load::Ready(ideas) = &self.inbox {
+            for idea in ideas {
+                for tag in &idea.tags {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+        }
+        if let Load::Ready(detail) = &self.detail {
+            for tag in &detail.idea.tags {
+                if !tags.contains(tag) {
+                    tags.push(tag.clone());
+                }
+            }
+        }
+        tags
+    }
+
+    /// Appends one offered tag to the detail's tag input.
+    pub fn add_detail_tag(&mut self, tag: &str) {
+        let current = self.detail_tags.text.trim_end();
+        let next = if current.trim().is_empty() {
+            tag.to_owned()
+        } else {
+            format!("{current}, {tag}")
+        };
+        self.detail_tags.replace_text(next);
+        self.detail_tags_saved = false;
+        self.detail_tags_error = None;
+    }
+
+    // --- idea card actions ------------------------------------------------
+
+    /// Flips the favourite of one inbox card right away and saves it.
+    pub fn toggle_idea_favorite(&mut self, id: &str) {
+        if self.favorite_busy.is_some() {
+            return;
+        }
+        let favorite = {
+            let Some(ideas) = self.inbox.ready() else {
+                return;
+            };
+            let Some(idea) = ideas.iter().find(|idea| idea.id == id) else {
+                return;
+            };
+            !idea.favorite
+        };
+        if let Load::Ready(ideas) = &mut self.inbox
+            && let Some(idea) = ideas.iter_mut().find(|idea| idea.id == id)
+        {
+            idea.favorite = favorite;
+        }
+        self.favorite_busy = Some(id.to_owned());
+        self.favorite_error = None;
+        self.favorite_seq = Self::next(&mut self.favorite_seq);
+        api::set_idea_favorite(self, id, favorite);
+    }
+
+    pub fn apply_idea_favorite(&mut self, seq: u64, result: Result<Idea, ApiError>) -> bool {
+        if seq != self.favorite_seq {
+            return false;
+        }
+        let id = self.favorite_busy.take();
+        match result {
+            Ok(idea) => {
+                if let Load::Ready(ideas) = &mut self.inbox
+                    && let Some(existing) = ideas.iter_mut().find(|existing| existing.id == idea.id)
+                {
+                    *existing = idea;
+                }
+                self.favorite_error = None;
+                // An un-favourited card no longer belongs to the favourites list.
+                if self.filter.favorite {
+                    self.load_ideas();
+                }
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                // Put the optimistic flip back.
+                if let Some(id) = id
+                    && let Load::Ready(ideas) = &mut self.inbox
+                    && let Some(idea) = ideas.iter_mut().find(|idea| idea.id == id)
+                {
+                    idea.favorite = !idea.favorite;
+                }
+                self.favorite_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Whether "Neu entdecken" has an older idea to pick.
+    pub fn can_discover(&self) -> bool {
+        matches!(&self.inbox, Load::Ready(ideas) if ideas.len() > 1)
+    }
+
+    /// Opens a pseudo-random idea that is not the newest one and returns its id.
+    pub fn discover_older_idea(&mut self) -> Option<String> {
+        let id = {
+            let ideas = self.inbox.ready()?;
+            if ideas.len() < 2 {
+                return None;
+            }
+            // The list is newest first, so everything after the first card is
+            // an older idea. A small LCG keeps the pick varied without a
+            // browser dependency.
+            self.discover_seq = self
+                .discover_seq
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pool = &ideas[1..];
+            let index = ((self.discover_seq >> 33) as usize) % pool.len();
+            pool[index].id.clone()
+        };
+        self.open_idea(&id);
+        Some(id)
+    }
+
+    /// Per-frame tick of the short-lived feedback (card highlight).
+    pub fn poll_feedback(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(id) = self.highlighted_idea.clone() {
+            // Start the clock once the reloaded list actually shows the card.
+            let visible =
+                matches!(&self.inbox, Load::Ready(ideas) if ideas.iter().any(|idea| idea.id == id));
+            if visible {
+                match self.highlight_deadline {
+                    None => {
+                        let due = now + HIGHLIGHT_SECONDS;
+                        self.highlight_deadline = Some(due);
+                        tx.wake_at(due);
+                    }
+                    Some(due) if now >= due => {
+                        self.highlighted_idea = None;
+                        self.highlight_deadline = None;
+                        changed = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if self.capture_notice.is_some() {
+            match self.capture_notice_deadline {
+                None => {
+                    let due = now + HIGHLIGHT_SECONDS;
+                    self.capture_notice_deadline = Some(due);
+                    tx.wake_at(due);
+                }
+                Some(due) if now >= due => {
+                    self.capture_notice = None;
+                    self.capture_notice_deadline = None;
+                    changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+        changed
     }
 
     // --- capture ----------------------------------------------------------
@@ -821,6 +1051,8 @@ impl State {
         self.capture_seq = Self::next(&mut self.capture_seq);
         self.capture_busy = true;
         self.capture_error = None;
+        self.capture_notice = None;
+        self.capture_notice_deadline = None;
         self.capture_submitted = Some(submission.clone());
         Some(submission)
     }
@@ -887,6 +1119,10 @@ impl State {
                 self.capture_client_id = None;
                 self.capture_idea_id = None;
                 self.capture_error = None;
+                self.capture_notice = Some("Idee festgehalten.".to_owned());
+                self.capture_notice_deadline = None;
+                self.highlighted_idea = Some(idea_id.clone());
+                self.highlight_deadline = None;
                 self.load_ideas();
                 // A captured link jumps into the idea so the picker is in view.
                 if !source_url.is_empty() {
@@ -959,6 +1195,9 @@ impl State {
                 }
                 self.detail_archived = detail.idea.archived;
                 self.detail_tags.replace_text(detail.idea.tags.join(", "));
+                for tag in detail.idea.tags.iter().rev() {
+                    self.remember_tag(tag);
+                }
                 self.detail_tags_busy = false;
                 self.detail_tags_saved = false;
                 self.detail_tags_error = None;
@@ -1212,6 +1451,9 @@ impl State {
                 // The input follows the stored form unless it changed meanwhile.
                 if split_tags(&self.detail_tags.text) == submitted {
                     self.detail_tags.replace_text(submitted.join(", "));
+                }
+                for tag in submitted.iter().rev() {
+                    self.remember_tag(tag);
                 }
                 self.detail_tags_saved = true;
                 self.load_ideas();
