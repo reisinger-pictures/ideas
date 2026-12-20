@@ -778,6 +778,12 @@ pub struct PendingShare {
     pub text: String,
     pub url: String,
     pub file_count: usize,
+    /// Account id the entry is bound to; empty while nobody has signed in yet.
+    pub owner: String,
+    /// Content identity for deduplication (see `shares::share_fingerprint`).
+    pub fingerprint: String,
+    /// Milliseconds since the epoch when the share arrived.
+    pub received_at: f64,
 }
 
 impl PendingShare {

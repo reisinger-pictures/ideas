@@ -5,14 +5,16 @@
 
 use std::collections::HashMap;
 
+use rune::rune_json::{self, Value};
 use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 
-use crate::api::{ApiError, CaptureOutcome};
+use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
     Asset, AssetComment, Block, Board, Idea, IdeaDetail, LinkCandidate, LinkStatus, Load, Me,
     PendingShare, Publication, Published, Route, Section, Session, Source, User,
 };
+use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{DictationPhase, LinkPhase, SaveState, State};
 use crate::views::view;
 
@@ -546,12 +548,16 @@ fn comment_editor_saves_through_the_state() {
 #[test]
 fn share_banner_offers_take_or_discard() {
     let mut state = ready_state();
+    state.share_account = Some("user_1".to_owned());
     state.pending_shares = vec![PendingShare {
         id: 1.0,
         title: "Geteilte Idee".to_owned(),
         text: "Text".to_owned(),
         url: "https://example.test".to_owned(),
         file_count: 1,
+        owner: "user_1".to_owned(),
+        fingerprint: "abc".to_owned(),
+        received_at: 1.0,
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -739,6 +745,368 @@ fn offline_status_shows_the_german_banner() {
     rt.set_network_status(NetworkStatus::OFFLINE);
     rt.frame(1.0 / 60.0);
     assert!(rt.find("offline-banner").is_some());
+}
+
+// --- share queue and offline draft -----------------------------------------
+
+fn me_for(id: &str) -> Me {
+    Me {
+        user: User {
+            id: id.to_owned(),
+            email: format!("{id}@example.test"),
+            display_name: id.to_owned(),
+        },
+        csrf: "csrf-token".to_owned(),
+    }
+}
+
+fn signed_in() -> State {
+    State {
+        session: Session::Ready(me()),
+        share_account: Some("user_1".to_owned()),
+        ..State::default()
+    }
+}
+
+fn queued(id: f64, owner: &str, fingerprint: &str) -> PendingShare {
+    PendingShare {
+        id,
+        title: format!("Geteilt {id}"),
+        text: "Ein Text".to_owned(),
+        url: "https://example.test".to_owned(),
+        file_count: 0,
+        owner: owner.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        received_at: id,
+    }
+}
+
+fn queued_ids(state: &State) -> Vec<f64> {
+    state.pending_shares.iter().map(|share| share.id).collect()
+}
+
+#[test]
+fn shares_of_other_accounts_stay_invisible_and_unowned_ones_are_bound() {
+    let mut state = signed_in();
+    state.set_pending_shares(vec![
+        queued(1.0, "user_2", "fremd"),
+        queued(2.0, "", "ohne"),
+    ]);
+    assert_eq!(queued_ids(&state), [2.0]);
+    assert_eq!(state.pending_shares[0].owner, "user_1");
+}
+
+#[test]
+fn repeated_shares_are_deduped_before_they_reach_the_banner() {
+    let mut state = signed_in();
+    state.set_pending_shares(vec![
+        queued(1.0, "user_1", "gleich"),
+        queued(2.0, "user_1", "gleich"),
+        queued(3.0, "user_1", "anders"),
+    ]);
+    assert_eq!(queued_ids(&state), [1.0, 3.0]);
+}
+
+#[test]
+fn switching_accounts_drops_the_queue_and_late_answers() {
+    let mut state = signed_in();
+    state.me_seq = 1;
+    state.set_pending_shares(vec![queued(1.0, "user_1", "a")]);
+    assert_eq!(queued_ids(&state), [1.0]);
+
+    assert!(state.apply_me(1, Ok(me_for("user_2"))));
+    assert_eq!(state.share_account.as_deref(), Some("user_2"));
+    assert!(state.pending_shares.is_empty());
+
+    // A queue answer that still carries the old account is dropped.
+    state.set_pending_shares(vec![queued(2.0, "user_1", "b")]);
+    assert!(state.pending_shares.is_empty());
+}
+
+#[test]
+fn expired_session_then_another_login_does_not_take_the_share() {
+    let mut state = signed_in();
+    state.set_pending_shares(vec![queued(1.0, "user_1", "a")]);
+    assert_eq!(queued_ids(&state), [1.0]);
+
+    // The session is gone: the queue is hidden at once.
+    state.me_seq = 1;
+    assert!(state.apply_me(1, Err(ApiError::Unauthorized)));
+    assert!(state.session == Session::LoggedOut);
+    assert!(state.pending_shares.is_empty());
+
+    // Another account logs in; the share of the first one stays invisible.
+    state.me_seq = 2;
+    assert!(state.apply_me(2, Ok(me_for("user_2"))));
+    state.set_pending_shares(vec![queued(1.0, "user_1", "a")]);
+    assert!(state.pending_shares.is_empty());
+}
+
+#[test]
+fn a_share_is_never_accepted_for_another_account() {
+    let mut state = signed_in();
+    state.pending_shares = vec![queued(1.0, "user_2", "fremd")];
+    state.accept_first_share();
+    assert!(state.share_in_flight.is_none());
+    assert!(!state.share_busy);
+    assert!(state.pending_shares.is_empty());
+
+    state.pending_shares = vec![queued(2.0, "user_1", "eigen")];
+    state.accept_first_share();
+    assert!(state.share_busy);
+    assert_eq!(state.share_in_flight.as_deref(), Some("eigen"));
+    let seq = state.share_seq;
+    assert!(state.apply_share(seq, ShareOutcome::Saved { id: 2.0 }));
+    assert!(!state.share_busy);
+    assert!(state.pending_shares.is_empty());
+}
+
+#[test]
+fn accepting_one_share_drops_its_duplicate() {
+    let mut state = signed_in();
+    state.pending_shares = vec![
+        queued(1.0, "user_1", "gleich"),
+        queued(2.0, "user_1", "gleich"),
+    ];
+    state.accept_first_share();
+    let seq = state.share_seq;
+    assert!(state.apply_share(seq, ShareOutcome::Saved { id: 1.0 }));
+    assert!(state.pending_shares.is_empty());
+}
+
+#[test]
+fn draft_of_another_account_is_hidden() {
+    let mut state = signed_in();
+    let foreign = OfflineDraft::new("user_2", "Fremd", "https://example.test", 1_000.0);
+    assert!(!state.apply_draft(Some(foreign), 2_000.0));
+    assert!(state.draft.is_none());
+}
+
+#[test]
+fn expired_draft_is_not_offered() {
+    let mut state = signed_in();
+    let old = OfflineDraft::new("user_1", "Alt", "", 1_000.0);
+    assert!(!state.apply_draft(Some(old), 1_000.0 + DRAFT_TTL_MS + 1.0));
+    assert!(state.draft.is_none());
+}
+
+#[test]
+fn draft_is_offered_restored_and_discarded() {
+    let mut state = signed_in();
+    let draft = OfflineDraft::new("user_1", "Strand", "https://example.test", 1_000.0);
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+    assert!(state.draft.is_some());
+    assert!(!state.draft_restored);
+
+    assert!(state.restore_draft());
+    assert_eq!(state.draft_title.text, "Strand");
+    assert_eq!(state.draft_url.text, "https://example.test");
+    assert!(state.draft_restored);
+
+    assert!(state.discard_draft());
+    assert!(state.draft.is_none());
+    assert!(state.draft_title.text.is_empty());
+    assert!(state.draft_url.text.is_empty());
+}
+
+#[test]
+fn draft_survives_a_reload() {
+    let mut first = signed_in();
+    first.draft_title = TextEdit::new("Sonnenuntergang");
+    first.draft_url = TextEdit::new("https://example.test/see");
+    assert!(first.persist_draft_at(1_000.0));
+    let stored = first.draft.clone().expect("stored draft");
+
+    // A fresh process with the same account reads the stored draft.
+    let mut second = signed_in();
+    assert!(second.apply_draft(Some(stored), 2_000.0));
+    assert!(second.restore_draft());
+    assert_eq!(second.draft_title.text, "Sonnenuntergang");
+    assert_eq!(second.draft_url.text, "https://example.test/see");
+}
+
+#[test]
+fn logout_hides_the_draft_of_the_old_account() {
+    let mut state = signed_in();
+    let draft = OfflineDraft::new("user_1", "Strand", "", 1_000.0);
+    state.apply_draft(Some(draft), 2_000.0);
+    state.restore_draft();
+    assert_eq!(state.draft_title.text, "Strand");
+
+    state.me_seq = 1;
+    assert!(state.apply_me(1, Err(ApiError::Unauthorized)));
+    assert_eq!(state.session, Session::LoggedOut);
+    assert!(state.share_account.is_none());
+    assert!(state.draft.is_none());
+    assert!(state.draft_title.text.is_empty());
+}
+
+#[test]
+fn offline_save_keeps_the_form_as_draft() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    assert!(!state.capture_busy);
+    assert!(state.draft.is_some());
+    assert!(state.capture_error.is_some());
+    assert_eq!(state.draft_title.text, "Offline erfasst");
+}
+
+#[test]
+fn losing_the_connection_persists_the_draft() {
+    let mut state = signed_in();
+    state.draft_title = TextEdit::new("Noch nicht gesendet");
+    assert!(state.apply_network(false));
+    assert!(state.draft.is_some());
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Noch nicht gesendet")
+    );
+    assert!(state.apply_network(true));
+}
+
+#[test]
+fn an_unrestored_draft_is_not_overwritten_by_typing() {
+    let mut state = signed_in();
+    let draft = OfflineDraft::new("user_1", "Alt", "", 1_000.0);
+    state.apply_draft(Some(draft), 2_000.0);
+    state.draft_title = TextEdit::new("Neu");
+    assert!(!state.persist_draft_at(3_000.0));
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Alt")
+    );
+}
+
+// --- PWA shell -------------------------------------------------------------
+
+fn web_file(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../web")
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+}
+
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    let width = u32::from_be_bytes(bytes[16..20].try_into().expect("width"));
+    let height = u32::from_be_bytes(bytes[20..24].try_into().expect("height"));
+    (width, height)
+}
+
+#[test]
+fn manifest_is_installable_and_registers_the_share_target() {
+    let raw = web_file("manifest.webmanifest");
+    let document = rune_json::parse(&raw).expect("manifest json");
+    let manifest = document.root().to_value();
+    let string = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(string(&manifest, "name"), "Ideas");
+    assert_eq!(string(&manifest, "start_url"), "/");
+    assert_eq!(string(&manifest, "scope"), "/");
+    assert_eq!(string(&manifest, "display"), "standalone");
+    assert_eq!(string(&manifest, "lang"), "de");
+
+    let icons = manifest
+        .get("icons")
+        .and_then(Value::as_array)
+        .expect("icons");
+    let sizes: Vec<String> = icons.iter().map(|icon| string(icon, "sizes")).collect();
+    assert!(sizes.iter().any(|size| size == "192x192"), "{sizes:?}");
+    assert!(sizes.iter().any(|size| size == "512x512"), "{sizes:?}");
+    for icon in icons {
+        let src = string(icon, "src");
+        let file = src.trim_start_matches('/');
+        assert!(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../web")
+                .join(file)
+                .is_file(),
+            "missing icon {src}"
+        );
+    }
+
+    let target = manifest.get("share_target").expect("share_target");
+    assert_eq!(string(target, "action"), "/share");
+    assert_eq!(string(target, "method"), "POST");
+    assert_eq!(string(target, "enctype"), "multipart/form-data");
+    let params = target.get("params").expect("params");
+    assert_eq!(string(params, "title"), "title");
+    assert_eq!(string(params, "text"), "text");
+    assert_eq!(string(params, "url"), "url");
+    let files = params
+        .get("files")
+        .and_then(Value::as_array)
+        .expect("files");
+    assert_eq!(string(&files[0], "name"), "media");
+}
+
+#[test]
+fn icons_have_the_sizes_the_manifest_promises() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/icons");
+    for (name, size) in [("icon-192.png", 192), ("icon-512.png", 512)] {
+        let bytes = std::fs::read(root.join(name)).expect("icon");
+        assert_eq!(png_size(&bytes), (size, size), "{name}");
+    }
+}
+
+#[test]
+fn service_worker_caches_only_the_public_shell_and_handles_shares() {
+    let sw = web_file("sw.js");
+    for asset in [
+        "./index.html",
+        "./offline.html",
+        "./manifest.webmanifest",
+        "./icons/icon-192.png",
+        "./icons/icon-512.png",
+        "./app.js",
+        "./app_bg.wasm",
+    ] {
+        assert!(sw.contains(asset), "shell misses {asset}");
+    }
+    let private = sw
+        .split("const PRIVATE_PREFIXES")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("private prefixes");
+    for prefix in ["/api/", "/media/", "/p/", "/s/", "/share"] {
+        assert!(
+            private.contains(&format!("'{prefix}'")),
+            "not private: {prefix}"
+        );
+    }
+
+    // The share-target POST is parked before the cache rules and only ever
+    // lands in IndexedDB, never in a Cache.
+    assert!(sw.contains("request.method === 'POST' && url.pathname === '/share'"));
+    let start = sw.find("async function handleShare").expect("handleShare");
+    let end = sw[start..].find("\nfunction openDb").expect("end") + start;
+    let handler = &sw[start..end];
+    assert!(handler.contains("putPendingShare"));
+    assert!(handler.contains("shareFingerprintOf"));
+    assert!(handler.contains("readAccount"));
+    assert!(!handler.contains("caches."));
+
+    // The resume page imports the stash with the server-recorded owner.
+    let resume = web_file("share-resume.js");
+    assert!(resume.contains("meta.owner_id"));
+    assert!(resume.contains("shareFingerprintOf"));
+    assert!(resume.contains("importShare"));
+}
+
+#[test]
+fn index_registers_the_shell() {
+    let index = web_file("index.html");
+    assert!(index.contains("rel=\"manifest\" href=\"/manifest.webmanifest\""));
+    assert!(index.contains("src=\"/register-sw.js\""));
+    let register = web_file("register-sw.js");
+    assert!(register.contains("serviceWorker.register('/sw.js')"));
 }
 
 // --- dictation -------------------------------------------------------------

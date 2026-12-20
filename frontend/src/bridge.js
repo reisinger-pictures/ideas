@@ -5,16 +5,46 @@
 // supplies a UUID for idempotent idea creation. Bundled by wasm-bindgen.
 
 const DB_NAME = 'ideas';
-const DB_VERSION = 1;
+// Keep in sync with web/sw.js and web/share-resume.js.
+const DB_VERSION = 2;
 const SHARE_STORE = 'ideas-pending-shares';
+const META_STORE = 'ideas-meta';
+const DRAFT_PREFIX = 'ideas-draft:';
+
+// Content identity of a share; keep in sync with web/sw.js and shares.rs.
+function shareFingerprint(fields) {
+  const bytes = new TextEncoder().encode(fields.join('\u001f'));
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function fingerprintOf(entry) {
+  const files = (Array.isArray(entry.files) ? entry.files : []).map(
+    (file) => `${file.name}:${file.size}`,
+  );
+  return shareFingerprint([asText(entry.title), asText(entry.text), asText(entry.url), ...files]);
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
+      let shares;
       if (!db.objectStoreNames.contains(SHARE_STORE)) {
-        db.createObjectStore(SHARE_STORE, { keyPath: 'id', autoIncrement: true });
+        shares = db.createObjectStore(SHARE_STORE, { keyPath: 'id', autoIncrement: true });
+      } else {
+        shares = request.transaction.objectStore(SHARE_STORE);
+      }
+      if (!shares.indexNames.contains('fingerprint')) {
+        shares.createIndex('fingerprint', 'fingerprint', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE, { keyPath: 'key' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -22,10 +52,10 @@ function openDb() {
   });
 }
 
-function transaction(db, mode, run) {
+function transaction(db, storeName, mode, run) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(SHARE_STORE, mode);
-    const store = tx.objectStore(SHARE_STORE);
+    const tx = db.transaction(storeName, mode);
+    const store = tx.objectStore(storeName);
     let result;
     try {
       result = run(store);
@@ -51,21 +81,45 @@ function summarize(entry) {
     text: asText(entry.text),
     url: asText(entry.url),
     fileCount: files.length,
+    owner: asText(entry.owner),
+    fingerprint: asText(entry.fingerprint),
+    receivedAt: Number(entry.receivedAt) || 0,
   };
 }
 
-/// Every queued share, newest last, without the file blobs.
-export function pendingShares() {
+/// The queued shares of one account, oldest first and without repeats.
+///
+/// Entries without an owner were queued before anyone signed in on this
+/// device; they are bound to `owner` here, once. Entries of other accounts
+/// stay untouched and invisible.
+export function pendingShares(owner) {
   return openDb()
     .then((db) => {
-      const entries = transaction(db, 'readonly', (store) => {
+      const entries = transaction(db, SHARE_STORE, 'readwrite', (store) => {
         const collected = [];
+        const seen = new Set();
         store.openCursor().onsuccess = (event) => {
           const cursor = event.target.result;
-          if (cursor) {
-            collected.push(cursor.value);
-            cursor.continue();
+          if (!cursor) return;
+          const entry = cursor.value;
+          // Entries of an older shell have no content identity yet.
+          const hadFingerprint = Boolean(entry.fingerprint);
+          if (!hadFingerprint) entry.fingerprint = fingerprintOf(entry);
+          if (entry.owner === owner && entry.fingerprint && seen.has(entry.fingerprint)) {
+            cursor.delete();
+          } else {
+            let changed = !hadFingerprint;
+            if (!entry.owner && owner) {
+              entry.owner = owner;
+              changed = true;
+            }
+            if (changed) cursor.update(entry);
+            if (entry.owner === owner) {
+              if (entry.fingerprint) seen.add(entry.fingerprint);
+              collected.push(entry);
+            }
           }
+          cursor.continue();
         };
         return collected;
       });
@@ -74,11 +128,12 @@ export function pendingShares() {
     .then((entries) => entries.map(summarize));
 }
 
-/// One queued share with its files, or null when it is gone.
-export function readShare(id) {
+/// One queued share with its files, or null when it is gone or belongs to
+/// another account.
+export function readShare(id, owner) {
   return openDb()
     .then((db) => {
-      const entry = transaction(db, 'readonly', (store) => {
+      const entry = transaction(db, SHARE_STORE, 'readonly', (store) => {
         const request = store.get(id);
         const box = {};
         request.onsuccess = () => {
@@ -89,7 +144,7 @@ export function readShare(id) {
       return entry.finally(() => db.close());
     })
     .then((box) => {
-      if (!box.value) return null;
+      if (!box.value || box.value.owner !== owner) return null;
       const files = (Array.isArray(box.value.files) ? box.value.files : [])
         .map((file) => (file && file.file ? file.file : null))
         .filter(Boolean);
@@ -97,16 +152,78 @@ export function readShare(id) {
     });
 }
 
-/// Drops one queued share after it was saved or discarded.
-export function deleteShare(id) {
+/// Drops one queued share after it was saved or discarded; only its owner
+/// may delete it.
+export function deleteShare(id, owner) {
   return openDb()
     .then((db) => {
-      const done = transaction(db, 'readwrite', (store) => {
-        store.delete(id);
+      const done = transaction(db, SHARE_STORE, 'readwrite', (store) => {
+        const request = store.get(id);
+        request.onsuccess = () => {
+          if (request.result && request.result.owner === owner) store.delete(id);
+        };
       });
       return done.finally(() => db.close());
     })
     .then(() => true);
+}
+
+/// Remembers the signed-in account for shares that arrive later, including
+/// after a logout: they are bound to this account, not to the next login.
+export function rememberAccount(owner) {
+  return openDb()
+    .then((db) => {
+      const done = transaction(db, META_STORE, 'readwrite', (store) => {
+        store.put({ key: 'account', value: owner, updatedAt: Date.now() });
+      });
+      return done.finally(() => db.close());
+    })
+    .catch(() => {});
+}
+
+// --- offline draft ---------------------------------------------------------
+//
+// One draft per account in localStorage: small, synchronous and gone only
+// when the account saves or deletes it. The TTL is enforced in Rust.
+
+function draftKey(owner) {
+  return DRAFT_PREFIX + owner;
+}
+
+/// The stored draft of one account, or null.
+export function loadDraft(owner) {
+  return Promise.resolve().then(() => {
+    try {
+      const raw = localStorage.getItem(draftKey(owner));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.title !== 'string' || typeof parsed.url !== 'string') return null;
+      return { title: parsed.title, url: parsed.url, savedAt: Number(parsed.savedAt) || 0 };
+    } catch (error) {
+      return null;
+    }
+  });
+}
+
+export function saveDraft(owner, title, url, savedAt) {
+  try {
+    localStorage.setItem(draftKey(owner), JSON.stringify({ title, url, savedAt }));
+  } catch (error) {
+    // Storage may be full or blocked; the in-memory draft still works.
+  }
+}
+
+export function clearDraft(owner) {
+  try {
+    localStorage.removeItem(draftKey(owner));
+  } catch (error) {
+    // Nothing to do.
+  }
+}
+
+/// The clock of the browser, for draft expiry.
+export function nowMs() {
+  return Date.now();
 }
 
 // --- dictation -------------------------------------------------------------

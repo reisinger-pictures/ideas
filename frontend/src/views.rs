@@ -248,8 +248,8 @@ fn field(
 
 // --- session ---------------------------------------------------------------
 
-fn login_view(state: &State, t: Theme, dark: bool) -> El {
-    let mut card = col()
+fn login_view(_state: &State, t: Theme, dark: bool) -> El {
+    col()
         .key("login-view")
         .w_full()
         .gap(10.0)
@@ -280,15 +280,7 @@ fn login_view(state: &State, t: Theme, dark: bool) -> El {
                     let _ = tx.open_url_same_tab("/auth/login");
                 })
                 .child(text("Anmelden").font(type_::LABEL).color(t.knob)),
-        );
-    if !state.pending_shares.is_empty() {
-        card = card.child(
-            text("Ein geteilter Inhalt wartet nach der Anmeldung auf dich.")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
-    }
-    card
+        )
 }
 
 fn login_failed(message: &str, t: Theme, dark: bool) -> El {
@@ -376,7 +368,11 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         .gap(8.0)
         .padding(12.0)
         .radius(14.0)
-        .fill(t.card)
+        .fill(t.card);
+    if state.draft.is_some() {
+        card = card.child(draft_offer(state, t, dark));
+    }
+    card = card
         .child(
             field(
                 &state.draft_title,
@@ -411,6 +407,8 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                     text(
                         if state.capture_busy {
                             "Wird gespeichert …"
+                        } else if !state.share_online {
+                            "Offline – der Entwurf wird lokal gesichert."
                         } else {
                             ""
                         }
@@ -444,6 +442,40 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     card
+}
+
+/// The stored offline draft: restore or delete it.
+fn draft_offer(state: &State, t: Theme, dark: bool) -> El {
+    let label = if !state.share_online {
+        "Offline-Entwurf gespeichert – er wird bei Verbindung wieder angeboten."
+    } else if state.draft_restored {
+        "Entwurf wiederhergestellt – noch nicht gespeichert."
+    } else {
+        "Gespeicherter Entwurf vorhanden."
+    };
+    let mut row = row().key("draft-offer").w_full().gap(8.0).center_y().child(
+        text(label.to_owned())
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .grow(1.0)
+            .shrink(),
+    );
+    if !state.draft_restored {
+        row = row.child(
+            action("draft-restore", "Wiederherstellen", true, false, t, dark).on_press(
+                |s: &mut State| {
+                    s.restore_draft();
+                },
+            ),
+        );
+    }
+    row.child(
+        action("draft-discard", "Entwurf löschen", true, false, t, dark).on_press(
+            |s: &mut State| {
+                s.discard_draft();
+            },
+        ),
+    )
 }
 
 fn filter_bar(state: &State, t: Theme, dark: bool) -> El {

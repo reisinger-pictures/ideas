@@ -16,6 +16,7 @@ use crate::models::{
     LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route, Section, Session, Source,
     User, split_tags, status_label,
 };
+use crate::shares::{self, OfflineDraft};
 
 /// How long the idea detail waits after the last edit before it saves.
 pub const AUTOSAVE_DEBOUNCE_MS: u64 = 800;
@@ -251,10 +252,23 @@ pub struct State {
     pub moodboard_error: Option<String>,
     pub publication: Option<Published>,
     pub publication_revoked: bool,
+    /// The account the queued shares and the draft below belong to.
+    pub share_account: Option<String>,
+    /// Queued shares of [`Self::share_account`] only, deduplicated.
     pub pending_shares: Vec<PendingShare>,
+    /// Fingerprint of the share currently being saved.
+    pub share_in_flight: Option<String>,
     pub share_seq: u64,
     pub share_busy: bool,
     pub share_error: Option<String>,
+    /// Whether the last connectivity report said online.
+    pub share_online: bool,
+    /// The stored offline draft of the current account, if any.
+    pub draft: Option<OfflineDraft>,
+    /// Whether the draft's content is already in the capture form.
+    pub draft_restored: bool,
+    /// Content last written to the draft store, to avoid repeated writes.
+    pub draft_saved: Option<(String, String)>,
     pub banner: Option<String>,
     pub booted: bool,
 }
@@ -342,10 +356,16 @@ impl Default for State {
             moodboard_error: None,
             publication: None,
             publication_revoked: false,
+            share_account: None,
             pending_shares: Vec::new(),
+            share_in_flight: None,
             share_seq: 0,
             share_busy: false,
             share_error: None,
+            share_online: true,
+            draft: None,
+            draft_restored: false,
+            draft_saved: None,
             banner: None,
             booted: false,
         }
@@ -373,12 +393,32 @@ impl State {
         *seq
     }
 
+    /// Applies one queue answer: binds unowned entries, drops entries of other
+    /// accounts and repeated deliveries. Without a signed-in account nothing
+    /// is shown at all.
     pub fn set_pending_shares(&mut self, shares: Vec<PendingShare>) -> bool {
+        let Some(account) = self.share_account.clone() else {
+            let changed = !self.pending_shares.is_empty();
+            self.pending_shares.clear();
+            return changed;
+        };
+        let mut shares = shares;
+        shares::bind_unowned(&mut shares, &account);
+        let shares = shares::shares_for(shares, &account);
         if self.pending_shares == shares {
             return false;
         }
         self.pending_shares = shares;
         true
+    }
+
+    /// Drops every queued entry with the same content as a saved share.
+    fn remove_shares_with_fingerprint(&mut self, fingerprint: &str) {
+        if fingerprint.is_empty() {
+            return;
+        }
+        self.pending_shares
+            .retain(|share| share.fingerprint != fingerprint);
     }
 
     pub fn set_picked_file(&mut self, file: Option<PickedFile>) -> bool {
@@ -412,7 +452,6 @@ impl State {
         }
         self.booted = true;
         self.load_me();
-        bridge::load_pending_shares(self);
     }
 
     pub fn load_me(&mut self) {
@@ -429,7 +468,14 @@ impl State {
         }
         match result {
             Ok(me) => {
+                let account = me.user.id.clone();
                 self.session = Session::Ready(me);
+                // A different account starts with an empty queue and draft;
+                // stored entries of the previous account stay in the browser
+                // and reappear when that account signs in again.
+                if self.share_account.as_deref() != Some(account.as_str()) {
+                    self.switch_share_account(&account);
+                }
                 if matches!(self.route, Route::Inbox) && matches!(self.inbox, Load::Idle) {
                     self.load_ideas();
                 }
@@ -466,6 +512,39 @@ impl State {
         self.selected_ideas.clear();
         self.moodboard_busy = false;
         self.reset_board_drafts();
+        // The queue and the draft are account-bound: hide them at once. Their
+        // stored copies are untouched and return with the same account.
+        self.share_account = None;
+        self.pending_shares.clear();
+        self.share_in_flight = None;
+        self.share_seq = self.share_seq.wrapping_add(1);
+        self.share_busy = false;
+        self.share_error = None;
+        self.draft = None;
+        self.draft_restored = false;
+        self.draft_saved = None;
+        self.draft_title.clear();
+        self.draft_url.clear();
+    }
+
+    /// Points the share queue and the draft at one account and loads both.
+    /// The form is emptied: text typed for the previous account must not
+    /// appear under the next one (its draft stays stored for that account).
+    fn switch_share_account(&mut self, account: &str) {
+        self.share_account = Some(account.to_owned());
+        self.pending_shares.clear();
+        self.share_in_flight = None;
+        self.share_seq = self.share_seq.wrapping_add(1);
+        self.share_busy = false;
+        self.share_error = None;
+        self.draft = None;
+        self.draft_restored = false;
+        self.draft_saved = None;
+        self.draft_title.clear();
+        self.draft_url.clear();
+        bridge::remember_account(account);
+        bridge::load_pending_shares(self);
+        bridge::load_draft(self);
     }
 
     // --- inbox ------------------------------------------------------------
@@ -582,6 +661,27 @@ impl State {
     }
 
     pub fn save_capture(&mut self) {
+        if self.capture_busy {
+            return;
+        }
+        // Offline nothing can be sent: keep the form as the account's draft
+        // instead of losing it in a failed request.
+        if !self.share_online {
+            if self.draft.is_some() && !self.draft_restored {
+                self.capture_error = Some(
+                    "Ein gespeicherter Entwurf wartet – bitte zuerst wiederherstellen oder löschen."
+                        .to_owned(),
+                );
+                return;
+            }
+            if self.persist_draft() {
+                self.capture_error = Some(
+                    "Keine Verbindung: Der Entwurf ist gespeichert und wird wieder angeboten."
+                        .to_owned(),
+                );
+            }
+            return;
+        }
         if let Some(submission) = self.start_capture() {
             api::save_capture(self, submission);
         }
@@ -615,6 +715,8 @@ impl State {
                         bridge::clear_picked_file();
                     }
                 }
+                // The form reached the server: its offline copy is obsolete.
+                self.clear_draft();
                 self.capture_client_id = None;
                 self.capture_idea_id = None;
                 self.capture_error = None;
@@ -2183,9 +2285,15 @@ impl State {
         if !self.session.is_ready() {
             return;
         }
+        // An entry is only ever delivered to the account it is bound to.
+        if Some(share.owner.as_str()) != self.share_account.as_deref() {
+            self.pending_shares.retain(|queued| queued.id != share.id);
+            return;
+        }
         self.share_seq = Self::next(&mut self.share_seq);
         self.share_busy = true;
         self.share_error = None;
+        self.share_in_flight = Some(share.fingerprint.clone());
         api::accept_share(self, share);
     }
 
@@ -2197,8 +2305,14 @@ impl State {
         let Some(share) = self.pending_shares.first().cloned() else {
             return;
         };
+        if Some(share.owner.as_str()) != self.share_account.as_deref() {
+            self.pending_shares.retain(|queued| queued.id != share.id);
+            return;
+        }
         self.remove_pending_share(share.id);
-        api::forget_share(share.id);
+        if let Some(account) = self.share_account.clone() {
+            api::forget_share(share.id, &account);
+        }
     }
 
     pub fn apply_share(&mut self, seq: u64, outcome: ShareOutcome) -> bool {
@@ -2206,12 +2320,144 @@ impl State {
             return false;
         }
         self.share_busy = false;
+        let in_flight = self.share_in_flight.take();
         match outcome {
             ShareOutcome::Saved { id } => {
                 self.remove_pending_share(id);
+                // A second copy of the same content may still be queued.
+                if let Some(fingerprint) = in_flight {
+                    self.remove_shares_with_fingerprint(&fingerprint);
+                }
                 self.load_ideas();
             }
             ShareOutcome::Failed { message, .. } => self.share_error = Some(message),
+        }
+        true
+    }
+
+    // --- offline draft ----------------------------------------------------
+
+    /// Applies the stored draft of the current account. A foreign, empty or
+    /// expired draft is not shown; an expired one is deleted from storage.
+    pub fn apply_draft(&mut self, draft: Option<OfflineDraft>, now: f64) -> bool {
+        let Some(account) = self.share_account.clone() else {
+            return false;
+        };
+        let mut usable = None;
+        if let Some(candidate) = draft {
+            if candidate.usable_for(&account, now) {
+                usable = Some(candidate);
+            } else if candidate.owner == account {
+                bridge::clear_draft(&account);
+            }
+        }
+        if self.draft == usable {
+            return false;
+        }
+        self.draft_saved = usable
+            .as_ref()
+            .map(|draft| (draft.title.clone(), draft.url.clone()));
+        self.draft = usable;
+        self.draft_restored = false;
+        true
+    }
+
+    /// Copies the stored draft into the capture form.
+    pub fn restore_draft(&mut self) -> bool {
+        if self.draft_restored {
+            return false;
+        }
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        self.draft_title.replace_text(draft.title);
+        self.draft_url.replace_text(draft.url);
+        self.draft_restored = true;
+        true
+    }
+
+    /// Deletes the stored draft; a restored draft is also removed from the form.
+    pub fn discard_draft(&mut self) -> bool {
+        let Some(draft) = self.draft.take() else {
+            return false;
+        };
+        let restored = self.draft_restored;
+        self.draft_restored = false;
+        self.draft_saved = None;
+        if restored && self.draft_title.text == draft.title && self.draft_url.text == draft.url {
+            self.draft_title.clear();
+            self.draft_url.clear();
+        }
+        if let Some(account) = self.share_account.clone() {
+            bridge::clear_draft(&account);
+        }
+        true
+    }
+
+    /// Writes the capture form to the current account's draft store.
+    pub fn persist_draft(&mut self) -> bool {
+        self.persist_draft_at(bridge::now_ms())
+    }
+
+    /// [`Self::persist_draft`] with an explicit clock, for the headless tests.
+    pub fn persist_draft_at(&mut self, now: f64) -> bool {
+        let Some(account) = self.share_account.clone() else {
+            return false;
+        };
+        // An unrestored draft is never overwritten by a newer form.
+        if self.draft.is_some() && !self.draft_restored {
+            return false;
+        }
+        let title = self.draft_title.text.clone();
+        let url = self.draft_url.text.clone();
+        if title.trim().is_empty() && url.trim().is_empty() {
+            return false;
+        }
+        if self.draft_saved.as_ref() == Some(&(title.clone(), url.clone())) {
+            return false;
+        }
+        let draft = OfflineDraft::new(&account, &title, &url, now);
+        bridge::save_draft(&account, &draft);
+        self.draft_saved = Some((title, url));
+        self.draft = Some(draft);
+        true
+    }
+
+    /// Persists the form when it changed since the last write.
+    pub fn autosave_draft(&mut self) -> bool {
+        if self.share_account.is_none() {
+            return false;
+        }
+        if self.draft_title.text.trim().is_empty() && self.draft_url.text.trim().is_empty() {
+            return false;
+        }
+        if self.draft_saved.as_ref()
+            == Some(&(self.draft_title.text.clone(), self.draft_url.text.clone()))
+        {
+            return false;
+        }
+        self.persist_draft()
+    }
+
+    /// Deletes the in-memory draft and its stored copy.
+    fn clear_draft(&mut self) {
+        self.draft = None;
+        self.draft_restored = false;
+        self.draft_saved = None;
+        if let Some(account) = self.share_account.clone() {
+            bridge::clear_draft(&account);
+        }
+    }
+
+    /// Applies a connectivity report. Losing the connection writes the form
+    /// to the draft store; regaining it keeps the draft offered.
+    pub fn apply_network(&mut self, online: bool) -> bool {
+        if self.share_online == online {
+            return false;
+        }
+        self.share_online = online;
+        if !online {
+            self.persist_draft();
         }
         true
     }
