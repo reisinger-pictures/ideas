@@ -207,9 +207,9 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AIResult, Asset, AssetComment, Board, BoardContent, FromJson, Grant, Idea, IdeaDetail, Job,
-        LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object,
-        to_json,
+        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
+        Idea, IdeaDetail, Job, LinkStatus, Me, MoodboardPlan, PendingShare, Published,
+        TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -223,6 +223,23 @@ mod web {
             Ok(Self {
                 ideas: value
                     .get("ideas")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct PublicationsEnvelope {
+        publications: Vec<ActivePublication>,
+    }
+
+    impl FromJson for PublicationsEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                publications: value
+                    .get("publications")
                     .map(Vec::from_json)
                     .transpose()?
                     .unwrap_or_default(),
@@ -699,6 +716,24 @@ mod web {
                     Err(err) => Err(err),
                 };
             handle.update_if(move |s, _| s.apply_boards(seq, result));
+        });
+    }
+
+    /// Lists the active share links of a board; the link itself stays hidden.
+    pub fn load_publications(state: &mut State, id: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/boards/{id}/publications");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Vec<ActivePublication>, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => {
+                        parse::<PublicationsEnvelope>(&raw).map(|answer| answer.publications)
+                    }
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_publications(seq, result));
         });
     }
 
@@ -1313,9 +1348,9 @@ pub use web::{
     accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_tags, set_idea_favorite, start_dictation,
-    start_link_import, upload_link_screenshot,
+    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1336,6 +1371,7 @@ mod native {
     pub fn revoke_grant(_: &mut State, _: &str, _: &str) {}
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
+    pub fn load_publications(_: &mut State, _: &str, _: u64) {}
     pub fn create_board(_: &mut State, _: &str, _: &str) {}
     pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
     pub fn delete_board(_: &mut State, _: &str) {}
@@ -1360,9 +1396,9 @@ pub use native::{
     accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_tags, set_idea_favorite, start_dictation,
-    start_link_import, upload_link_screenshot,
+    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

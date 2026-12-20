@@ -3578,6 +3578,54 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
             );
     }
 
+    // Every still active link stays visible and revocable, even after a
+    // reload: what is public must not depend on remembering the last answer.
+    if let Load::Ready(publications) = &state.publications {
+        let current = published.map(|p| p.publication.id.as_str());
+        let others: Vec<_> = publications
+            .iter()
+            .filter(|p| Some(p.id.as_str()) != current)
+            .collect();
+        if !others.is_empty() {
+            card = card.child(
+                text("Aktive Links")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+            for p in others {
+                let revoke_id = p.id.clone();
+                let key = format!("revoke-{}", p.id);
+                let validity = if p.expires_at.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · gültig bis {}", date_only(&p.expires_at))
+                };
+                let access = if p.has_password { " · Passwort" } else { "" };
+                card = card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "Link vom {}{validity}{access}",
+                                date_only(&p.created_at)
+                            ))
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .grow(1.0)
+                            .shrink(),
+                        )
+                        .child(
+                            danger_action(&key, "Widerrufen", !state.board_busy, t, dark).on_press(
+                                move |s: &mut State| s.revoke_publication_by_id(&revoke_id),
+                            ),
+                        ),
+                );
+            }
+        }
+    }
+
     if published.is_none() || state.publication_more_open {
         card = card
             .child(

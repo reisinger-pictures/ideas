@@ -924,6 +924,56 @@ func TestPutBoardRenamesAndChangesTemplate(t *testing.T) {
 	}
 }
 
+func TestPublicationsAreListedAndRevocable(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+	idea := a.createIdea(alice, "Freigabe-Liste")
+	ideaID := idea["id"].(string)
+	up := a.upload(alice, ideaID, "strand.jpg", testJPEG(t))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("upload = %d", up.StatusCode)
+	}
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	published := a.publishBoard(alice, ideaID, assetID, "geheim")
+	pub := published["publication"].(map[string]any)
+	pubID := pub["id"].(string)
+	boardID := pub["board_id"].(string)
+
+	resp := a.jsonRequest(alice, http.MethodGet, "/api/boards/"+boardID+"/publications", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list publications = %d", resp.StatusCode)
+	}
+	list := decode(t, resp)["publications"].([]any)
+	if len(list) != 1 {
+		t.Fatalf("publications = %+v", list)
+	}
+	first := list[0].(map[string]any)
+	if first["id"] != pubID || first["has_password"] != true {
+		t.Fatalf("publication entry = %+v", first)
+	}
+	// The share link is only stored as a hash: it must never come back here.
+	if _, ok := first["url"]; ok {
+		t.Fatalf("publication list leaks the link: %+v", first)
+	}
+
+	// A foreign account cannot look into someone else's board.
+	if resp := a.jsonRequest(bob, http.MethodGet, "/api/boards/"+boardID+"/publications", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign list = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Revoking removes the link from the active list.
+	if resp := a.jsonRequest(alice, http.MethodPost, "/api/publications/"+pubID+"/revoke", nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(alice, http.MethodGet, "/api/boards/"+boardID+"/publications", nil)
+	if pubs := decode(t, resp)["publications"].([]any); len(pubs) != 0 {
+		t.Fatalf("revoked publication still listed: %+v", pubs)
+	}
+}
+
 func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")

@@ -956,6 +956,27 @@ impl FromJson for Publication {
     }
 }
 
+/// `GET /api/boards/{id}/publications`: an active share link of a board.
+/// The link itself is not part of the answer, only its metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivePublication {
+    pub id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub has_password: bool,
+}
+
+impl FromJson for ActivePublication {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            created_at: string_field(value, "created_at"),
+            expires_at: string_field(value, "expires_at"),
+            has_password: bool_field(value, "has_password"),
+        })
+    }
+}
+
 /// `POST /api/boards/{id}/publications`.
 #[derive(Clone, Debug, Default)]
 pub struct Published {

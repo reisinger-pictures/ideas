@@ -312,6 +312,31 @@ func (s *Store) RevokePublication(ctx context.Context, ownerID, id string) error
 	return err
 }
 
+// Publications lists the still active publications of a board, newest first.
+// The share link itself is not recoverable here: only its token hash is stored.
+func (s *Store) Publications(ctx context.Context, ownerID, boardID string) ([]Publication, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT id, board_id, owner_id, password_hash, expires_at, revoked_at, created_at
+		FROM publications
+		WHERE board_id = ? AND owner_id = ? AND revoked_at IS NULL
+		ORDER BY created_at DESC`, boardID, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Publication
+	for rows.Next() {
+		var p Publication
+		var expires, revoked sql.NullString
+		if err := rows.Scan(&p.ID, &p.BoardID, &p.OwnerID, &p.PasswordHash, &expires, &revoked, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		p.ExpiresAt, p.RevokedAt = expires.String, revoked.String
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // PublicationByToken resolves a public share token. It returns ErrNotFound
 // when the link is unknown, revoked or expired, or when any asset of the
 // stand is now blocked (red, or yellow without approval) - a later block must

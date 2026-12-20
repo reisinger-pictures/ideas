@@ -196,6 +196,38 @@ func (s *Server) revokePublication(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// listPublications shows the active publications of a board so the owner can
+// see and revoke what is still public. The share link itself cannot be shown
+// again: the token is only stored as a hash.
+func (s *Server) listPublications(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	if _, err := s.store.Board(r.Context(), user.ID, r.PathValue("id")); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	pubs, err := s.store.Publications(r.Context(), user.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	type view struct {
+		ID          string `json:"id"`
+		CreatedAt   string `json:"created_at"`
+		ExpiresAt   string `json:"expires_at,omitempty"`
+		HasPassword bool   `json:"has_password"`
+	}
+	views := make([]view, 0, len(pubs))
+	for _, p := range pubs {
+		views = append(views, view{
+			ID:          p.ID,
+			CreatedAt:   p.CreatedAt,
+			ExpiresAt:   p.ExpiresAt,
+			HasPassword: p.PasswordHash != "",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"publications": views})
+}
+
 func (s *Server) publicationPDF(w http.ResponseWriter, r *http.Request) {
 	user := session(r).User
 	p, err := s.store.Publication(r.Context(), user.ID, r.PathValue("id"))
