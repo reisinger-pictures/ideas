@@ -1297,6 +1297,7 @@ impl State {
         self.route = Route::Idea(id.to_owned());
         self.detail = Load::Loading;
         self.detail_error = None;
+        self.board_error = None;
         self.delete_armed = false;
         self.detail_status_open = false;
         self.publication = None;
@@ -2912,6 +2913,7 @@ impl State {
         if self.selecting {
             self.cancel_selection();
         }
+        self.board_error = None;
         self.route = Route::Boards;
         if matches!(self.boards, Load::Idle) {
             self.load_boards();
@@ -3020,6 +3022,7 @@ impl State {
     fn leave_board(&mut self) {
         self.board_leave_prompt = false;
         self.board_leave_after_save = false;
+        self.board_error = None;
         self.route = Route::Boards;
         self.board = Load::Idle;
         self.board_seq = Self::next(&mut self.board_seq);
@@ -3559,6 +3562,18 @@ impl State {
         self.board_busy = true;
         self.board_error = None;
         api::create_board(self, &idea.id, &idea.title);
+    }
+
+    /// Creates an empty board from the boards list and opens its editor.
+    pub fn create_board_from_list(&mut self) {
+        if self.board_busy {
+            return;
+        }
+        // A fresh sequence keeps the answer apart from an older board request.
+        self.board_seq = Self::next(&mut self.board_seq);
+        self.board_busy = true;
+        self.board_error = None;
+        api::create_board(self, "", "Neues Moodboard");
     }
 
     pub fn apply_board_created(&mut self, seq: u64, result: Result<Board, ApiError>) -> bool {
