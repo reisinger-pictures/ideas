@@ -284,6 +284,21 @@ fn caption(label: &str, t: Theme) -> El {
         .color(t.text_secondary)
 }
 
+/// A single-line field in the title style: the idea's own name reads as a
+/// heading instead of another form row.
+fn headline_field(edit: &TextEdit, key: &str, label: &str, placeholder: &str, t: Theme) -> El {
+    text_input(edit, type_::TITLE)
+        .key(key)
+        .label(label)
+        .placeholder(placeholder, t.text_secondary)
+        .color(t.text)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.bg)
+        .border(1.0, t.text_secondary)
+        .single_line()
+}
+
 /// A destructive control: same shape as an action, but in the warning colour
 /// and never the primary action.
 fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) -> El {
@@ -1076,26 +1091,46 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
 fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
     let owner = detail.is_owner();
     let dirty = state.detail_dirty();
+    let mut title_row = row().w_full().gap(8.0).center_y();
+    title_row = title_row.child(
+        headline_field(
+            &state.detail_title,
+            "detail-title",
+            "Titel",
+            "Titel der Idee",
+            t,
+        )
+        .grow(1.0)
+        .on_edit(|s: &mut State| &mut s.detail_title)
+        .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
+    );
+    if owner {
+        title_row = title_row.child(
+            chip(
+                "favorite",
+                if state.detail_favorite { "★" } else { "☆" },
+                state.detail_favorite,
+                t,
+                dark,
+            )
+            .label(if state.detail_favorite {
+                "Favorit"
+            } else {
+                "Als Favorit markieren"
+            })
+            .on_press(|s: &mut State| {
+                s.detail_favorite = !s.detail_favorite;
+                s.note_detail_edit();
+            }),
+        );
+    }
     let mut card = col()
         .w_full()
         .gap(8.0)
         .padding(12.0)
         .radius(14.0)
         .fill(t.card)
-        .child(
-            col().w_full().gap(2.0).child(caption("Titel", t)).child(
-                field(
-                    &state.detail_title,
-                    "detail-title",
-                    "Titel",
-                    "Titel der Idee",
-                    true,
-                    t,
-                )
-                .on_edit(|s: &mut State| &mut s.detail_title)
-                .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
-            ),
-        )
+        .child(title_row)
         .child(
             col().w_full().gap(2.0).child(caption("Notiz", t)).child(
                 field(
@@ -1112,10 +1147,18 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
             ),
         );
+    if owner {
+        // The save state belongs next to what it describes, not at the end.
+        card = card.child(save_indicator(state, t, dark));
+    }
 
+    // Only the current status shows; the full set opens on demand.
     let mut status_row = row().w_full().gap(6.0).flex_wrap();
     for (value, label) in STATUS_EDIT {
         let active = state.detail_status == value;
+        if !state.detail_status_open && !active {
+            continue;
+        }
         let status = value.to_owned();
         status_row = status_row.child(
             chip(&format!("status-{value}"), label, active, t, dark).on_press(
@@ -1128,20 +1171,17 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
     }
     status_row = status_row.child(
         chip(
-            "favorite",
-            if state.detail_favorite {
-                "★ Favorit"
+            "status-toggle",
+            if state.detail_status_open {
+                "Weniger"
             } else {
-                "☆ Favorit"
+                "Status ändern"
             },
-            state.detail_favorite,
+            state.detail_status_open,
             t,
             dark,
         )
-        .on_press(|s: &mut State| {
-            s.detail_favorite = !s.detail_favorite;
-            s.note_detail_edit();
-        }),
+        .on_press(|s: &mut State| s.detail_status_open = !s.detail_status_open),
     );
     card = card.child(status_row);
     card = card.child(tags_editor(state, detail, owner, t, dark));
@@ -1182,9 +1222,9 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             .child(
                 action(
                     "create-board",
-                    "Moodboard",
+                    "Ins Moodboard",
                     !state.board_busy,
-                    false,
+                    true,
                     t,
                     dark,
                 )
@@ -1217,9 +1257,6 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .on_press(|s: &mut State| s.delete_detail()),
             ),
         );
-    }
-    if owner {
-        card = card.child(save_indicator(state, t, dark));
     }
     if let Some(error) = &state.detail_error {
         card = card.child(
@@ -1950,20 +1987,12 @@ fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bo
                 .radius(8.0)
                 .fill(t.control_track)
                 .child(
-                    col()
-                        .gap(2.0)
-                        .child(
-                            text(crate::state::AI_NOT_CONFIGURED.to_owned())
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .wrap(),
-                        )
-                        .child(
-                            text(crate::state::AI_SETUP_HINT.to_owned())
-                                .font(type_::LABEL)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
+                    col().gap(2.0).child(
+                        text(crate::state::AI_NOT_CONFIGURED.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .wrap(),
+                    ),
                 ),
         );
     }
