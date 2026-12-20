@@ -1,7 +1,7 @@
 //! The Rune views: session gate, inbox, idea detail and moodboard detail.
 
 use rune::tok::{self, Theme, type_};
-use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
@@ -98,7 +98,9 @@ fn header(state: &State, t: Theme) -> El {
             .color(t.text)
             .grow(1.0),
     );
-    if matches!(state.route, Route::Inbox) {
+    // The boards list needs a session: before the login the button would only
+    // promise something that is not reachable yet.
+    if matches!(state.route, Route::Inbox) && state.user().is_some() {
         bar = bar.child(
             el().key("open-boards")
                 .role("button")
@@ -328,39 +330,72 @@ fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) ->
 // --- session ---------------------------------------------------------------
 
 fn login_view(_state: &State, t: Theme, dark: bool) -> El {
-    col()
-        .key("login-view")
-        .w_full()
-        .gap(10.0)
-        .px(20.0)
-        .py(36.0)
-        .center()
-        .radius(16.0)
-        .fill(t.control_track)
-        .child(
-            text("Willkommen bei Ideas")
-                .font(type_::TITLE)
-                .color(t.text),
-        )
-        .child(
-            text("Melde dich an, um deine Fotoideen zu sehen und neue festzuhalten.")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap(),
-        )
-        .child(
-            el().key("login")
-                .role("button")
-                .label("Anmelden")
-                .px(16.0)
-                .py(10.0)
-                .radius(10.0)
-                .fill(tok::accent(0, dark))
-                .on_press(|_s: &mut State, tx: &mut Tx| {
-                    let _ = tx.open_url_same_tab("/auth/login");
-                })
-                .child(text("Anmelden").font(type_::LABEL).color(t.knob)),
-        )
+    // Three quiet motives instead of a carousel: the way in should feel like
+    // the product, not like a tour. Everything is drawn from shapes, so no
+    // asset has to be approved.
+    let motive = |caption: &str, tone: rune::Color, height: f32| {
+        col()
+            .w(92.0)
+            .h(height)
+            .gap(6.0)
+            .padding(7.0)
+            .radius(10.0)
+            .fill(t.bg)
+            .child(el().w_full().grow(1.0).shrink().radius(5.0).fill(tone))
+            .child(
+                text(caption.to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            )
+    };
+    row().w_full().grow(1.0).shrink().center().child(
+        col()
+            .key("login-view")
+            .w_full()
+            .max_w(420.0)
+            .gap(14.0)
+            .px(24.0)
+            .py(32.0)
+            .radius(16.0)
+            .fill(t.control_track)
+            .child(
+                text("Aus einem Gedanken wird ein Bild.")
+                    .font(type_::TITLE)
+                    .color(tok::accent(0, dark))
+                    .align(Align::Center),
+            )
+            .child(
+                text("Halte deine Fotoideen fest, ordne sie und teile sie als Moodboard.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .align(Align::Center)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .justify_center()
+                    .child(motive("Licht", tok::accent(0, dark), 112.0))
+                    .child(motive("Farbe", tok::accent(2, dark), 136.0))
+                    .child(motive("Ruhe", tok::accent(3, dark), 100.0)),
+            )
+            .child(
+                el().key("login")
+                    .role("button")
+                    .label("Anmelden")
+                    .self_center()
+                    .px(16.0)
+                    .py(10.0)
+                    .radius(10.0)
+                    .fill(tok::accent(0, dark))
+                    .on_press(|_s: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url_same_tab("/auth/login");
+                    })
+                    .child(text("Anmelden").font(type_::LABEL).color(t.knob)),
+            ),
+    )
 }
 
 fn login_failed(message: &str, t: Theme, dark: bool) -> El {
