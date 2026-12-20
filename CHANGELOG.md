@@ -70,17 +70,14 @@ Code und Tests englisch.
 - Playwright-Suite unter `tests/e2e` (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF,
   No-GPU-Pfad).
 
-**Für v0.1.0 vorgesehen (in Umsetzung)**
+- Linkimport-Bedienung mit Kandidatenauswahl, erweiterte Bildnotiz-Bearbeitung mit
+  Transkript-Zuordnung, Gelb-Freigabe und Leserechtsverwaltung in der Oberfläche (#49).
 
-- Erfassung per Einfügen/Ablegen am Desktop; Linkimport-Bedienung mit Kandidatenauswahl
-  (#46).
-- Erweiterte Bildnotiz-Bearbeitung, Transkript-Zuordnung und gespeicherte KI-Ergebnisse im
-  Detail (#47).
-- Gelb-Freigabe und Leserechtsverwaltung in der Oberfläche (#48).
-- Abnahme mit einem echten Authentik-IdP, Share-Target auf einem Android-Gerät, GPU-Pfad und
-  UI-Review (der Screenshot-Harness ist vorhanden).
-- Messungen zu Speicher und Laufzeit (I16), abschließende Release Notes und
-  Betriebsdokumentation (I17/I18).
+**Für v0.1.0 vorgesehen (noch offen)**
+
+- Abnahme mit einem echten Authentik-IdP, Share-Target auf einem Android-Gerät und GPU-Pfad
+  (auf diesem Host und in CI ohne GPU nicht ausführbar).
+- Abschließende Release Notes und die Veröffentlichung (I18).
 
 ### Changed
 
@@ -116,4 +113,5 @@ Code und Tests englisch.
   `Referrer-Policy: no-referrer`) werden über `Sec-Fetch-Site` statt über den fehlenden Origin
   geprüft.
 - Tests und Dokumentation verwenden ausschließlich synthetische Daten.
-- Noch geplant: die abschließende Datenschutz-Regression in I16.
+- Die Isolationsmatrix mit zwei Eigentümern, Leser und Gast ist in
+  [docs/messungen.md](docs/messungen.md) dokumentiert.
