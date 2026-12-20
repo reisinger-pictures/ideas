@@ -136,6 +136,21 @@ fn press(rt: &mut Runtime<State>, key: &str) {
 }
 
 #[test]
+fn logged_out_entry_does_not_offer_the_boards() {
+    // The boards list needs a session; before the login the entry stays a
+    // quiet invitation instead of a dead end.
+    let state = State {
+        session: Session::LoggedOut,
+        ..State::default()
+    };
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("login-view").is_some());
+    assert!(rt.find("login").is_some());
+    assert!(rt.find("open-boards").is_none());
+}
+
+#[test]
 fn logged_out_state_shows_the_login_action() {
     let state = State {
         session: Session::LoggedOut,
