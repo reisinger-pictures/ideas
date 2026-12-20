@@ -3,12 +3,14 @@
 Fotoideen festhalten, ordnen und als Moodboard weitergeben – eine installierbare PWA mit
 Rune-Frontend (Rust/WASM) und einem Go-Backend.
 
-> **Status: In Entwicklung, kein Release.** Der Branch enthält bereits Repository-Grundlage,
-> Datenmodell, Backend-Pakete, eine erste Rune-Inbox, die Web-Shell (PWA-Manifest, Service
-> Worker) sowie `compose.yaml`, Dockerfile und `.env.example`. Der v0.1.0-Umfang ist noch nicht
-> vollständig; die Detailstände führt der Milestone. Dieses README und die verlinkten Dokumente
-> beschreiben den **Zielumfang von v0.1.0** und kennzeichnen, was davon bereits vorhanden ist.
-> Die endgültigen Release Notes werden mit Issue I17 abgeschlossen.
+> **Status: In Entwicklung, kein Release.** Der Branch enthält Repository-Grundlage,
+> Datenmodell, Backend-Pakete, die Rune-App (Inbox, Ideendetail mit Kommentaren, Bildnotizen,
+> Diktat und KI-Varianten, Moodboards, Freigeben/Widerrufen und PDF), die Web-Shell
+> (PWA-Manifest, Service Worker, Share Target) sowie `compose.yaml`, Dockerfile und
+> `.env.example`. Der v0.1.0-Umfang ist noch nicht vollständig; die Detailstände führt der
+> Milestone. Dieses README und die verlinkten Dokumente beschreiben den **Zielumfang von
+> v0.1.0** und kennzeichnen, was davon bereits vorhanden ist. Die endgültigen Release Notes
+> werden mit Issue I17 abgeschlossen.
 
 Architektur: [`docs/architecture.md`](docs/architecture.md) · Betrieb und Installation:
 [`docs/betrieb.md`](docs/betrieb.md) · Änderungen: [`CHANGELOG.md`](CHANGELOG.md)
@@ -30,18 +32,18 @@ umgesetzt.
 
 | Bereich | Ziel | Stand |
 | --- | --- | --- |
-| Erfassung | Text, URL, Bilder und Audio per Android-Share-Target oder Einfügen/Ablegen am Desktop | Share-Target, Text-, URL- und Bildimport im Baum; Browser-Abnahme läuft (I06, I07) |
+| Erfassung | Text, URL, Bilder und Audio per Android-Share-Target oder Einfügen/Ablegen am Desktop | Share-Target mit kontogebundener Warteschlange und Duplikat-Erkennung (I07), Text-, URL- und Bildimport im Baum; Link-Kandidatenauswahl offen (#46), Browser-Abnahme läuft (I06) |
 | Organisation | Inbox, ausgearbeitet, geplant, umgesetzt, pausiert, verworfen, Archiv, Tags, Favoriten, Volltextsuche | API und Rune-Inbox mit Status, Archiv, Suche, Filtern, Tags und Favoriten im Baum (I06) |
-| Bildnotizen | Pro Bild drei Felder: Übernehmen, Ändern, Vermeiden | API und Detailansicht im Baum; Bedienung wird abgenommen (I09) |
-| Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Backend-Haken `IDEAS_TRANSCRIBE_CMD` und Job im Baum; Bedienung im Frontend offen (I09) |
-| KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter, Jobs und KI-Karte im Ideendetail im Baum (I10) |
-| Moodboards | Automatische Boards in Rune mit drei Vorlagen | Boards, Kapitel und Blöcke im Baum; die drei Vorlagen offen (I11) |
-| Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Im Baum: Vergabe, Widerruf und schreibgeschützte Leseransicht (I12) |
-| Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` (I13) |
-| PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Im Baum, Download aus App und Gastseite (I14) |
-| Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau nach ausdrücklicher Freigabe durch den Eigentümer | Zentrale Durchsetzung in Import, KI, Gastseiten, Medien und PDF im Baum (I05) |
-| Anmeldung | Authentik per OIDC, getrennte Benutzerkonten, Allowlist | OIDC-Code mit PKCE, Sessions und CSRF im Baum; Ende-zu-Ende mit echtem IdP offen (I04) |
-| Betrieb | Ein `compose.yaml`, Healthcheck, Backup und Restore | App- und Testprofil mit Healthcheck im Baum; Backup/Restore in ein leeres Volume mit Integritätsprüfung demonstriert (I17) |
+| Bildnotizen | Pro Bild drei Felder: Übernehmen, Ändern, Vermeiden | API und Editor im Ideendetail im Baum; Retry, Transkript-Zuordnung und gespeicherte KI-Ergebnisse offen (#47) |
+| Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Bedienung im Ideendetail im Baum (#33); Transkription über `IDEAS_TRANSCRIBE_CMD`, Zuordnung zu Bildnotizen offen (#47) |
+| KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter, Jobs, KI-Karte und Variantenvergleich/-übernahme im Ideendetail im Baum (#44); Hans-Anbindung offen mangels Spezifikation (I10) |
+| Moodboards | Automatische Boards in Rune mit drei Vorlagen | Boards, Kapitel, Blöcke und die drei Vorlagen (Leitbild, Bildpaare, Ruhige Serie) im Baum (I11) |
+| Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Backend: Vergabe, Widerruf und schreibgeschützte Leseransicht im Baum (I12); Verwaltungsoberfläche offen (#48) |
+| Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Eigentümer-Vorschau (HTML/PDF), Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` (I13) |
+| PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Im Baum, Download aus App und Gastseite; Layoutreihenfolge, Absätze und Bildumbrüche getestet (I14) |
+| Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau nach ausdrücklicher Freigabe durch den Eigentümer | Zentrale Durchsetzung in Import, KI, Gastseiten, Medien und PDF im Baum (I05); Gelb-Freigabe per API im Baum, Bedienoberfläche offen (#48) |
+| Anmeldung | Authentik per OIDC, getrennte Benutzerkonten, Allowlist | OIDC-Code mit PKCE, Sessions und CSRF im Baum (I04); Abnahme mit echtem Authentik offen |
+| Betrieb | Ein `compose.yaml`, Healthcheck, Backup und Restore | App- und Testprofil mit Healthcheck im Baum; Backup/Restore in ein leeres Volume mit Integritätsprüfung nachgewiesen (I03) |
 
 Der künftige Backlog F01–F09 (persönliche Auswahl, visuelle Recherche, Shootingvorbereitung,
 Regie, weitere Gestaltung, Zusammenarbeit, Portal, MCP, weitere Datenquellen) gehört **nicht** zu
@@ -109,9 +111,8 @@ Hinweise:
 - `IDEAS_PORT` (Standard `8080`) wird nicht vom Backend gelesen, sondern nur von
   `compose.yaml` für das Host-Port-Mapping; im Container lauscht der Server immer auf `:8080`.
 - Ist keine Allowlist gesetzt, lässt `auth.allowed` im Produktivbetrieb niemanden zu – der Start
-  prüft das nicht, die Anmeldung wird aber abgewiesen. `.env.example` kommentiert das derzeit
-  anders; bis das geklärt ist, mindestens `IDEAS_ALLOWED_EMAILS` oder `IDEAS_ALLOWED_DOMAINS`
-  setzen.
+  prüft das nicht, die Anmeldung wird aber abgewiesen. Mindestens `IDEAS_ALLOWED_EMAILS` oder
+  `IDEAS_ALLOWED_DOMAINS` setzen (`.env.example` sagt dasselbe).
 - Ohne KI-Konfiguration bleibt das Produkt vollständig benutzbar; nur automatische Vorschläge
   entfallen.
 - Ohne Transkriptions-Kommando und Modell bleibt Text- und Bildimport möglich; Diktat entfällt.
@@ -138,15 +139,21 @@ Prüfungen bei jedem Pull Request und auf `main` aus.
 
 ```
 backend/
-  cmd/server/        HTTP-Einstieg und Router (in Arbeit)
+  cmd/server/        HTTP-Einstieg und Router
+  internal/api/      HTTP-Endpunkte, Gastseiten, PDF und Share-Target
   internal/auth/      OIDC-Login (PKCE, State, Nonce), Sessions, CSRF, Testmodus
   internal/config/    Umgebungskonfiguration und Startvalidierung
   internal/media/     Upload-Prüfung, Originale, bereinigte Vorschauen, Rot/Gelb-Marker
+  internal/publication/  unveränderliche Freigabestände, Vorschau und PDF-Vorlage
+  internal/ai/        optionaler OpenAI-kompatibler Textadapter
+  internal/linkimport/  SSRF-sicherer Linkimport
+  internal/jobs/      Lease-basierter Job-Runner
   internal/store/     SQLite (WAL, FTS5, Fremdschlüssel), Migrationen, Abfragen
-frontend/             Rune-App (Rust/WASM): erste Inbox-Ansicht
+frontend/             Rune-App (Rust/WASM): Inbox, Detail, Boards, Freigaben, PDF
 web/                  Web-Shell: Manifest, Service Worker, Share Target, Offline-Seite
 scripts/              check.sh, web-build.sh, Loader, Icon-Generator
-tests/e2e/            Playwright-Gerüst für Browser-Tests
+tests/e2e/            Playwright-Suite für Browser-Tests
+tests/screenshots/    Playwright-Harness für den UI-Review
 docs/                 Architektur und Betrieb
 .github/workflows/    CI-Gates
 compose.yaml          App und Testprofil, ein Daten-Volume
@@ -160,7 +167,8 @@ Dockerfile            mehrstufig: Rune/WASM, Go, Laufzeit
   bereinigte Vorschauen ohne Originaldateinamen, GPS- oder Kamerametadaten.
 - Rot markierte Bilder (Dateiname `-Rot` oder rotes XMP-Label) werden niemals geteilt, an die KI
   geschickt oder exportiert. Gelb markierte Bilder dürfen nur als anonymisierte Vorschau
-  weitergegeben werden. Die zentrale Durchsetzung in allen Ausgabepfaden ist Teil von I05.
+  weitergegeben werden. Die zentrale Durchsetzung in allen Ausgabepfaden ist im Baum (I05); die
+  Gelb-Freigabe per Oberfläche ist noch offen (#48).
 - Jedes private Objekt gehört genau einem Eigentümer; Zugriffsprüfungen beginnen immer bei
   diesem Feld. Interne Leserechte sind explizit, personengebunden und widerrufbar.
 - Öffentliche Gastseiten zeigen ausschließlich den veröffentlichten, unveränderlichen Stand.

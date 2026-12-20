@@ -8,8 +8,9 @@ Code und Tests englisch.
 ## [Unreleased]
 
 > **Kein Release.** Dieser Eintrag sammelt den Umfang von v0.1.0. Der Branch enthält die
-> Repository-Grundlage, das Datenmodell, Backend-Pakete, eine erste Rune-Inbox und die Web-Shell;
-> der v0.1.0-Umfang ist noch nicht vollständig. Die endgültigen Release Notes werden mit Issue
+> Repository-Grundlage, das Datenmodell, die Backend-Pakete, die Rune-App (Inbox, Detail,
+> Moodboards, Freigeben/Widerrufen, PDF, Diktat, KI-Varianten) und die Web-Shell; der
+> v0.1.0-Umfang ist noch nicht vollständig. Die endgültigen Release Notes werden mit Issue
 > I17 abgeschlossen und mit I18 als GitHub Release veröffentlicht – bewusst ohne
 > vorweggenommenes Datum.
 
@@ -31,14 +32,29 @@ Code und Tests englisch.
   begrenzter Test-Login (private Container-Adressen nur mit explizitem Opt-in).
 - Medienimport mit Inhaltsprüfung, Größen- und Pixelgrenzen, EXIF-Orientierung, bereinigten
   JPEG-Vorschauen sowie Erkennung der Rot-/Gelb-Marker aus Dateiname und XMP-Label.
-- Rune-PWA (Rust/WASM, CPU-Fallback für Browser ohne WebGPU): Inbox mit Fotokarten,
-  Texterfassung, Filter/Suche, Ideendetail mit Kommentaren und Bildnotizen, Moodboards,
-  Freigeben/Widerrufen und PDF; nativ headless getestet, Rune gepinnt auf
-  `594fa750d1bba3fdd0071c08f6d51f43c3ac8901`.
+- Rune-PWA (Rust/WASM, CPU-Boot für Browser ohne WebGPU): Inbox mit Fotokarten,
+  Texterfassung, Filter/Suche, Ideendetail mit Kommentaren, Bildnotizen, Diktat und
+  KI-Varianten, Moodboard-Editor mit drei Vorlagen, Freigeben/Widerrufen und PDF; nativ
+  headless getestet, Rune gepinnt auf `594fa750d1bba3fdd0071c08f6d51f43c3ac8901`.
 - KI-Bedienung im Ideendetail: Titel-, Zusammenfassungs- und Variantenvorschläge anfordern,
   Varianten vergleichen und übernehmen (mit Rückgängig), sichtbarer Nicht-eingerichtet-Zustand
   ohne stillen Cloud-Fallback; revisionsgebundene Jobs über `POST /api/ideas/{id}/ai` und
   `GET /api/jobs/{id}`.
+- Leserechte: Vergabe, Auflistung und Widerruf über `GET/POST /api/ideas/{id}/grants` und
+  `DELETE …/grants/{userID}`; Leser sehen eine schreibgeschützte Ansicht ohne Freigaben,
+  Personenvermerke, Kommentare oder Quellen.
+- Eigentümer-Vorschau vor dem Veröffentlichen: dieselbe Gastseite und ein PDF-Download unter
+  `/api/boards/{id}/publication-preview(.pdf)`, ohne Publication oder Share-Link anzulegen
+  (`TestPreviewMatchesPublishedPage`); die Snapshot-Erzeugung prüft Rot in derselben
+  Transaktion erneut (`TestPublishRaceRedMark`), gelöschte Assets blockieren veröffentlichte
+  Stände (`TestPublicPageAndMediaStopAfterAssetDeletion`).
+- PDF-Layout für den freigegebenen Stand: Blockreihenfolge, Absätze und Bildumbrüche
+  (`TestElementsPreserveOrderAndParagraphs`, `TestLongChapterWithManyImagesPaginates`).
+- PWA-Teilen kontogebunden: Warteschlangen-Einträge gehören genau einem Konto, doppelte
+  Zustellungen werden verworfen, je Konto ein Offline-Entwurf mit Ablauf und Löschoption
+  (`frontend/src/shares.rs`, `web/sw.js`).
+- UI-Review-Screenshot-Harness unter `tests/screenshots`: manifestgetriebene Page-Matrix,
+  abschnittsweise PNGs und Abdeckungs-JSON (Playwright, getrennt von den E2E-Tests).
 - Go-API mit eigentümergebundenen Endpunkten, Leserechten, Linkimport (SSRF-sicher), Diktat-
   Haken, KI-Adapter, unveränderlichen Veröffentlichungen mit widerrufbaren Gastseiten und
   PDF-Erzeugung.
@@ -54,14 +70,14 @@ Code und Tests englisch.
 - Playwright-Suite unter `tests/e2e` (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF,
   No-GPU-Pfad).
 
-**Für v0.1.0 vorgesehen (in Umsetzung)**
+- Linkimport-Bedienung mit Kandidatenauswahl, erweiterte Bildnotiz-Bearbeitung mit
+  Transkript-Zuordnung, Gelb-Freigabe und Leserechtsverwaltung in der Oberfläche (#49).
 
-- Erfassung per Einfügen/Ablegen am Desktop, offline gepufferte Entwürfe und
-  Synchronisation beim nächsten Öffnen.
-- Diktat-Bedienung mit lokaler Transkription.
-- Automatische Moodboards mit den drei Vorlagen.
-- Ende-zu-Ende-Tests in CI, Messungen zu Speicher und Laufzeit und die vollständige
-  Betriebsdokumentation.
+**Für v0.1.0 vorgesehen (noch offen)**
+
+- Abnahme mit einem echten Authentik-IdP, Share-Target auf einem Android-Gerät und GPU-Pfad
+  (auf diesem Host und in CI ohne GPU nicht ausführbar).
+- Abschließende Release Notes und die Veröffentlichung (I18).
 
 ### Changed
 
@@ -69,6 +85,8 @@ Code und Tests englisch.
 - Die Dokumentation wurde gegliedert: [README](README.md) für den Einstieg,
   [docs/architecture.md](docs/architecture.md) für Entscheidungen und Datenmodell,
   [docs/betrieb.md](docs/betrieb.md) für Installation und Betrieb.
+- README, Architektur und Betrieb beschreiben den Stand im Baum statt nur des Zielbilds;
+  offene Bedienoberflächen und Abnahmen sind ausdrücklich gekennzeichnet.
 - Qualitätsverschlechterung wird durch eine Baseline-basierte Ratchet-Prüfung statt durch
   punktuelle Ad-hoc-Prüfungen blockiert.
 
@@ -95,4 +113,5 @@ Code und Tests englisch.
   `Referrer-Policy: no-referrer`) werden über `Sec-Fetch-Site` statt über den fehlenden Origin
   geprüft.
 - Tests und Dokumentation verwenden ausschließlich synthetische Daten.
-- Noch geplant: die abschließende Datenschutz-Regression in I16.
+- Die Isolationsmatrix mit zwei Eigentümern, Leser und Gast ist in
+  [docs/messungen.md](docs/messungen.md) dokumentiert.
