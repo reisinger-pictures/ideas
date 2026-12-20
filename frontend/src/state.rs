@@ -362,6 +362,8 @@ pub struct State {
     pub board_template: String,
     pub board_sections: Vec<SectionDraft>,
     pub board_delete_armed: bool,
+    /// The destructive board actions stay behind a "Mehr" toggle.
+    pub board_more_open: bool,
     pub board_saved: bool,
     /// Section that receives blocks from the idea picker.
     pub board_target: usize,
@@ -374,6 +376,8 @@ pub struct State {
     pub moodboard_error: Option<String>,
     pub publication: Option<Published>,
     pub publication_revoked: bool,
+    /// The share settings are expanded; a published board leads with its guest view.
+    pub publication_more_open: bool,
     /// The account the queued shares and the draft below belong to.
     pub share_account: Option<String>,
     /// Queued shares of [`Self::share_account`] only, deduplicated.
@@ -484,6 +488,7 @@ impl Default for State {
             board_template: "hero".to_owned(),
             board_sections: Vec::new(),
             board_delete_armed: false,
+            board_more_open: false,
             board_saved: false,
             board_target: 0,
             selecting: false,
@@ -494,6 +499,7 @@ impl Default for State {
             moodboard_error: None,
             publication: None,
             publication_revoked: false,
+            publication_more_open: false,
             share_account: None,
             pending_shares: Vec::new(),
             share_in_flight: None,
@@ -2352,6 +2358,7 @@ impl State {
         self.board_error = None;
         self.board_saved = false;
         self.publication = None;
+        self.publication_more_open = false;
         self.publication_revoked = false;
         // The idea picker of the board editor needs the inbox list.
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
@@ -2412,6 +2419,7 @@ impl State {
             })
             .collect();
         self.board_delete_armed = false;
+        self.board_more_open = false;
         self.board_saved = false;
         if self.board_target >= self.board_sections.len() {
             self.board_target = 0;
@@ -2490,6 +2498,7 @@ impl State {
         self.board_error = None;
         self.board_saved = false;
         self.board_delete_armed = false;
+        self.board_more_open = false;
         let content = self.board_content();
         api::save_board(self, &id, content);
     }
@@ -2525,6 +2534,7 @@ impl State {
             return;
         };
         self.board_delete_armed = false;
+        self.board_more_open = false;
         self.board_busy = true;
         self.board_error = None;
         api::delete_board(self, &id);
@@ -2622,6 +2632,18 @@ impl State {
         self.board_saved = false;
     }
 
+    /// Adds an empty image frame: the material picker fills it from an idea.
+    pub fn add_image_block(&mut self, section: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        section.blocks.push(BlockDraft {
+            kind: "image".to_owned(),
+            ..BlockDraft::default()
+        });
+        self.board_saved = false;
+    }
+
     /// Adds the idea as an image block (its cover) or a text block.
     pub fn add_idea_block(&mut self, idea_id: &str, as_image: bool) {
         let Some(idea) = self.inbox_idea(idea_id) else {
@@ -2631,6 +2653,19 @@ impl State {
             return;
         };
         if as_image && !idea.cover_asset_id.is_empty() {
+            // An empty frame from "+ Bild" is filled instead of stacking a
+            // second picture next to it.
+            if let Some(frame) = section
+                .blocks
+                .iter_mut()
+                .find(|block| block.kind == "image" && block.asset_id.is_empty())
+            {
+                frame.asset_id = idea.cover_asset_id;
+                frame.idea_id = idea.id;
+                frame.text = TextEdit::new(idea.title);
+                self.board_saved = false;
+                return;
+            }
             section.blocks.push(BlockDraft {
                 kind: "image".to_owned(),
                 asset_id: idea.cover_asset_id,
