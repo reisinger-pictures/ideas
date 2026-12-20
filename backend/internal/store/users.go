@@ -36,4 +36,14 @@ func (s *Store) UserByEmail(ctx context.Context, email string) (UserRecord, erro
 	return u, err
 }
 
+func (s *Store) UserByID(ctx context.Context, id string) (UserRecord, error) {
+	row := s.DB.QueryRowContext(ctx, `SELECT id, email, display_name FROM users WHERE id = ?`, id)
+	var u UserRecord
+	err := row.Scan(&u.ID, &u.Email, &u.DisplayName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserRecord{}, ErrNotFound
+	}
+	return u, err
+}
+
 var ErrNotFound = errors.New("not found")
