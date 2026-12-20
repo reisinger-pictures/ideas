@@ -538,27 +538,32 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
         .grow(1.0)
         .shrink()
         .gap(10.0)
-        .child(capture_card(state, t, dark));
-    // An empty inbox has nothing to filter or select: showing these controls
-    // would only compete with capturing the first idea. An active filter stays
-    // visible so it can be reset.
-    if !empty || state.filter.is_active() {
-        page = page.child(filter_bar(state, t, dark));
-    } else {
-        // Archived ideas do not appear in the default list: keep the way back
-        // even when the visible inbox is empty.
-        page = page.child(archive_filters(state, t, dark));
-    }
-    if !empty || state.selecting {
-        page = page.child(selection_bar(state, t, dark));
-    }
-    if let Some(error) = &state.favorite_error {
-        page = page.child(notice(
-            "favorite-error",
-            error,
-            t.control_track,
-            tok::accent(2, dark),
-        ));
+        .child(scope_bar(state, t, dark));
+    // The shared inbox is a quiet reading list: no capture form, filters or
+    // selection that would only apply to the own ideas.
+    if !state.shared_inbox {
+        page = page.child(capture_card(state, t, dark));
+        // An empty inbox has nothing to filter or select: showing these
+        // controls would only compete with capturing the first idea. An
+        // active filter stays visible so it can be reset.
+        if !empty || state.filter.is_active() {
+            page = page.child(filter_bar(state, t, dark));
+        } else {
+            // Archived ideas do not appear in the default list: keep the way
+            // back even when the visible inbox is empty.
+            page = page.child(archive_filters(state, t, dark));
+        }
+        if !empty || state.selecting {
+            page = page.child(selection_bar(state, t, dark));
+        }
+        if let Some(error) = &state.favorite_error {
+            page = page.child(notice(
+                "favorite-error",
+                error,
+                t.control_track,
+                tok::accent(2, dark),
+            ));
+        }
     }
     page.child(
         col()
@@ -571,6 +576,30 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             .scroll_edge_fade(12.0)
             .child(idea_list(state, cx, t, dark)),
     )
+}
+
+/// Switches between the own ideas and the ones shared with this account.
+fn scope_bar(state: &State, t: Theme, dark: bool) -> El {
+    let mut bar = row().w_full().gap(6.0).flex_wrap().center_y();
+    if state.shared_inbox {
+        bar = bar
+            .child(
+                chip("scope-own", "‹ Meine Ideen", false, t, dark)
+                    .on_press(|s: &mut State| s.show_shared_ideas(false)),
+            )
+            .child(chip("scope-shared", "Mit mir geteilt", true, t, dark))
+            .child(
+                text("Nur lesbar.".to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+    } else {
+        bar = bar.child(
+            chip("scope-shared", "Mit mir geteilt", false, t, dark)
+                .on_press(|s: &mut State| s.show_shared_ideas(true)),
+        );
+    }
+    bar
 }
 
 fn capture_card(state: &State, t: Theme, dark: bool) -> El {
@@ -1065,6 +1094,13 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             t,
             dark,
         ),
+        Load::Ready(ideas) if ideas.is_empty() && state.shared_inbox => centered_card(
+            "shared-empty",
+            "Noch nichts mit dir geteilt.",
+            Some("Freigegebene Ideen erscheinen hier – nur lesbar."),
+            t,
+            dark,
+        ),
         Load::Ready(ideas) if ideas.is_empty() && state.filter.is_active() => centered_card(
             "empty",
             "Keine Treffer",
@@ -1173,6 +1209,17 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 .fill(t.control_track),
         );
     }
+    if state.shared_inbox {
+        meta = meta.child(
+            text("Nur lesbar")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(t.control_track),
+        );
+    }
     content = content.child(meta);
 
     // Photo card: the first visible image of the idea, loaded through the
@@ -1231,7 +1278,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
         .radius(12.0)
         .fill(if highlighted { t.control_track } else { t.card })
         .child(head);
-    if !selecting {
+    if !selecting && !state.shared_inbox {
         let favorite = idea.favorite;
         let favorite_id = idea.id.clone();
         let busy = state.favorite_busy.as_deref() == Some(idea.id.as_str());
@@ -1344,18 +1391,32 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
     let owner = detail.is_owner();
     let dirty = state.detail_dirty();
     let mut title_row = row().w_full().gap(8.0).center_y();
-    title_row = title_row.child(
-        headline_field(
-            &state.detail_title,
-            "detail-title",
-            "Titel",
-            "Titel der Idee",
-            t,
+    title_row = if owner {
+        title_row.child(
+            headline_field(
+                &state.detail_title,
+                "detail-title",
+                "Titel",
+                "Titel der Idee",
+                t,
+            )
+            .grow(1.0)
+            .on_edit(|s: &mut State| &mut s.detail_title)
+            .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
         )
-        .grow(1.0)
-        .on_edit(|s: &mut State| &mut s.detail_title)
-        .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
-    );
+    } else {
+        // A granted reader gets plain text: no field that would suggest an
+        // edit and silently fail on save.
+        title_row.child(
+            text(detail.idea.title.clone())
+                .key("detail-title-readonly")
+                .font(type_::TITLE)
+                .color(t.text)
+                .wrap()
+                .grow(1.0)
+                .shrink(),
+        )
+    };
     if owner {
         title_row = title_row.child(
             chip(
@@ -1376,6 +1437,31 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             }),
         );
     }
+    let note = if owner {
+        field(
+            &state.detail_body,
+            "detail-body",
+            "Notiz",
+            "Beschreibung",
+            false,
+            t,
+        )
+        .min_h(110.0)
+        .max_h(260.0)
+        .on_edit(|s: &mut State| &mut s.detail_body)
+        .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit())
+    } else if detail.idea.body.trim().is_empty() {
+        text("Keine Notiz.".to_owned())
+            .key("detail-body-readonly")
+            .font(type_::BODY)
+            .color(t.text_secondary)
+    } else {
+        text(detail.idea.body.clone())
+            .key("detail-body-readonly")
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap()
+    };
     let mut card = col()
         .w_full()
         .gap(8.0)
@@ -1384,58 +1470,60 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         .fill(t.card)
         .child(title_row)
         .child(
-            col().w_full().gap(2.0).child(caption("Notiz", t)).child(
-                field(
-                    &state.detail_body,
-                    "detail-body",
-                    "Notiz",
-                    "Beschreibung",
-                    false,
-                    t,
-                )
-                .min_h(110.0)
-                .max_h(260.0)
-                .on_edit(|s: &mut State| &mut s.detail_body)
-                .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
-            ),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Notiz", t))
+                .child(note),
         );
     if owner {
         // The save state belongs next to what it describes, not at the end.
         card = card.child(save_indicator(state, t, dark));
     }
 
-    // Only the current status shows; the full set opens on demand.
-    let mut status_row = row().w_full().gap(6.0).flex_wrap();
-    for (value, label) in STATUS_EDIT {
-        let active = state.detail_status == value;
-        if !state.detail_status_open && !active {
-            continue;
+    if owner {
+        // Only the current status shows; the full set opens on demand.
+        let mut status_row = row().w_full().gap(6.0).flex_wrap();
+        for (value, label) in STATUS_EDIT {
+            let active = state.detail_status == value;
+            if !state.detail_status_open && !active {
+                continue;
+            }
+            let status = value.to_owned();
+            status_row = status_row.child(
+                chip(&format!("status-{value}"), label, active, t, dark).on_press(
+                    move |s: &mut State| {
+                        s.detail_status = status.clone();
+                        s.note_detail_edit();
+                    },
+                ),
+            );
         }
-        let status = value.to_owned();
         status_row = status_row.child(
-            chip(&format!("status-{value}"), label, active, t, dark).on_press(
-                move |s: &mut State| {
-                    s.detail_status = status.clone();
-                    s.note_detail_edit();
+            chip(
+                "status-toggle",
+                if state.detail_status_open {
+                    "Weniger"
+                } else {
+                    "Status ändern"
                 },
+                state.detail_status_open,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.detail_status_open = !s.detail_status_open),
+        );
+        card = card.child(status_row);
+    } else {
+        card = card.child(
+            row().w_full().gap(6.0).child(
+                text(status_label(&detail.idea.status).to_owned())
+                    .key("detail-status-readonly")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
             ),
         );
     }
-    status_row = status_row.child(
-        chip(
-            "status-toggle",
-            if state.detail_status_open {
-                "Weniger"
-            } else {
-                "Status ändern"
-            },
-            state.detail_status_open,
-            t,
-            dark,
-        )
-        .on_press(|s: &mut State| s.detail_status_open = !s.detail_status_open),
-    );
-    card = card.child(status_row);
     card = card.child(tags_editor(state, detail, owner, t, dark));
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
@@ -1485,6 +1573,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
     } else {
         actions = actions.child(
             text("Geteilte Idee – nur lesbar")
+                .key("reader-note")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
         );

@@ -77,6 +77,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /auth/test-login", s.originOnly(s.auth.TestLogin))
 
 	mux.HandleFunc("GET /api/ideas", s.require(s.listIdeas))
+	mux.HandleFunc("GET /api/ideas/shared", s.require(s.listSharedIdeas))
 	mux.HandleFunc("POST /api/ideas", s.require(s.createIdea))
 	mux.HandleFunc("GET /api/ideas/{id}", s.require(s.getIdea))
 	mux.HandleFunc("PATCH /api/ideas/{id}", s.require(s.patchIdea))

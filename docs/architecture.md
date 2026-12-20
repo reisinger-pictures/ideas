@@ -202,7 +202,7 @@ registrierten Pfade:
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
-| Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`) | Eigentümer |
+| Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |

@@ -503,10 +503,14 @@ mod web {
         let Some(handle) = state.handle.clone() else {
             return;
         };
-        let path = format!(
-            "/api/ideas{}",
-            state.filter.page_query_string(INBOX_PAGE_SIZE, 0)
-        );
+        let path = if state.shared_inbox {
+            "/api/ideas/shared".to_owned()
+        } else {
+            format!(
+                "/api/ideas{}",
+                state.filter.page_query_string(INBOX_PAGE_SIZE, 0)
+            )
+        };
         wasm_bindgen_futures::spawn_local(async move {
             let result: Result<Vec<Idea>, ApiError> =
                 match send("GET", &path, None, None, None).await {

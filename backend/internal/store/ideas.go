@@ -249,6 +249,41 @@ func (s *Store) IdeaImages(ctx context.Context, ownerID string) (map[string][]st
 	return out, rows.Err()
 }
 
+// ListSharedIdeas returns the ideas another account granted the user read
+// access to, newest change first. Revoked grants drop out immediately.
+func (s *Store) ListSharedIdeas(ctx context.Context, userID string) ([]Idea, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT `+ideaCols+` FROM ideas
+		WHERE id IN (
+			SELECT idea_id FROM idea_grants
+			WHERE grantee_user_id = ? AND revoked_at IS NULL
+		)
+		ORDER BY updated_at DESC, id
+		LIMIT 200`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Idea{}
+	for rows.Next() {
+		i, err := scanIdea(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for idx := range out {
+		out[idx].Tags, err = s.ideaTags(ctx, out[idx].ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // ftsQuery quotes every term so user input cannot inject FTS5 syntax.
 func ftsQuery(q string) string {
 	terms := strings.Fields(q)

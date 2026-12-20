@@ -301,6 +301,8 @@ pub struct State {
     pub inbox_more_error: Option<String>,
     /// The last page was full: another page may exist.
     pub inbox_has_more: bool,
+    /// The inbox shows ideas shared with this account instead of its own.
+    pub shared_inbox: bool,
     /// The idea whose favourite toggle is in flight (one at a time).
     pub favorite_busy: Option<String>,
     pub favorite_seq: u64,
@@ -481,6 +483,7 @@ impl Default for State {
             inbox_more_busy: false,
             inbox_more_error: None,
             inbox_has_more: false,
+            shared_inbox: false,
             favorite_busy: None,
             favorite_seq: 0,
             favorite_error: None,
@@ -736,6 +739,7 @@ impl State {
         self.inbox_more_busy = false;
         self.inbox_more_error = None;
         self.inbox_has_more = false;
+        self.shared_inbox = false;
         self.detail = Load::Idle;
         self.board = Load::Idle;
         self.boards = Load::Idle;
@@ -832,6 +836,18 @@ impl State {
         self.inbox_more_error = None;
         let seq = Self::next(&mut self.inbox_seq);
         api::load_more_ideas(self, seq, offset);
+    }
+
+    /// Switches the inbox between the own ideas and the ones shared with this
+    /// account, then reloads. A running selection belongs to the own list.
+    pub fn show_shared_ideas(&mut self, shared: bool) {
+        if self.shared_inbox == shared {
+            return;
+        }
+        self.shared_inbox = shared;
+        self.selecting = false;
+        self.selected_ideas.clear();
+        self.load_ideas();
     }
 
     pub fn apply_ideas(&mut self, seq: u64, result: Result<Vec<Idea>, ApiError>) -> bool {
@@ -1029,7 +1045,7 @@ impl State {
 
     /// Flips the favourite of one inbox card right away and saves it.
     pub fn toggle_idea_favorite(&mut self, id: &str) {
-        if self.favorite_busy.is_some() {
+        if self.favorite_busy.is_some() || self.shared_inbox {
             return;
         }
         let favorite = {
@@ -1512,7 +1528,15 @@ impl State {
         self.leave_detail();
     }
 
+    /// A granted reader may look, but never edit: no autosave, no tag editor.
+    pub fn detail_read_only(&self) -> bool {
+        matches!(&self.detail, Load::Ready(detail) if !detail.is_owner())
+    }
+
     pub fn detail_dirty(&self) -> bool {
+        if self.detail_read_only() {
+            return false;
+        }
         self.detail.ready().is_some_and(|detail| {
             detail.idea.title != self.detail_title.text
                 || detail.idea.body != self.detail_body.text
@@ -1533,7 +1557,7 @@ impl State {
 
     /// Notes one edit of the detail editor: the debounce restarts.
     pub fn note_detail_edit(&mut self) {
-        if !matches!(self.route, Route::Idea(_)) {
+        if !matches!(self.route, Route::Idea(_)) || self.detail_read_only() {
             return;
         }
         self.autosave_deadline = None;
@@ -1545,7 +1569,10 @@ impl State {
     /// The per-frame autosave tick: arms the debounce once, then saves when it
     /// elapsed. At most one save request runs at a time.
     pub fn poll_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if !matches!(self.route, Route::Idea(_)) || self.detail.ready().is_none() {
+        if !matches!(self.route, Route::Idea(_))
+            || self.detail.ready().is_none()
+            || self.detail_read_only()
+        {
             return false;
         }
         if self.detail_busy {
@@ -1580,7 +1607,7 @@ impl State {
     }
 
     pub fn save_detail(&mut self) {
-        if self.detail_busy || !self.detail_dirty() {
+        if self.detail_busy || self.detail_read_only() || !self.detail_dirty() {
             return;
         }
         let Some(id) = self.current_idea_id().map(str::to_owned) else {
@@ -1674,7 +1701,7 @@ impl State {
 
     /// Flips the archive flag and saves it right away.
     pub fn toggle_archive(&mut self) {
-        if self.detail_busy {
+        if self.detail_busy || self.detail_read_only() {
             return;
         }
         self.detail_archived = !self.detail_archived;
@@ -1692,7 +1719,7 @@ impl State {
     }
 
     pub fn save_tags(&mut self) {
-        if self.detail_tags_busy {
+        if self.detail_tags_busy || self.detail_read_only() {
             return;
         }
         let Some(id) = self.current_idea_id().map(str::to_owned) else {
