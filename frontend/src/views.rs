@@ -711,19 +711,38 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(prompts);
     }
     if link_visible {
+        // The placeholder disappears with the first character: the source
+        // field keeps a visible caption so its meaning stays.
         card = card.child(
-            field(
-                &state.draft_url,
-                "capture-url",
-                "Quelle (optional)",
-                "https://…",
-                true,
-                t,
-            )
-            .on_edit(|s: &mut State| &mut s.draft_url),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Quelle (optional)", t).key("capture-url-label"))
+                .child(
+                    field(
+                        &state.draft_url,
+                        "capture-url",
+                        "Quelle (optional)",
+                        "https://…",
+                        true,
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.draft_url),
+                ),
         );
     }
-    card = card.child(file_row).child(
+    card = card.child(file_row);
+    if state.picked_file.is_some() && !state.share_online {
+        card = card.child(
+            el().key("offline-file-note").w_full().child(
+                text("Dateien werden offline nicht gesichert.".to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+    }
+    card = card.child(
         row()
             .w_full()
             .gap(8.0)
@@ -733,7 +752,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                     if state.capture_busy {
                         "Wird gespeichert …"
                     } else if !state.share_online {
-                        "Offline – der Entwurf wird lokal gesichert."
+                        "Offline – Text und Quelle werden als Entwurf gesichert."
                     } else {
                         ""
                     }

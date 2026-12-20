@@ -9,7 +9,7 @@ use rune::rune_json::{self, Value};
 use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
-use crate::bridge::{MicStart, RecordedAudio};
+use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, INBOX_PAGE_SIZE, Idea,
     IdeaDetail, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route,
@@ -1867,6 +1867,56 @@ fn losing_the_connection_persists_the_draft() {
 }
 
 #[test]
+fn a_saved_draft_keeps_updating() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Erster Stand");
+    state.save_capture();
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Erster Stand")
+    );
+
+    state.draft_title = TextEdit::new("Zweiter Stand");
+    state.save_capture();
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Zweiter Stand")
+    );
+    assert_eq!(
+        state.draft_saved,
+        Some(("Zweiter Stand".to_owned(), String::new()))
+    );
+
+    // Autosave keeps writing instead of stopping at the stored draft.
+    state.draft_title = TextEdit::new("Dritter Stand");
+    assert!(state.autosave_draft());
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Dritter Stand")
+    );
+}
+
+#[test]
+fn offline_capture_names_the_file_limit() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Mit Datei");
+    state.picked_file = Some(PickedFile {
+        name: "notiz.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: 12.0,
+    });
+    state.save_capture();
+    let message = state.capture_error.clone().unwrap_or_default();
+    assert!(message.contains("Dateien werden offline nicht gesichert."));
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Mit Datei")
+    );
+}
+
+#[test]
 fn an_unrestored_draft_is_not_overwritten_by_typing() {
     let mut state = signed_in();
     let draft = OfflineDraft::new("user_1", "Alt", "", 1_000.0);
@@ -2428,6 +2478,23 @@ fn a_captured_link_opens_the_idea() {
 }
 
 #[test]
+fn a_capture_without_text_takes_a_working_title() {
+    let mut state = ready_state();
+    state.draft_url = TextEdit::new("https://example.test/seite");
+    let submission = state.start_capture().expect("URL capture");
+    assert_eq!(submission.title, "Link: example.test");
+
+    let mut state = ready_state();
+    state.picked_file = Some(PickedFile {
+        name: "notiz.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: 12.0,
+    });
+    let submission = state.start_capture().expect("file capture");
+    assert_eq!(submission.title, "notiz.txt");
+}
+
+#[test]
 fn ai_variants_are_requested_compared_and_applied() {
     let mut state = detail_state();
     state.request_ai("variants");
@@ -2652,6 +2719,36 @@ fn capture_collapses_when_ideas_are_listed() {
     // so the click is sent the way the user experiences it: as one click.
     rt.click("capture-link");
     assert!(rt.find("capture-url").is_some());
+}
+
+#[test]
+fn the_source_field_keeps_a_visible_caption() {
+    let mut state = ready_state();
+    state.capture_open = true;
+    state.link_open = true;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("capture-url").is_some());
+    assert!(rt.find("capture-url-label").is_some());
+}
+
+#[test]
+fn an_offline_capture_with_a_file_shows_the_limit() {
+    let mut state = ready_state();
+    state.share_online = false;
+    state.picked_file = Some(PickedFile {
+        name: "notiz.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: 12.0,
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("offline-file-note").is_some());
+
+    rt.state.share_online = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("offline-file-note").is_none());
 }
 
 #[test]

@@ -454,7 +454,7 @@ mod web {
         };
         let submission = CaptureSubmission {
             title: if headline.is_empty() {
-                "Geteilte Idee".to_owned()
+                crate::shares::share_title(&entry.share.url, entry.share.file_count)
             } else {
                 headline.to_owned()
             },
