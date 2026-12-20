@@ -7,8 +7,10 @@ Siehe auch: [Architektur](architecture.md) · [README](../README.md) · [CHANGEL
 
 > **Stand:** `compose.yaml` (Projektname `ideas`, Dienste `app` und `test`, Volume
 > `ideas-data`), Dockerfile und `.env.example` sind im Baum. Der v0.1.0-Umfang ist noch nicht
-> vollständig; Details führt der Milestone. Dienst- und Volume-Namen unten entsprechen der
-> aktuellen Compose-Datei und werden mit ihr gepflegt (I17).
+> vollständig; Details führt der Milestone. Offen sind vor allem einzelne Bedienoberflächen
+> (#46–#48), die Abnahme mit einem echten Authentik-IdP, das Share-Target auf einem
+> Android-Gerät, der GPU-Renderpfad und der UI-Review. Dienst- und Volume-Namen unten
+> entsprechen der aktuellen Compose-Datei und werden mit ihr gepflegt (I17).
 
 ## Voraussetzungen
 
@@ -204,7 +206,8 @@ Container lauscht der Server immer auf `:8080`.
 | Body-Limit des Proxys | Caddy | mindestens Upload-Limit plus Multipart-Overhead |
 | Lese-/Schreib-Timeouts | Caddy | großzügig für große Bilder und PDF; lange Arbeit läuft als Job |
 
-Es gibt in v0.1.0 kein Rate-Limiting in der App; der Proxy kann es übernehmen. Hintergrundarbeit
+Es gibt in v0.1.0 kein allgemeines Rate-Limiting in der App; nur Passwortversuche auf Gastseiten
+sind begrenzt (HTTP 429). Der Proxy kann weiteres Rate-Limiting übernehmen. Hintergrundarbeit
 (Links, Transkription, KI, PDF) läuft als Job und soll Anfragen kurz halten.
 
 ## Monitoring und Healthcheck
@@ -249,7 +252,7 @@ Es gibt in v0.1.0 kein Rate-Limiting in der App; der Proxy kann es übernehmen. 
 
 ## Bekannte Plattformgrenzen
 
-- **GPU im Browser:** Die App braucht WebGPU, mit WebGL2 als zweitem Pfad. Ohne beides gibt es keine vollständige Bedienung, sondern eine erklärende Ansicht.
+- **GPU im Browser:** Die vollständige Grafikdarstellung braucht WebGPU oder WebGL2. Ohne GPU zeichnet Rune die ersten Frames über den CPU-Pfad oder zeigt eine deutsche Erklärung; der echte GPU-Pfad ist nicht in der Browser-Suite abgedeckt (I15).
 - **Android-Share-Target:** Funktioniert nur mit installierter PWA auf Android; iOS bietet kein vergleichbares Teilen-Ziel.
 - **Kein Background Sync als Garantie:** Offline erfasste Inhalte werden beim nächsten Öffnen synchronisiert; lokale Entwürfe haben Ablauf und Löschoption.
 - **PDF und Screenshot sind endgültig:** Ein einmal heruntergeladenes PDF oder ein Screenshot lässt sich nach Widerruf nicht zurückholen. Widerruf wirkt nur auf künftige Abrufe über den Dienst.

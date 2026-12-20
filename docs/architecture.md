@@ -55,17 +55,17 @@ Rune kommt aus `anomalyco/rune`, gepinnt auf den vollständigen SHA
 `594fa750d1bba3fdd0071c08f6d51f43c3ac8901` (Dev-Zweig). Der Dev-Zweig wird nie umgeschrieben;
 Upgrades erfolgen bewusst durch einen neuen Pin samt Lockfile- und Toolchain-Anpassung. Ein
 beweglicher Branch wäre kein reproduzierbarer Build. *Status: Pin in `Cargo.toml` und in der
-Web-Shell dokumentiert; Rune-Inbox im Baum.*
+Web-Shell dokumentiert; Rune-App im Baum.*
 
 **E2 · Go als modularer Dienst, kein Microservice-Split.**
 Ein Prozess mit klar getrennten Paketen ist für einen Einzelplatz-Server einfacher zu betreiben,
-zu sichern und zu debuggen. *Status: Grundgerüst im Baum.*
+zu sichern und zu debuggen. *Status: Dienst mit getrennten Paketen im Baum.*
 
 **E3 · SQLite mit WAL, FTS5, Fremdschlüsseln und Migrationen.**
 WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
 die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
 transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
-(`store.Open`, `migrations/0001_init.sql` bis `migrations/0004_asset_identity.sql`).*
+(`store.Open`, `migrations/0001_init.sql` bis `migrations/0005_yellow_approval.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
 Der Webserver kann nur ausdrücklich erzeugte, bereinigte Ableitungen ausliefern. Originale,
@@ -81,8 +81,9 @@ zweite Compose-Datei. *Status: `compose.yaml` mit `app`- und `test`-Service im B
 Beim Veröffentlichen wird eine serverseitige Kopie der ausgewählten Texte und bereinigten
 Bildvarianten erzeugt. Spätere Entwurfsänderungen berühren den Stand nicht; Widerruf, Ablauf und
 Passwort gelten sofort. Eine nachträgliche Rot-Markierung eines Assets blockiert alle betroffenen
-Stände. *Status: im Baum (`publication/service.go`, Gastseiten `/p/`, PDF); Rot wird bei jeder
-Gastseite, jedem Medium und jedem PDF erneut geprüft.*
+Stände. *Status: im Baum (`publication/service.go`, Gastseiten `/p/`, PDF); die
+Eigentümer-Vorschau zeigt dieselbe Seite wie die spätere Gastseite, ohne etwas zu speichern; Rot
+wird bei jeder Gastseite, jedem Medium und jedem PDF erneut geprüft.*
 
 **E7 · Hintergrundarbeit sind Zeilen mit Lease.**
 Jobs sind persistent, idempotent (Dedupe-Schlüssel), haben ein Zeitlimit und begrenzte
@@ -95,13 +96,13 @@ IDs. Interne Leserechte sind explizite, personengebundene Zeilen in `idea_grants
 Eigentumsübertragung. Ein privater Personenvermerk (`person_links`) erzeugt nie Zugriff.
 *Status: durchgesetzt in den Endpunkten (`store.GetIdeaReadable`, eigentümergebundene
 Abfragen); Leser sehen eine schreibgeschützte Ansicht ohne Freigaben, Personenvermerke,
-Kommentare und Quellen.*
+Kommentare und Quellen. Die Verwaltungsoberfläche für Leserechte ist noch offen (#48).*
 
 **E9 · OIDC mit expliziter Allowlist.**
 Authorization Code mit PKCE, State und Nonce, validiertem Issuer und Audience; serverseitige
 Sessions, CSRF-Schutz, Logout, sichere Cookies. Ein gültiger Login eines nicht gelisteten
-Kontos erzeugt weder Session noch Datenzugriff. *Status: im Baum (`auth`), Ende-zu-Ende mit
-Authentik offen (I04).*
+Kontos erzeugt weder Session noch Datenzugriff. *Status: im Baum (`auth`); die Abnahme mit einem
+echten Authentik-IdP steht aus.*
 
 **E10 · Testmodus nur auf Loopback.**
 `IDEAS_TEST_MODE=1` erlaubt Test-Identitäten ohne SSO, aber nur für Loopback-Adressen;
@@ -184,21 +185,21 @@ Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschriebe
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
 `PRAGMA integrity_check`) nachgewiesen.
 
-## API-Oberfläche (Zielbild)
+## API-Oberfläche
 
-Der Router wird mit I02 angelegt. Die exakten Pfade werden dann hier nachgeführt. Bereits im
-Baum erkennbar sind:
+Der Router ist im Baum (`backend/internal/api/api.go`); die folgende Übersicht ist der Stand der
+registrierten Pfade:
 
 | Gruppe | Inhalt | Zugang |
 | --- | --- | --- |
 | Anmeldung | Login-Start, `/auth/callback`, Logout, Test-Login | Browser; Test-Login nur Loopback im Testmodus |
 | Ideen | Anlegen, Lesen, Ändern, Löschen, Status, Archiv, Tags, Favoriten, Suche | angemeldetes Konto, eigentümergebunden |
-| Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen | Eigentümer; Leser nur freigegebene Felder |
+| Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen, Gelb-Freigabe | Eigentümer; Leser nur freigegebene Felder |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
-| Interne Freigabe | Leserechte vergeben und widerrufen (`/p/`) | Eigentümer |
-| Veröffentlichung | Vorschau, veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
+| Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`) | Eigentümer |
+| Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
 | Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal, konto-gebunden und dedupliziert; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) mit Eigentümer-Kennung |
@@ -227,26 +228,30 @@ Vorhanden:
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger
   Build.
-- `tests/e2e` – Playwright-Suite (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF).
+- `tests/e2e` – Playwright-Suite (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF,
+  No-GPU-Pfad); `tests/screenshots` – Playwright-Harness für den UI-Review.
 - Repository-Grundlage – `AGENTS.md`, `ratchet.config.jsonc`, `ratchet.baseline.json`,
   `scripts/check.sh`, CI-Workflow.
 
-In Arbeit bzw. noch nicht vollständig: Browser-Abnahme der PWA (E2E in CI), Diktat-Bedienung im
-Frontend sowie Moodboard-Vorlagen. Backup und Restore des Daten-Volumes sind
-dagegen im Betrieb dokumentiert und im Test nachgewiesen. Der Milestone v0.1.0 führt den
-Detailstand.
+In Arbeit bzw. noch nicht vollständig: Linkimport-Bedienung mit Kandidatenauswahl (#46),
+erweiterte Bildnotiz-Bearbeitung und Diktat-Zuordnung (#47), Gelb-Freigabe- und
+Leserechtsverwaltung in der Oberfläche (#48), die Abnahme mit einem echten Authentik-IdP, das
+Share-Target auf einem Android-Gerät, der GPU-Renderpfad, der UI-Review (der Screenshot-Harness
+liegt unter `tests/screenshots`) sowie Messungen zu Speicher und Laufzeit (I16). Backup und
+Restore des Daten-Volumes sind dagegen im Betrieb dokumentiert und im Test nachgewiesen. Der
+Milestone v0.1.0 führt den Detailstand.
 
 ## Offene Risiken
 
 | Risiko | Wirkung | Umgang |
 | --- | --- | --- |
 | Rune ist eine Vorabversion vom Dev-Zweig | API-Änderungen beim Upgrade | Fester SHA-Pin, bewusste Upgrades, Lockfiles, CI-Build |
-| Kein WebGPU im Browser | Nur WebGL2-Pfad oder erklärende Ansicht | Dual-Build; ohne beide Pfade klare Fehlerseite statt weißer Seite (I02/I15) |
+| Kein WebGPU im Browser | Nur WebGL2-Pfad oder CPU-Boot für erste Frames | Dual-Build (WebGPU + WebGL2); ohne GPU eine deutsche Erklärung statt einer weißen Seite. Der echte GPU-Pfad ist in der Browser-Suite nicht abgedeckt (I15) |
 | Transkriptionsmodell wird nicht mitgeliefert | Diktat ohne Modell nicht nutzbar | Klare Fehlermeldung, dokumentierte Modellbereitstellung (I09) |
 | Speicherziel unter 100 MiB im Leerlauf | Ressourcenverbrauch auf dem Server | Erst in I16 gemessen; bei Überschreitung Ursache dokumentieren statt beschönigen |
 | SQLite ist ein Einzelinstanz-System | Kein horizontales Skalieren | Ein Container, ein Volume; Backup statt Parallelbetrieb |
 | SSRF beim Linkimport | Zugriff auf interne Netze | Öffentliche Ziele, DNS- und Verbindungsprüfung, jede Weiterleitung erneut prüfen (I08) |
-| Race zwischen Freigabeprüfung und Veröffentlichung | Gesperrtes Bild könnte im Snapshot landen | Snapshot-Erzeugung und Sperrprüfung serverseitig serialisieren (I13) |
+| Race zwischen Freigabeprüfung und Veröffentlichung | Gesperrtes Bild könnte im Snapshot landen | Die Snapshot-Erzeugung prüft Rot in derselben Transaktion erneut; `TestPublishRaceRedMark` deckt den Rot-Fall ab (I13) |
 | Leere Allowlist im Produktivbetrieb | Niemand kann sich anmelden | Bewusster sicherer Default: Code lässt niemanden zu, `.env.example` verlangt mindestens einen Eintrag |
 | Ressourcen- und Zeitlimits | Große Bilder, PDF, Transkription | Grenzen in Konfiguration und Jobs; Messungen in I16 |
 
