@@ -700,6 +700,25 @@ func TestGrantAccessMatrix(t *testing.T) {
 		resp.Body.Close()
 	}
 
+	// The "Mit mir geteilt" list shows the idea to the active reader only.
+	shared := decode(t, a.jsonRequest(granted, http.MethodGet, "/api/ideas/shared", nil))
+	if ideas := shared["ideas"].([]any); len(ideas) != 1 || ideas[0].(map[string]any)["id"] != ideaID {
+		t.Fatalf("granted shared list = %+v", shared)
+	}
+	for _, tc := range []struct {
+		name string
+		user *testUser
+	}{
+		{"owner", owner},
+		{"revoked", revoked},
+		{"unrelated", unrelated},
+	} {
+		list := decode(t, a.jsonRequest(tc.user, http.MethodGet, "/api/ideas/shared", nil))
+		if ideas := list["ideas"].([]any); len(ideas) != 0 {
+			t.Fatalf("%s shared list = %+v", tc.name, ideas)
+		}
+	}
+
 	// Idea detail: owner sees everything, the active reader a minimal
 	// read-only view, revoked and unrelated accounts nothing.
 	for _, tc := range []struct {

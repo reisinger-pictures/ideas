@@ -539,6 +539,67 @@ func TestGrantRevokeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestListSharedIdeasFollowsActiveGrants(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "owner@example.test")
+	other := testUser(t, st, "other@example.test")
+	reader := testUser(t, st, "reader@example.test")
+	stranger := testUser(t, st, "stranger@example.test")
+
+	first, err := st.CreateIdea(ctx, owner.ID, "Erste", "", "")
+	if err != nil {
+		t.Fatalf("first idea: %v", err)
+	}
+	second, err := st.CreateIdea(ctx, other.ID, "Zweite", "", "")
+	if err != nil {
+		t.Fatalf("second idea: %v", err)
+	}
+	if err := st.SetTags(ctx, owner.ID, first.ID, []string{"meer"}); err != nil {
+		t.Fatalf("tag: %v", err)
+	}
+
+	// Without a grant the list stays empty, also for the owners themselves.
+	for _, user := range []UserRecord{reader, owner} {
+		ideas, err := st.ListSharedIdeas(ctx, user.ID)
+		if err != nil || len(ideas) != 0 {
+			t.Fatalf("shared ideas of %s = %+v err=%v", user.Email, ideas, err)
+		}
+	}
+
+	if err := st.Grant(ctx, owner.ID, first.ID, reader.ID); err != nil {
+		t.Fatalf("grant first: %v", err)
+	}
+	if err := st.Grant(ctx, other.ID, second.ID, reader.ID); err != nil {
+		t.Fatalf("grant second: %v", err)
+	}
+	ideas, err := st.ListSharedIdeas(ctx, reader.ID)
+	if err != nil || len(ideas) != 2 {
+		t.Fatalf("shared ideas = %+v err=%v", ideas, err)
+	}
+	// Newest change first; the tags arrive with the list entry.
+	if ideas[0].ID != second.ID || ideas[1].ID != first.ID {
+		t.Fatalf("shared order = %v, %v", ideas[0].ID, ideas[1].ID)
+	}
+	if got := ideas[1].Tags; len(got) != 1 || got[0] != "meer" {
+		t.Fatalf("shared tags = %v", got)
+	}
+	if ideas[1].OwnerID != owner.ID {
+		t.Fatalf("shared owner = %q", ideas[1].OwnerID)
+	}
+
+	if err := st.RevokeGrant(ctx, owner.ID, first.ID, reader.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	ideas, err = st.ListSharedIdeas(ctx, reader.ID)
+	if err != nil || len(ideas) != 1 || ideas[0].ID != second.ID {
+		t.Fatalf("after revoke = %+v err=%v", ideas, err)
+	}
+	if ideas, err := st.ListSharedIdeas(ctx, stranger.ID); err != nil || len(ideas) != 0 {
+		t.Fatalf("stranger shared ideas = %+v err=%v", ideas, err)
+	}
+}
+
 func TestReaderSharedAssetsHideRedAndYellow(t *testing.T) {
 	ctx := context.Background()
 	st := openTest(t)

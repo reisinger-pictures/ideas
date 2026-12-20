@@ -336,6 +336,39 @@ fn status_filter_starts_a_new_list_request() {
 }
 
 #[test]
+fn shared_inbox_shows_granted_ideas_without_owner_controls() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Eigene")]);
+    state.show_shared_ideas(true);
+    assert!(state.shared_inbox);
+    assert!(state.inbox.is_loading());
+    let seq = state.inbox_seq;
+    assert!(state.apply_ideas(seq, Ok(vec![idea("idea_2", "Geteilt")])));
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("scope-shared").is_some());
+    assert!(rt.find("scope-own").is_some());
+    assert!(rt.find("idea-card-idea_2").is_some());
+    // No capture form, favourite or selection for ideas one may only read.
+    assert!(rt.find("capture-title").is_none());
+    assert!(rt.find("idea-favorite-idea_2").is_none());
+    assert!(rt.find("select-mode").is_none());
+
+    // The empty shared list has its own quiet text, not the capture prompts.
+    rt.state.inbox = Load::Ready(Vec::new());
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("shared-empty").is_some());
+    assert!(rt.find("empty").is_none());
+
+    // Back to the own list (the filter of that list was kept).
+    rt.state.show_shared_ideas(false);
+    assert!(!rt.state.shared_inbox);
+    assert!(rt.state.inbox.is_loading());
+}
+
+#[test]
 fn empty_and_failed_lists_have_their_own_states() {
     let mut state = ready_state();
     state.inbox = Load::Ready(Vec::new());
@@ -379,6 +412,71 @@ fn detail_state() -> State {
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
+}
+
+/// The detail as a granted reader sees it: no owner-only data.
+fn reader_detail_state() -> State {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.role = "reader".to_owned();
+        detail.grants.clear();
+        detail.sources.clear();
+        detail.comments.clear();
+        detail.ai_results.clear();
+    }
+    state
+}
+
+#[test]
+fn reader_detail_renders_text_instead_of_editors() {
+    let mut rt = runtime(reader_detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("detail-title-readonly").is_some());
+    assert!(rt.find("detail-body-readonly").is_some());
+    assert!(rt.find("detail-status-readonly").is_some());
+    assert!(rt.find("reader-note").is_some());
+    // The preview of a shared image stays reachable.
+    assert!(rt.find("asset-open-asset_1").is_some());
+    for absent in [
+        "detail-title",
+        "detail-body",
+        "detail-tags",
+        "favorite",
+        "status-toggle",
+        "detail-save",
+        "detail-archive",
+        "detail-delete",
+        "grant-email",
+        "comment-asset_1-take",
+    ] {
+        assert!(
+            rt.find(absent).is_none(),
+            "{absent} must not render for a reader"
+        );
+    }
+}
+
+#[test]
+fn reader_detail_never_saves() {
+    let mut state = reader_detail_state();
+    state.detail_title.replace_text("Vom Leser geändert");
+    state.detail_tags.replace_text("neu");
+    state.note_detail_edit();
+    assert!(!state.detail_dirty());
+    assert_eq!(state.save_state, SaveState::Idle);
+
+    let mut tx = Tx::default();
+    assert!(!state.poll_autosave(10.0, &mut tx));
+    assert!(state.autosave_deadline.is_none());
+    let seq = state.save_seq;
+    state.save_detail();
+    assert_eq!(state.save_seq, seq);
+    assert!(!state.detail_busy);
+
+    let tag_seq = state.detail_tags_seq;
+    state.save_tags();
+    assert_eq!(state.detail_tags_seq, tag_seq);
+    assert!(!state.detail_tags_busy);
 }
 
 #[test]

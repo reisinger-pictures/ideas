@@ -65,6 +65,18 @@ func (s *Server) listIdeas(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ideas": ideas})
 }
 
+// listSharedIdeas serves the "Mit mir geteilt" inbox: ideas the signed-in
+// account may read through an active grant, without owner-only fields.
+func (s *Server) listSharedIdeas(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	ideas, err := s.store.ListSharedIdeas(r.Context(), user.ID)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ideas": ideas})
+}
+
 type createIdeaRequest struct {
 	Title     string `json:"title"`
 	Body      string `json:"body"`

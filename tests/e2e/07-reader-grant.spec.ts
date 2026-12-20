@@ -13,6 +13,7 @@ import {
   uploadAsset,
 } from './support/api';
 import { ensureFixtures, fixtures } from './support/fixtures';
+import { gotoApp, ideaCard } from './support/ui';
 
 // A grant is read access for one account. The owner-side grant management
 // has no mirrored control yet, so the grant itself is created and withdrawn
@@ -26,6 +27,7 @@ test.describe.serial('Lesezugriff über eine Freigabe', () => {
     const reader = uniqueUser('grant-reader');
     const ownerContext = await browser.newContext();
     const readerContext = await browser.newContext();
+    const readerPage = await readerContext.newPage();
     try {
       await testLogin(ownerContext.request, owner);
       await testLogin(readerContext.request, reader);
@@ -58,6 +60,40 @@ test.describe.serial('Lesezugriff über eine Freigabe', () => {
         ),
         'the owner sees the active grant',
       ).toBe(true);
+
+      await test.step('Leser findet die Idee im UI und kann sie nur lesen', async () => {
+        await gotoApp(readerPage);
+
+        // The entry lives in the inbox, not behind a direct link.
+        await readerPage.getByRole('button', { name: 'Mit mir geteilt', exact: true }).click();
+        await ideaCard(readerPage, 'Geteilte Idee').click();
+
+        await expect(readerPage.getByText('Geteilte Idee – nur lesbar').first()).toBeVisible({
+          timeout: 20_000,
+        });
+        await expect(readerPage.getByText('Geteilte Idee', { exact: true }).first()).toBeVisible();
+        // Read-only: the detail offers nothing to type into. Rune keeps an
+        // inert IME mirror textarea in the DOM, so every textbox must be inert.
+        for (const box of await readerPage.getByRole('textbox').all()) {
+          await expect(box, 'no editable field in the reader detail').toHaveAttribute('inert', '');
+        }
+        for (const name of [
+          'Speichern',
+          'Status ändern',
+          'Tags speichern',
+          'Archivieren',
+          'Löschen',
+          'Ins Moodboard',
+          'Aufnehmen',
+        ]) {
+          await expect(
+            readerPage.getByRole('button', { name, exact: true }),
+            `${name} must not be offered to a reader`,
+          ).toHaveCount(0);
+        }
+
+        await readerPage.getByRole('button', { name: 'Zurück', exact: true }).click();
+      });
 
       await test.step('Leser sieht die Idee nur lesend', async () => {
         const detail = await readerContext.request.get(routes.idea(ideaId));
@@ -93,6 +129,18 @@ test.describe.serial('Lesezugriff über eine Freigabe', () => {
 
       await test.step('Widerruf schließt auch den direkten Medienlink', async () => {
         await revokeIdeaGrant(ownerContext.request, ideaId, grant.user_id);
+        // The shared list reloads on the next visit and no longer shows it.
+        // The chip row moves when the view switches, so wait for each view to
+        // settle before the next click: a click on stale coordinates misses.
+        await readerPage.getByRole('button', { name: '‹ Meine Ideen', exact: true }).click();
+        await expect(
+          readerPage.getByText('Was möchtest du einmal fotografieren?').first(),
+        ).toBeVisible({ timeout: 20_000 });
+        await readerPage.getByRole('button', { name: 'Mit mir geteilt', exact: true }).click();
+        await expect(readerPage.getByText('Nur lesbar.').first()).toBeVisible({ timeout: 20_000 });
+        await expect(readerPage.getByText('Noch nichts mit dir geteilt.').first()).toBeVisible({
+          timeout: 20_000,
+        });
         expectDenied(
           await readerContext.request.get(routes.idea(ideaId)),
           'idea after the revocation',

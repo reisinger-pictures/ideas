@@ -41,7 +41,8 @@ Code und Tests englisch.
   ohne stillen Cloud-Fallback; revisionsgebundene Jobs über `POST /api/ideas/{id}/ai` und
   `GET /api/jobs/{id}`.
 - Leserechte: Vergabe, Auflistung und Widerruf über `GET/POST /api/ideas/{id}/grants` und
-  `DELETE …/grants/{userID}`; Leser sehen eine schreibgeschützte Ansicht ohne Freigaben,
+  `DELETE …/grants/{userID}`; freigegebene Ideen finden Leser unter „Mit mir geteilt“
+  (`GET /api/ideas/shared`) und sehen dort eine schreibgeschützte Ansicht ohne Freigaben,
   Personenvermerke, Kommentare oder Quellen.
 - Eigentümer-Vorschau vor dem Veröffentlichen: dieselbe Gastseite und ein PDF-Download unter
   `/api/boards/{id}/publication-preview(.pdf)`, ohne Publication oder Share-Link anzulegen
