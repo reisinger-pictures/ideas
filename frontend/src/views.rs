@@ -7,7 +7,7 @@ use crate::models::{
     Asset, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS, Session,
     status_label,
 };
-use crate::state::{CommentDraft, DictationPhase, State};
+use crate::state::{CommentDraft, DictationPhase, SaveState, State};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -451,7 +451,8 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(move |s: &mut State| s.set_status_filter(status.clone())),
         );
     }
-    chips = chips.child(
+    let mut archive_row = row().w_full().gap(6.0).scroll(ScrollSpec::default());
+    archive_row = archive_row.child(
         chip(
             "filter-archived",
             "Archiviert",
@@ -461,11 +462,52 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         )
         .on_press(|s: &mut State| s.toggle_archived_filter()),
     );
+    archive_row = archive_row.child(
+        chip(
+            "filter-favorite",
+            "★ Favoriten",
+            state.filter.favorite,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.toggle_favorite_filter()),
+    );
+    if state.filter.is_active() {
+        archive_row = archive_row.child(
+            chip("filter-reset", "Zurücksetzen", false, t, dark)
+                .on_press(|s: &mut State| s.reset_filters()),
+        );
+    }
+
+    let tags = state.inbox_tags();
+    let has_tags = !tags.is_empty();
+    let mut tag_chips = row().w_full().gap(6.0).scroll(ScrollSpec::default());
+    if has_tags {
+        tag_chips = tag_chips.child(
+            chip(
+                "filter-tag-all",
+                "Alle Tags",
+                state.filter.tag.is_none(),
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.set_tag_filter(None)),
+        );
+        for tag in tags {
+            let active = state.filter.tag.as_deref() == Some(tag.as_str());
+            let filter = tag.clone();
+            tag_chips = tag_chips.child(
+                chip(&format!("filter-tag-{tag}"), &tag, active, t, dark)
+                    .on_press(move |s: &mut State| s.set_tag_filter(Some(filter.clone()))),
+            );
+        }
+    }
+
     let search = field(
         &state.search,
         "search",
         "Suchen",
-        "Titel oder Text",
+        "Titel, Notizen, Kommentare, Transkripte",
         true,
         t,
     )
@@ -475,7 +517,11 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         action("search-go", "Suchen", true, false, t, dark)
             .on_press(|s: &mut State| s.submit_search()),
     );
-    col().w_full().gap(8.0).child(chips).child(search_row)
+    let mut bar = col().w_full().gap(8.0).child(chips).child(archive_row);
+    if has_tags {
+        bar = bar.child(tag_chips);
+    }
+    bar.child(search_row)
 }
 
 fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
@@ -494,6 +540,13 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 action("retry-ideas", "Erneut laden", true, false, t, dark)
                     .on_press(|s: &mut State| s.load_ideas()),
             ),
+            t,
+            dark,
+        ),
+        Load::Ready(ideas) if ideas.is_empty() && state.filter.is_active() => centered_card(
+            "empty",
+            "Keine Treffer",
+            Some("Passe Suche oder Filter an."),
             t,
             dark,
         ),
@@ -569,6 +622,17 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 .fill(t.control_track),
         );
     }
+    if idea.tags.len() > 3 {
+        tags = tags.child(
+            text(format!("+{}", idea.tags.len() - 3))
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(t.control_track),
+        );
+    }
     content = content.child(tags);
 
     // Photo card: the first visible image of the idea, loaded through the
@@ -589,7 +653,12 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     row()
         .key(format!("idea-{id}"))
         .role("button")
-        .label(format!("{}: {}", idea.title, status_label(&idea.status)))
+        .label(format!(
+            "{}: {}{}",
+            idea.title,
+            status_label(&idea.status),
+            if idea.archived { ", archiviert" } else { "" }
+        ))
         .w_full()
         .gap(10.0)
         .padding(14.0)
@@ -670,7 +739,8 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 true,
                 t,
             )
-            .on_edit(|s: &mut State| &mut s.detail_title),
+            .on_edit(|s: &mut State| &mut s.detail_title)
+            .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
         )
         .child(
             field(
@@ -683,7 +753,8 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             )
             .min_h(110.0)
             .max_h(260.0)
-            .on_edit(|s: &mut State| &mut s.detail_body),
+            .on_edit(|s: &mut State| &mut s.detail_body)
+            .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
         );
 
     let mut status_row = row().w_full().gap(6.0).flex_wrap();
@@ -694,6 +765,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             chip(&format!("status-{value}"), label, active, t, dark).on_press(
                 move |s: &mut State| {
                     s.detail_status = status.clone();
+                    s.note_detail_edit();
                 },
             ),
         );
@@ -710,9 +782,13 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             t,
             dark,
         )
-        .on_press(|s: &mut State| s.detail_favorite = !s.detail_favorite),
+        .on_press(|s: &mut State| {
+            s.detail_favorite = !s.detail_favorite;
+            s.note_detail_edit();
+        }),
     );
     card = card.child(status_row);
+    card = card.child(tags_editor(state, detail, owner, t, dark));
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
     if owner {
@@ -731,6 +807,21 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                     dark,
                 )
                 .on_press(|s: &mut State| s.save_detail()),
+            )
+            .child(
+                action(
+                    "detail-archive",
+                    if state.detail_archived {
+                        "Wiederherstellen"
+                    } else {
+                        "Archivieren"
+                    },
+                    !state.detail_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.toggle_archive()),
             )
             .child(
                 action(
@@ -765,7 +856,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .color(t.text_secondary),
         );
     }
-    card = card.child(actions);
+    card = card.child(actions).child(save_indicator(state, t, dark));
     if let Some(error) = &state.detail_error {
         card = card.child(
             text(error.clone())
@@ -781,6 +872,156 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         );
     }
     card
+}
+
+/// Tags of the idea, plus the assignment field for its owner.
+fn tags_editor(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    owner: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let mut chips = row().gap(6.0).flex_wrap();
+    if detail.idea.tags.is_empty() {
+        chips = chips.child(
+            text("Noch keine Tags.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for tag in &detail.idea.tags {
+        chips = chips.child(
+            text(tag.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(t.control_track),
+        );
+    }
+    if detail.idea.archived {
+        chips = chips.child(
+            text("Archiviert")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(t.control_track),
+        );
+    }
+
+    let mut card = col()
+        .w_full()
+        .gap(6.0)
+        .child(text("Tags").font(type_::LABEL).color(t.text_secondary))
+        .child(chips);
+    if owner {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    field(
+                        &state.detail_tags,
+                        "detail-tags",
+                        "Tags",
+                        "Durch Kommas getrennt",
+                        true,
+                        t,
+                    )
+                    .grow(1.0)
+                    .on_edit(|s: &mut State| &mut s.detail_tags),
+                )
+                .child(
+                    action(
+                        "detail-tags-save",
+                        if state.detail_tags_busy {
+                            "Speichert …"
+                        } else {
+                            "Tags speichern"
+                        },
+                        state.detail_tags_dirty() && !state.detail_tags_busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.save_tags()),
+                ),
+        );
+    }
+    if state.detail_tags_saved {
+        card = card.child(
+            text("Tags gespeichert.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if let Some(error) = &state.detail_tags_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    card
+}
+
+/// The saving/saved/error line of the detail autosave.
+fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
+    let mut line = row()
+        .key("detail-save-state")
+        .role("status")
+        .w_full()
+        .gap(8.0)
+        .center_y();
+    let (label, color) = match &state.save_state {
+        SaveState::Idle => return line,
+        SaveState::Pending => ("Ungespeicherte Änderungen", t.text_secondary),
+        SaveState::Saving => ("Speichert …", t.text_secondary),
+        SaveState::Saved => ("Gespeichert.", t.text_secondary),
+        SaveState::Failed(_) => ("Speichern fehlgeschlagen.", tok::accent(2, dark)),
+    };
+    line = line.child(
+        text(label.to_owned())
+            .font(type_::LABEL)
+            .color(color)
+            .grow(1.0),
+    );
+    if let SaveState::Failed(message) = &state.save_state {
+        line = line
+            .child(
+                text(message.clone())
+                    .font(type_::LABEL)
+                    .color(tok::accent(2, dark)),
+            )
+            .child(
+                action(
+                    "detail-save-retry",
+                    "Erneut versuchen",
+                    !state.detail_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.save_detail()),
+            )
+            .child(
+                action(
+                    "detail-discard",
+                    "Verwerfen",
+                    !state.detail_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.discard_detail_edits()),
+            );
+    }
+    line
 }
 
 // --- dictation -------------------------------------------------------------
