@@ -15,7 +15,7 @@ use crate::models::{
     Me, PendingShare, Publication, Published, Route, Section, Session, Source, User,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
-use crate::state::{AiPhase, DictationPhase, LinkPhase, SaveState, State};
+use crate::state::{AiPhase, DictationPhase, DictationTarget, LinkPhase, SaveState, State};
 use crate::views::view;
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -290,6 +290,23 @@ fn detail_view_renders_assets_comments_and_sources() {
 }
 
 #[test]
+fn detail_view_shows_stored_ai_results_read_only() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.ai_results.push(AIResult {
+            id: "ai_1".to_owned(),
+            revision: 1,
+            kind: "summary".to_owned(),
+            content: r#"{"summary":"Zwei Bilder am Strand."}"#.to_owned(),
+            created_at: "2026-01-02T03:04:05Z".to_owned(),
+        });
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("ai-result-ai_1").is_some());
+}
+
+#[test]
 fn detail_edits_are_saved_and_deleted_through_the_state() {
     let mut rt = runtime(detail_state());
     rt.frame(0.0);
@@ -531,8 +548,13 @@ fn comment_editor_saves_through_the_state() {
         .comment_draft_mut("asset_1")
         .take
         .replace_text("Neue Sicht");
+    rt.state.note_comment_edit("asset_1");
+    assert!(rt.state.comment_dirty("asset_1"));
+
     rt.state.save_comment("asset_1");
-    assert!(rt.state.comment_busy.contains("asset_1"));
+    let draft = rt.state.comment_draft("asset_1").expect("draft");
+    assert!(draft.busy);
+    assert!(!draft.saved);
 
     let answer = AssetComment {
         raw: "Notiz".to_owned(),
@@ -541,9 +563,47 @@ fn comment_editor_saves_through_the_state() {
         avoid: "Vermeiden".to_owned(),
     };
     assert!(rt.state.apply_comment("asset_1", Ok(answer.clone())));
-    assert!(!rt.state.comment_busy.contains("asset_1"));
+    let draft = rt.state.comment_draft("asset_1").expect("draft");
+    assert!(!draft.busy);
+    assert!(draft.saved);
+    assert!(draft.error.is_none());
+    assert!(!rt.state.comment_dirty("asset_1"));
     let detail = rt.state.detail.ready().expect("detail");
     assert_eq!(detail.comments.get("asset_1"), Some(&answer));
+}
+
+#[test]
+fn a_failed_comment_save_keeps_the_draft_and_its_error() {
+    let mut state = detail_state();
+    state
+        .comment_draft_mut("asset_1")
+        .raw
+        .replace_text("Neue Notiz");
+    state.note_comment_edit("asset_1");
+    state.save_comment("asset_1");
+    assert!(state.apply_comment("asset_1", Err(ApiError::Server)));
+
+    let draft = state.comment_draft("asset_1").expect("draft");
+    assert!(!draft.busy);
+    assert!(!draft.saved);
+    assert_eq!(
+        draft.error.as_deref(),
+        Some("Der Server konnte die Anfrage nicht verarbeiten. Bitte später erneut versuchen.")
+    );
+    assert_eq!(draft.raw.text, "Neue Notiz");
+    assert!(state.comment_dirty("asset_1"));
+
+    // Editing clears the error and a retry sends the kept draft again.
+    state.note_comment_edit("asset_1");
+    assert!(
+        state
+            .comment_draft("asset_1")
+            .expect("draft")
+            .error
+            .is_none()
+    );
+    state.save_comment("asset_1");
+    assert!(state.comment_draft("asset_1").expect("draft").busy);
 }
 
 #[test]
@@ -1211,15 +1271,39 @@ fn failed_transcription_offers_retry_and_delete() {
 }
 
 #[test]
-fn accepting_a_transcript_prefills_raw_and_keeps_it() {
+fn dictation_targets_the_idea_note_by_default_and_switches_to_an_asset() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Der Strand war leer.".to_owned());
+    assert_eq!(state.dictation_target, DictationTarget::Idea);
+    assert_eq!(state.dictation_target_label(), "Idee-Notiz");
+    assert!(state.can_accept_dictation());
+
+    state.select_dictation_target(DictationTarget::Asset("asset_1".to_owned()));
+    assert_eq!(state.dictation_target_label(), "Bild „strand.jpg“");
+    assert_eq!(state.dictation_target_asset(), Some("asset_1"));
+    assert!(state.can_accept_dictation());
+
+    // A target that vanished from the detail cannot be accepted.
+    state.select_dictation_target(DictationTarget::Asset("asset_gone".to_owned()));
+    assert!(!state.can_accept_dictation());
+    state.accept_dictation();
+    assert!(!state.dictation_accepted);
+    assert!(state.dictation_error.is_some());
+}
+
+#[test]
+fn accepting_a_transcript_appends_to_the_selected_asset_note() {
     let mut state = detail_state();
     state.dictation = DictationPhase::Ready;
     state.dictation_transcript = Some("Der Strand war leer.".to_owned());
     state.dictation_asset_id = Some("asset_audio".to_owned());
+    state.select_dictation_target(DictationTarget::Asset("asset_1".to_owned()));
     state.accept_dictation();
 
     let draft = state.comment_draft("asset_1").expect("draft");
-    assert_eq!(draft.raw.text, "Der Strand war leer.");
+    assert_eq!(draft.raw.text, "Notiz\nDer Strand war leer.");
+    assert!(!draft.saved);
     assert_eq!(
         state.dictation_transcript.as_deref(),
         Some("Der Strand war leer.")
@@ -1231,6 +1315,37 @@ fn accepting_a_transcript_prefills_raw_and_keeps_it() {
     assert!(state.apply_dictation_deleted(seq, Ok(())));
     assert!(state.dictation_asset_id.is_none());
     assert_eq!(state.dictation, DictationPhase::Ready);
+    // The note target is not the deleted audio asset, so it stays selected.
+    assert_eq!(state.dictation_target_asset(), Some("asset_1"));
+}
+
+#[test]
+fn accepting_a_transcript_without_a_selection_appends_to_the_idea_note() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Der Strand war leer.".to_owned());
+    state.accept_dictation();
+
+    assert_eq!(state.detail_body.text, "Eine Notiz\nDer Strand war leer.");
+    assert_eq!(state.save_state, SaveState::Pending);
+    assert!(state.dictation_accepted);
+    // No audio asset: the finished transcript stays for further use.
+    assert_eq!(state.dictation, DictationPhase::Ready);
+}
+
+#[test]
+fn deleting_the_audio_resets_a_target_on_it() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Text".to_owned());
+    state.dictation_asset_id = Some("asset_audio".to_owned());
+    state.select_dictation_target(DictationTarget::Asset("asset_audio".to_owned()));
+    state.delete_dictation_audio();
+    assert_eq!(state.dictation, DictationPhase::Deleting);
+
+    let seq = state.dictation_seq;
+    assert!(state.apply_dictation_deleted(seq, Ok(())));
+    assert_eq!(state.dictation_target, DictationTarget::Idea);
 }
 
 #[test]

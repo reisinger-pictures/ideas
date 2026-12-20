@@ -58,8 +58,12 @@ pub struct CommentDraft {
     pub take: TextEdit,
     pub change: TextEdit,
     pub avoid: TextEdit,
+    /// A save request for this asset runs.
     pub busy: bool,
+    /// The last save succeeded and the fields still match the stored comment.
     pub saved: bool,
+    /// The last save failed for this asset; the draft is kept.
+    pub error: Option<String>,
 }
 
 impl CommentDraft {
@@ -71,6 +75,7 @@ impl CommentDraft {
             avoid: TextEdit::new(comment.avoid.clone()),
             busy: false,
             saved: false,
+            error: None,
         }
     }
 
@@ -118,6 +123,16 @@ pub enum SaveState {
     Saved,
     /// The last save failed; the draft is kept and can be retried.
     Failed(String),
+}
+
+/// Where an accepted transcript is copied to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DictationTarget {
+    /// The idea's own note (`detail_body`).
+    #[default]
+    Idea,
+    /// The raw note of one asset.
+    Asset(String),
 }
 
 /// The dictation flow of the idea detail.
@@ -276,8 +291,9 @@ pub struct State {
     /// The tags sent with the running request, applied to the detail on success.
     pub detail_tags_submitted: Vec<String>,
     pub comment_drafts: Vec<(String, CommentDraft)>,
-    pub comment_busy: HashSet<String>,
     pub dictation: DictationPhase,
+    /// Field that receives the next accepted transcript.
+    pub dictation_target: DictationTarget,
     pub dictation_audio: Option<RecordedAudio>,
     pub dictation_asset_id: Option<String>,
     pub dictation_transcript: Option<String>,
@@ -387,8 +403,8 @@ impl Default for State {
             detail_tags_seq: 0,
             detail_tags_submitted: Vec::new(),
             comment_drafts: Vec::new(),
-            comment_busy: HashSet::new(),
             dictation: DictationPhase::Idle,
+            dictation_target: DictationTarget::default(),
             dictation_audio: None,
             dictation_asset_id: None,
             dictation_transcript: None,
@@ -832,6 +848,7 @@ impl State {
         self.save_seq = Self::next(&mut self.save_seq);
         self.detail_tags_busy = false;
         self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        self.dictation_target = DictationTarget::Idea;
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -869,6 +886,15 @@ impl State {
                         (asset.id.clone(), CommentDraft::from_comment(&comment))
                     })
                     .collect();
+                // A reloaded detail may no longer contain the selected target.
+                if let DictationTarget::Asset(id) = &self.dictation_target
+                    && !detail
+                        .assets
+                        .iter()
+                        .any(|asset| &asset.id == id && asset.kind != "audio")
+                {
+                    self.dictation_target = DictationTarget::Idea;
+                }
                 self.detail = Load::Ready(detail);
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -1164,18 +1190,50 @@ impl State {
         &mut self.comment_drafts[last].1
     }
 
-    pub fn save_comment(&mut self, asset_id: &str) {
-        if self.comment_busy.contains(asset_id) {
-            return;
+    /// The draft differs from the stored comment of the asset.
+    pub fn comment_dirty(&self, asset_id: &str) -> bool {
+        let Some(draft) = self.comment_draft(asset_id) else {
+            return false;
+        };
+        let stored = self
+            .detail
+            .ready()
+            .and_then(|detail| detail.comments.get(asset_id))
+            .cloned()
+            .unwrap_or_default();
+        draft.to_comment() != stored
+    }
+
+    /// Notes one edit of an asset comment: the saved mark no longer holds.
+    pub fn note_comment_edit(&mut self, asset_id: &str) {
+        if let Some((_, draft)) = self
+            .comment_drafts
+            .iter_mut()
+            .find(|(id, _)| id == asset_id)
+        {
+            draft.saved = false;
+            draft.error = None;
         }
+    }
+
+    pub fn save_comment(&mut self, asset_id: &str) {
         let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
             return;
         };
-        let Some(draft) = self.comment_draft(asset_id) else {
+        let Some((_, draft)) = self
+            .comment_drafts
+            .iter_mut()
+            .find(|(id, _)| id == asset_id)
+        else {
             return;
         };
+        if draft.busy {
+            return;
+        }
         let comment = draft.to_comment();
-        self.comment_busy.insert(asset_id.to_owned());
+        draft.busy = true;
+        draft.saved = false;
+        draft.error = None;
         api::save_comment(self, &idea_id, asset_id, comment);
     }
 
@@ -1184,23 +1242,44 @@ impl State {
         asset_id: &str,
         result: Result<AssetComment, ApiError>,
     ) -> bool {
-        self.comment_busy.remove(asset_id);
-        match result {
+        let message = match result {
             Ok(comment) => {
-                if let Some(draft) = self
+                if let Some((_, draft)) = self
                     .comment_drafts
                     .iter_mut()
                     .find(|(id, _)| id == asset_id)
-                    .map(|(_, draft)| draft)
                 {
-                    draft.saved = true;
+                    draft.busy = false;
+                    draft.error = None;
+                    // The fields may have changed while the request ran.
+                    draft.saved = draft.to_comment() == comment;
                 }
                 if let Load::Ready(detail) = &mut self.detail {
                     detail.comments.insert(asset_id.to_owned(), comment);
                 }
+                return true;
             }
-            Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.detail_error = Some(err.message()),
+            Err(ApiError::Unauthorized) => {
+                if let Some((_, draft)) = self
+                    .comment_drafts
+                    .iter_mut()
+                    .find(|(id, _)| id == asset_id)
+                {
+                    draft.busy = false;
+                }
+                self.logged_out();
+                return true;
+            }
+            Err(err) => err.message(),
+        };
+        if let Some((_, draft)) = self
+            .comment_drafts
+            .iter_mut()
+            .find(|(id, _)| id == asset_id)
+        {
+            draft.busy = false;
+            draft.saved = false;
+            draft.error = Some(message);
         }
         true
     }
@@ -1392,37 +1471,76 @@ impl State {
         true
     }
 
-    /// The asset whose raw comment receives the transcript: the first picture,
-    /// else the first non-audio file.
-    pub fn dictation_note_target(&self) -> Option<String> {
-        let detail = self.detail.ready()?;
-        detail
-            .assets
-            .iter()
-            .find(|asset| asset.kind == "image")
-            .or_else(|| {
-                detail.assets.iter().find(|asset| {
-                    asset.kind != "audio"
-                        && Some(asset.id.as_str()) != self.dictation_asset_id.as_deref()
-                })
-            })
-            .map(|asset| asset.id.clone())
+    /// The asset that receives the transcript, when the target is a file.
+    pub fn dictation_target_asset(&self) -> Option<&str> {
+        match &self.dictation_target {
+            DictationTarget::Idea => None,
+            DictationTarget::Asset(id) => Some(id),
+        }
     }
 
-    /// Copies the transcript into the raw comment field; the transcript stays.
-    pub fn accept_dictation(&mut self) {
+    /// German label of the current target, for the dictation card.
+    pub fn dictation_target_label(&self) -> String {
+        match &self.dictation_target {
+            DictationTarget::Idea => "Idee-Notiz".to_owned(),
+            DictationTarget::Asset(id) => self
+                .detail
+                .ready()
+                .and_then(|detail| detail.assets.iter().find(|asset| &asset.id == id))
+                .map(|asset| format!("{} „{}“", asset.kind_label(), asset.display_name()))
+                .unwrap_or_else(|| "Idee-Notiz".to_owned()),
+        }
+    }
+
+    /// Points the next accepted transcript at the idea note or one asset.
+    pub fn select_dictation_target(&mut self, target: DictationTarget) {
+        self.dictation_target = target;
+    }
+
+    /// Whether the ready transcript can be copied to the selected target.
+    pub fn can_accept_dictation(&self) -> bool {
         if self.dictation != DictationPhase::Ready || self.dictation_accepted {
+            return false;
+        }
+        match &self.dictation_target {
+            DictationTarget::Idea => self.detail.ready().is_some(),
+            DictationTarget::Asset(id) => self.detail.ready().is_some_and(|detail| {
+                detail
+                    .assets
+                    .iter()
+                    .any(|asset| &asset.id == id && asset.kind != "audio")
+            }),
+        }
+    }
+
+    /// Appends the transcript to the selected note; the transcript stays.
+    pub fn accept_dictation(&mut self) {
+        if !self.can_accept_dictation() {
+            if self.dictation == DictationPhase::Ready && !self.dictation_accepted {
+                self.dictation_error = Some(
+                    "Das gewählte Ziel gibt es nicht mehr. Bitte wähle eine andere Notiz."
+                        .to_owned(),
+                );
+            }
             return;
         }
         let Some(transcript) = self.dictation_transcript.clone() else {
             return;
         };
-        let Some(target) = self.dictation_note_target() else {
-            self.dictation_error =
-                Some("Es gibt keine Datei, der die Notiz zugeordnet werden kann.".to_owned());
-            return;
-        };
-        self.comment_draft_mut(&target).raw.replace_text(transcript);
+        match self.dictation_target.clone() {
+            DictationTarget::Idea => {
+                let merged = merge_note(&self.detail_body.text, &transcript);
+                self.detail_body.replace_text(merged);
+                self.note_detail_edit();
+            }
+            DictationTarget::Asset(id) => {
+                let draft = self.comment_draft_mut(&id);
+                let merged = merge_note(&draft.raw.text, &transcript);
+                draft.raw.replace_text(merged);
+                draft.saved = false;
+                draft.error = None;
+            }
+        }
         self.dictation_accepted = true;
         if self.dictation_asset_id.is_some() {
             self.dictation = DictationPhase::Deleting;
@@ -1457,6 +1575,9 @@ impl State {
                         detail.assets.retain(|asset| asset.id != id);
                     }
                     self.comment_drafts.retain(|(asset_id, _)| asset_id != &id);
+                    if self.dictation_target_asset() == Some(id.as_str()) {
+                        self.dictation_target = DictationTarget::Idea;
+                    }
                 }
                 self.dictation = if self.dictation_transcript.is_some() {
                     DictationPhase::Ready
@@ -2709,5 +2830,18 @@ impl State {
     /// The status chip label of an idea.
     pub fn status_chip(&self, idea: &Idea) -> String {
         status_label(&idea.status).to_owned()
+    }
+}
+
+/// Appends a transcript to an existing note without dropping its original text.
+fn merge_note(existing: &str, addition: &str) -> String {
+    let existing = existing.trim_end();
+    let addition = addition.trim();
+    if existing.is_empty() {
+        addition.to_owned()
+    } else if addition.is_empty() {
+        existing.to_owned()
+    } else {
+        format!("{existing}\n{addition}")
     }
 }
