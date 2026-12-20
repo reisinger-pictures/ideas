@@ -481,6 +481,7 @@ mod web {
             body: state.detail_body.text.clone(),
             status: state.detail_status.clone(),
             favorite: state.detail_favorite,
+            archived: state.detail_archived,
         };
         let Ok(body) = to_json(&patch.to_value()) else {
             return;
