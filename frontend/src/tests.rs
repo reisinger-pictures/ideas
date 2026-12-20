@@ -11,7 +11,7 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    AIResult, Asset, AssetComment, Block, Board, Idea, IdeaDetail, Load, Me, PendingShare,
+    AIResult, Asset, AssetComment, Block, Board, Grant, Idea, IdeaDetail, Load, Me, PendingShare,
     Publication, Published, Route, Section, Session, Source, User,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
@@ -257,6 +257,7 @@ fn detail_state() -> State {
             },
         )]),
         ai_results: Vec::new(),
+        grants: Vec::new(),
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
@@ -527,6 +528,158 @@ fn comment_editor_saves_through_the_state() {
     assert!(!rt.state.comment_busy.contains("asset_1"));
     let detail = rt.state.detail.ready().expect("detail");
     assert_eq!(detail.comments.get("asset_1"), Some(&answer));
+}
+
+#[test]
+fn yellow_approval_is_confirmed_through_the_state() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].yellow = true;
+    }
+
+    state.approve_yellow("asset_1");
+    assert_eq!(state.yellow_busy.as_deref(), Some("asset_1"));
+    let seq = state.yellow_seq;
+
+    // A second press while the request runs is ignored.
+    state.approve_yellow("asset_1");
+    assert_eq!(state.yellow_seq, seq);
+
+    // A failure clears the busy flag, keeps the asset unapproved and shows why.
+    assert!(state.apply_yellow_approval(seq, "asset_1", Err(ApiError::Network)));
+    assert!(state.yellow_busy.is_none());
+    assert!(state.yellow_error.is_some());
+    assert!(!state.detail.ready().expect("detail").assets[0].yellow_approved);
+
+    // The retry succeeds and refreshes the asset from the answer.
+    state.approve_yellow("asset_1");
+    let seq = state.yellow_seq;
+    let mut approved = asset("asset_1");
+    approved.yellow = true;
+    approved.yellow_approved = true;
+    assert!(state.apply_yellow_approval(seq, "asset_1", Ok(approved)));
+    assert!(state.yellow_busy.is_none());
+    assert!(state.yellow_error.is_none());
+    assert!(state.detail.ready().expect("detail").assets[0].yellow_approved);
+
+    // An approved asset sends nothing more; a late answer is dropped.
+    state.approve_yellow("asset_1");
+    assert!(state.yellow_busy.is_none());
+    assert!(!state.apply_yellow_approval(seq - 1, "asset_1", Err(ApiError::Network)));
+}
+
+#[test]
+fn a_red_asset_never_offers_the_approval() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].red = true;
+        detail.assets[0].yellow = true;
+    }
+    state.approve_yellow("asset_1");
+    assert!(state.yellow_busy.is_none());
+    assert_eq!(state.yellow_seq, 0);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-approve-asset_1").is_none());
+}
+
+#[test]
+fn yellow_asset_shows_the_owner_control() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].yellow = true;
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-approve-asset_1").is_some());
+    rt.state.approve_yellow("asset_1");
+    assert_eq!(rt.state.yellow_busy.as_deref(), Some("asset_1"));
+}
+
+#[test]
+fn grants_are_added_listed_and_revoked() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("grant-email").is_some());
+    assert!(rt.find("grant-add").is_some());
+
+    // An empty input is refused without a request.
+    let seq = rt.state.grant_seq;
+    rt.state.add_grant();
+    assert!(rt.state.grant_error.is_some());
+    assert_eq!(rt.state.grant_seq, seq);
+    assert!(!rt.state.grant_busy);
+
+    rt.state.grant_email.replace_text(" Leser@Example.Test ");
+    rt.state.add_grant();
+    assert!(rt.state.grant_busy);
+    let seq = rt.state.grant_seq;
+    let created = Grant {
+        user_id: "user_2".to_owned(),
+        email: "leser@example.test".to_owned(),
+        ..Grant::default()
+    };
+    assert!(rt.state.apply_grant_created(seq, Ok(created)));
+    assert!(!rt.state.grant_busy);
+    assert!(rt.state.grant_email.text.is_empty());
+    let detail = rt.state.detail.ready().expect("detail");
+    assert_eq!(detail.grants.len(), 1);
+    assert!(detail.grants[0].is_active());
+    assert_eq!(detail.grants[0].email, "leser@example.test");
+
+    // A failed revoke keeps the grant active and shows the error.
+    rt.state.revoke_grant("user_2");
+    assert_eq!(rt.state.grant_revoke_busy.as_deref(), Some("user_2"));
+    let seq = rt.state.grant_revoke_seq;
+    assert!(
+        rt.state
+            .apply_grant_revoked(seq, "user_2", Err(ApiError::Network))
+    );
+    assert!(rt.state.grant_revoke_busy.is_none());
+    assert!(rt.state.grant_revoke_error.is_some());
+    assert!(rt.state.detail.ready().expect("detail").grants[0].is_active());
+
+    // The retry revokes it; the row stays as an audit entry.
+    rt.state.revoke_grant("user_2");
+    let seq = rt.state.grant_revoke_seq;
+    assert!(rt.state.apply_grant_revoked(seq, "user_2", Ok(())));
+    assert!(!rt.state.detail.ready().expect("detail").grants[0].is_active());
+
+    // An unknown email keeps a clear German message.
+    rt.state.grant_email.replace_text("fremd@example.test");
+    rt.state.add_grant();
+    let seq = rt.state.grant_seq;
+    assert!(rt.state.apply_grant_created(
+        seq,
+        Err(ApiError::Client {
+            code: "unknown_user".to_owned(),
+            message: "no account with this email".to_owned(),
+        })
+    ));
+    assert_eq!(
+        rt.state.grant_error.as_deref(),
+        Some("Zu dieser E-Mail-Adresse gibt es kein Konto.")
+    );
+}
+
+#[test]
+fn a_missing_idea_reports_a_german_grant_error() {
+    let mut state = detail_state();
+    state.grant_email.replace_text("leser@example.test");
+    state.add_grant();
+    let seq = state.grant_seq;
+    assert!(state.apply_grant_created(
+        seq,
+        Err(ApiError::Client {
+            code: "not_found".to_owned(),
+            message: "not found".to_owned(),
+        })
+    ));
+    assert_eq!(
+        state.grant_error.as_deref(),
+        Some("Die Idee wurde nicht gefunden.")
+    );
 }
 
 #[test]

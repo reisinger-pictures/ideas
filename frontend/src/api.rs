@@ -50,6 +50,8 @@ impl ApiError {
                     "Diktat ist auf diesem Server nicht eingerichtet.".to_owned()
                 }
                 "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
+                "not_yellow" => "Nur ein gelb markiertes Bild braucht eine Freigabe.".to_owned(),
+                "unknown_user" => "Zu dieser E-Mail-Adresse gibt es kein Konto.".to_owned(),
                 "too_large" => "Die Datei ist zu groß.".to_owned(),
                 "unsupported" => "Dieser Dateityp wird nicht unterstützt.".to_owned(),
                 _ if message.is_empty() => "Die Anfrage wurde abgelehnt.".to_owned(),
@@ -205,8 +207,8 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AIResult, Asset, AssetComment, Board, BoardContent, FromJson, Idea, IdeaDetail, Job, Me,
-        MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
+        AIResult, Asset, AssetComment, Board, BoardContent, FromJson, Grant, Idea, IdeaDetail, Job,
+        Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -578,6 +580,69 @@ mod web {
                     Err(err) => Err(err),
                 };
             handle.update_if(move |s, _| s.apply_comment(&asset_id, result));
+        });
+    }
+
+    pub fn approve_yellow(state: &mut State, asset_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.yellow_seq;
+        let asset_id = asset_id.to_owned();
+        let answer_id = asset_id.clone();
+        let path = format!("/api/assets/{asset_id}/yellow-approval");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Asset, ApiError> =
+                match send("POST", &path, Some(&csrf), None, None).await {
+                    Ok(raw) => parse::<AssetEnvelope>(&raw).map(|answer| answer.asset),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_yellow_approval(seq, &answer_id, result));
+        });
+    }
+
+    pub fn create_grant(state: &mut State, idea_id: &str, email: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.grant_seq;
+        let body = object([entry("email", Value::String(email.to_owned()))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/ideas/{idea_id}/grants");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Grant, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_grant_created(seq, result));
+        });
+    }
+
+    pub fn revoke_grant(state: &mut State, idea_id: &str, user_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.grant_revoke_seq;
+        let user_id = user_id.to_owned();
+        let answer_id = user_id.clone();
+        let path = format!("/api/ideas/{idea_id}/grants/{user_id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_grant_revoked(seq, &answer_id, result));
         });
     }
 
@@ -1036,10 +1101,10 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
-    delete_idea, forget_asset, forget_share, load_board, load_boards, load_idea, load_ideas,
-    load_me, publish_board, request_ai, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_tags, start_dictation,
+    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
+    delete_dictation_asset, delete_idea, forget_asset, forget_share, load_board, load_boards,
+    load_idea, load_ideas, load_me, publish_board, request_ai, revoke_grant, revoke_publication,
+    save_board, save_capture, save_comment, save_idea, save_tags, start_dictation,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1054,6 +1119,9 @@ mod native {
     pub fn save_tags(_: &mut State, _: &str) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
+    pub fn approve_yellow(_: &mut State, _: &str) {}
+    pub fn create_grant(_: &mut State, _: &str, _: &str) {}
+    pub fn revoke_grant(_: &mut State, _: &str, _: &str) {}
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
     pub fn create_board(_: &mut State, _: &str, _: &str) {}
@@ -1072,10 +1140,10 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
-    delete_idea, forget_asset, forget_share, load_board, load_boards, load_idea, load_ideas,
-    load_me, publish_board, request_ai, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_tags, start_dictation,
+    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
+    delete_dictation_asset, delete_idea, forget_asset, forget_share, load_board, load_boards,
+    load_idea, load_ideas, load_me, publish_board, request_ai, revoke_grant, revoke_publication,
+    save_board, save_capture, save_comment, save_idea, save_tags, start_dictation,
 };
 
 #[cfg(test)]
@@ -1105,6 +1173,26 @@ mod tests {
             message: "unknown status".to_owned(),
         };
         assert_eq!(err.message(), "unknown status");
+    }
+
+    #[test]
+    fn media_and_grant_codes_get_german_texts() {
+        let unknown_user = ApiError::Client {
+            code: "unknown_user".to_owned(),
+            message: "no account with this email".to_owned(),
+        };
+        assert_eq!(
+            unknown_user.message(),
+            "Zu dieser E-Mail-Adresse gibt es kein Konto."
+        );
+        let not_yellow = ApiError::Client {
+            code: "not_yellow".to_owned(),
+            message: "only a yellow marked asset needs an approval".to_owned(),
+        };
+        assert_eq!(
+            not_yellow.message(),
+            "Nur ein gelb markiertes Bild braucht eine Freigabe."
+        );
     }
 
     #[test]
