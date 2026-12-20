@@ -107,7 +107,8 @@ fn header(state: &State, t: Theme) -> El {
         bar = bar.child(
             text(user.account().to_owned())
                 .font(type_::LABEL)
-                .color(t.text_secondary),
+                .color(t.text_secondary)
+                .wrap(),
         );
         bar = bar.child(
             el().key("logout")
@@ -171,7 +172,8 @@ fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool)
         .child(
             text("Etwas ist schiefgelaufen")
                 .font(type_::TITLE)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         )
         .child(
             text(message.to_owned())
@@ -271,7 +273,8 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
         .child(
             text("Melde dich an, um deine Fotoideen zu sehen und neue festzuhalten.")
                 .font(type_::LABEL)
-                .color(t.text_secondary),
+                .color(t.text_secondary)
+                .wrap(),
         )
         .child(
             el().key("login")
@@ -443,7 +446,8 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     card
@@ -649,7 +653,8 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     card
@@ -1028,14 +1033,16 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     if let Some(error) = &state.board_error {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     card
@@ -1131,7 +1138,8 @@ fn tags_editor(
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     card
@@ -1163,7 +1171,8 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
             .child(
                 text(message.clone())
                     .font(type_::LABEL)
-                    .color(tok::accent(2, dark)),
+                    .color(tok::accent(2, dark))
+                    .wrap(),
             )
             .child(
                 action(
@@ -1254,7 +1263,8 @@ fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
         card = card.child(row().w_full().gap(8.0).flex_wrap().child(
             action("link-retry", "Erneut versuchen", !busy, true, t, dark).on_press(
@@ -1316,7 +1326,8 @@ fn source_row(source: &Source, t: Theme) -> El {
     row.child(
         text(source.url.clone())
             .font(type_::LABEL)
-            .color(t.text_secondary),
+            .color(t.text_secondary)
+            .wrap(),
     )
     .child(
         text(status.to_owned())
@@ -1498,7 +1509,8 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
                 .child(
                     text(hint.clone())
                         .font(type_::LABEL)
-                        .color(t.text_secondary),
+                        .color(t.text_secondary)
+                        .wrap(),
                 ),
         );
     }
@@ -1573,7 +1585,8 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
 
@@ -1741,7 +1754,8 @@ fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bo
                 .child(
                     text(crate::state::AI_NOT_CONFIGURED.to_owned())
                         .font(type_::LABEL)
-                        .color(t.text_secondary),
+                        .color(t.text_secondary)
+                        .wrap(),
                 ),
         );
     }
@@ -1768,7 +1782,8 @@ fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bo
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     if state.ai.undo.is_some() {
@@ -1940,7 +1955,8 @@ fn assets_section(
         section = section.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     section
@@ -1992,7 +2008,8 @@ fn asset_card(
         info = info.child(
             text(mark.to_owned())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     head = head.child(info).child(
@@ -2269,14 +2286,16 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         add = add.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     if let Some(error) = &state.grant_revoke_error {
         add = add.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     section.child(add)
@@ -2359,7 +2378,8 @@ fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) ->
                         source.title.clone()
                     })
                     .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .color(t.text_secondary)
+                    .wrap(),
                 ),
         );
     }
@@ -2594,7 +2614,8 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     if state.board_sections.is_empty() {
@@ -3003,7 +3024,13 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         let url_open = published.url.clone();
         let pdf_url = format!("/api/publications/{}/pdf", published.publication.id);
         card = card
-            .child(text(url_text).font(type_::BODY).color(t.text).w_full())
+            .child(
+                text(url_text)
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .w_full()
+                    .wrap(),
+            )
             .child(
                 row()
                     .w_full()
@@ -3043,7 +3070,8 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     card
@@ -3128,7 +3156,8 @@ fn share_banner(state: &State, account: &str, t: Theme, dark: bool) -> El {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark)),
+                .color(tok::accent(2, dark))
+                .wrap(),
         );
     }
     card
