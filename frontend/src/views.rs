@@ -7,7 +7,7 @@ use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS,
     Session, status_label, template_label,
 };
-use crate::state::{CommentDraft, DictationPhase, SaveState, SectionDraft, State};
+use crate::state::{CommentDraft, DictationPhase, DictationTarget, SaveState, SectionDraft, State};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -871,6 +871,7 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             body = body.child(
                 content
                     .child(assets_section(state, detail, cx, t, dark))
+                    .child(ai_results_section(detail, t, dark))
                     .child(sources_section(detail, t, dark)),
             );
         }
@@ -1250,6 +1251,46 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
                 ),
         );
     }
+    if let Some(detail) = state.detail.ready() {
+        let mut targets = row().w_full().gap(6.0).flex_wrap();
+        targets = targets.child(
+            chip(
+                "dictation-target-idea",
+                "Idee-Notiz",
+                state.dictation_target == DictationTarget::Idea,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.select_dictation_target(DictationTarget::Idea)),
+        );
+        for asset in detail.assets.iter().filter(|asset| asset.kind != "audio") {
+            let id = asset.id.clone();
+            let active = state.dictation_target == DictationTarget::Asset(id.clone());
+            targets = targets.child(
+                chip(
+                    &format!("dictation-target-{id}"),
+                    asset.display_name(),
+                    active,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| {
+                    s.select_dictation_target(DictationTarget::Asset(id.clone()))
+                }),
+            );
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(format!("Ziel: {}", state.dictation_target_label()))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(targets),
+        );
+    }
     if let Some(error) = &state.dictation_error {
         card = card.child(
             text(error.clone())
@@ -1322,8 +1363,12 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         action(
                             "dictation-accept",
-                            "Übernehmen",
-                            state.dictation_note_target().is_some(),
+                            if state.dictation_target_asset().is_some() {
+                                "In Datei-Notiz übernehmen"
+                            } else {
+                                "In Idee-Notiz übernehmen"
+                            },
+                            state.can_accept_dictation(),
                             true,
                             t,
                             dark,
@@ -1459,19 +1504,27 @@ fn asset_card(
         let Some(draft) = state.comment_draft(&asset.id) else {
             return card;
         };
-        let busy = state.comment_busy.contains(&asset.id);
-        card = card.child(comment_editor(&asset.id, draft, busy, t, dark));
+        let dirty = state.comment_dirty(&asset.id);
+        card = card.child(comment_editor(&asset.id, draft, dirty, t, dark));
     }
     card
 }
 
-fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, dark: bool) -> El {
+fn comment_editor(asset_id: &str, draft: &CommentDraft, dirty: bool, t: Theme, dark: bool) -> El {
     let id = asset_id.to_owned();
     let mut fields = col().w_full().gap(6.0);
     for (name, label) in COMMENT_FIELDS {
         let edit = draft.field(name);
         let field_id = id.clone();
         let field_name = name.to_owned();
+        let note_id = id.clone();
+        if name == "take" {
+            fields = fields.child(
+                text("Vorgaben für die nächste Variante")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
         fields = fields.child(
             col()
                 .w_full()
@@ -1493,37 +1546,48 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, da
                     // The card is white; a white input would be invisible.
                     .fill(t.bg)
                     .min_h(36.0)
+                    // Same limits as the comment endpoint.
+                    .max_len(if name == "raw" { 2000 } else { 1000 })
                     .on_edit(move |s: &mut State| {
                         s.comment_draft_mut(&field_id).field_mut(&field_name)
+                    })
+                    .on_input_change(move |s: &mut State, _tx: &mut Tx| {
+                        s.note_comment_edit(&note_id)
                     }),
                 ),
         );
     }
+    let status = if draft.busy {
+        "Wird gespeichert …".to_owned()
+    } else if let Some(error) = &draft.error {
+        error.clone()
+    } else if draft.saved && !dirty {
+        "Gespeichert.".to_owned()
+    } else if dirty {
+        "Noch nicht gespeichert.".to_owned()
+    } else {
+        String::new()
+    };
     fields.child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                text(
-                    if busy {
-                        "Wird gespeichert …"
-                    } else if draft.saved {
-                        "Gespeichert."
+                text(status)
+                    .font(type_::LABEL)
+                    .color(if draft.error.is_some() && !draft.busy {
+                        tok::accent(2, dark)
                     } else {
-                        ""
-                    }
-                    .to_owned(),
-                )
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .grow(1.0),
+                        t.text_secondary
+                    })
+                    .grow(1.0),
             )
             .child(
                 action(
                     &format!("comment-save-{id}"),
-                    "Kommentar speichern",
-                    !busy,
+                    "Notizen speichern",
+                    !draft.busy && dirty,
                     false,
                     t,
                     dark,
@@ -1531,6 +1595,47 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, da
                 .on_press(move |s: &mut State| s.save_comment(&id)),
             ),
     )
+}
+
+fn ai_results_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
+    if detail.ai_results.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(text("KI-Ergebnisse").font(type_::TITLE).color(t.text))
+        .child(
+            text("Gespeicherte Ergebnisse der KI – nur lesbar.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    for result in &detail.ai_results {
+        let mut head = row().w_full().gap(6.0).center_y().child(
+            text(result.kind_label())
+                .font(type_::LABEL)
+                .color(t.text)
+                .grow(1.0),
+        );
+        if !result.date_label().is_empty() {
+            head = head.child(
+                text(result.date_label().to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        section = section.child(
+            el().key(format!("ai-result-{}", result.id))
+                .w_full()
+                .padding(10.0)
+                .radius(10.0)
+                .fill(t.card)
+                .child(head)
+                .child(text(result.display_text()).font(type_::BODY).color(t.text)),
+        );
+    }
+    section
 }
 
 fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {

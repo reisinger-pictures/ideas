@@ -204,6 +204,25 @@ impl Asset {
             None
         }
     }
+
+    /// Name for lists and dictation target labels.
+    pub fn display_name(&self) -> &str {
+        if self.original_name.is_empty() {
+            "Datei"
+        } else {
+            &self.original_name
+        }
+    }
+
+    /// German noun of the file kind.
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "image" => "Bild",
+            "audio" => "Audio",
+            "video" => "Video",
+            _ => "Datei",
+        }
+    }
 }
 
 impl FromJson for Asset {
@@ -301,6 +320,67 @@ impl FromJson for AIResult {
             content: string_field(value, "content"),
             created_at: string_field(value, "created_at"),
         })
+    }
+}
+
+impl AIResult {
+    /// German label of the result kind.
+    pub fn kind_label(&self) -> String {
+        match self.kind.as_str() {
+            "summary" => "Zusammenfassung".to_owned(),
+            "title" => "Titelvorschlag".to_owned(),
+            "tags" => "Schlagwörter".to_owned(),
+            "presentation" => "Präsentationstext".to_owned(),
+            "variants" => "Bildvarianten".to_owned(),
+            TRANSCRIPT_KIND => "Transkript".to_owned(),
+            "" => "KI-Ergebnis".to_owned(),
+            other => format!("KI-Ergebnis ({other})"),
+        }
+    }
+
+    /// The stored answer as readable text: JSON answers are unwrapped to their
+    /// strings, a transcript stays as it was dictated.
+    pub fn display_text(&self) -> String {
+        if self.kind == TRANSCRIPT_KIND {
+            return self.content.clone();
+        }
+        let Ok(value) = rune_json::parse_owned(&self.content) else {
+            return self.content.clone();
+        };
+        let mut parts = Vec::new();
+        collect_strings(&value, &mut parts);
+        if parts.is_empty() {
+            self.content.clone()
+        } else {
+            parts.join("\n")
+        }
+    }
+
+    /// Short day of the creation timestamp (`YYYY-MM-DD`), empty when unknown.
+    pub fn date_label(&self) -> &str {
+        self.created_at.get(..10).unwrap_or(&self.created_at)
+    }
+}
+
+/// Collects every string inside a JSON answer in document order.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Value::Object(entries) => {
+            for (_, item) in entries {
+                collect_strings(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -969,6 +1049,42 @@ mod tests {
         let raw = r#"{"idea":{},"ai_results":[{"id":"ai_1","kind":"transcript","content":"  "}]}"#;
         let detail: IdeaDetail = parse_json(raw).expect("detail");
         assert!(detail.transcript().is_none());
+    }
+
+    #[test]
+    fn ai_results_have_german_labels_and_readable_text() {
+        let summary = AIResult {
+            kind: "summary".to_owned(),
+            content: r#"{"summary":"Zwei Bilder am Strand."}"#.to_owned(),
+            created_at: "2026-01-02T03:04:05Z".to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(summary.kind_label(), "Zusammenfassung");
+        assert_eq!(summary.display_text(), "Zwei Bilder am Strand.");
+        assert_eq!(summary.date_label(), "2026-01-02");
+
+        let variants = AIResult {
+            kind: "variants".to_owned(),
+            content: r#"{"variants":["Meer","Hafen"]}"#.to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(variants.display_text(), "Meer\nHafen");
+
+        let transcript = AIResult {
+            kind: TRANSCRIPT_KIND.to_owned(),
+            content: "Hallo Welt.".to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(transcript.kind_label(), "Transkript");
+        assert_eq!(transcript.display_text(), "Hallo Welt.");
+
+        let unknown = AIResult {
+            kind: "caption".to_owned(),
+            content: "Alt".to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(unknown.kind_label(), "KI-Ergebnis (caption)");
+        assert_eq!(unknown.display_text(), "Alt");
     }
 
     fn moodboard_idea(id: &str, title: &str, status: &str, cover: &str) -> Idea {
