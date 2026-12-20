@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -162,6 +163,64 @@ func TestCreateIdeaIdempotent(t *testing.T) {
 	}
 	if _, err := st.GetIdea(ctx, "user_other", first.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign owner must not read the idea, got %v", err)
+	}
+}
+
+func TestListIdeasPaginatesAndKeepsImageOrder(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "pages@example.test")
+
+	ids := make([]string, 0, 3)
+	for index := range 3 {
+		created, err := st.CreateIdea(ctx, u.ID, fmt.Sprintf("Idee %d", index), "", "")
+		if err != nil {
+			t.Fatalf("create idea %d: %v", index, err)
+		}
+		// Distinct timestamps make the newest-first order deterministic.
+		stamp := fmt.Sprintf("2026-01-0%dT00:00:00Z", index+1)
+		if _, err := st.DB.Exec(`UPDATE ideas SET updated_at = ? WHERE id = ?`, stamp, created.ID); err != nil {
+			t.Fatalf("stamp idea %d: %v", index, err)
+		}
+		ids = append(ids, created.ID)
+	}
+
+	first, err := st.ListIdeas(ctx, ListFilter{OwnerID: u.ID, Limit: 2})
+	if err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	if len(first) != 2 || first[0].ID != ids[2] || first[1].ID != ids[1] {
+		t.Fatalf("first page = %+v", first)
+	}
+	second, err := st.ListIdeas(ctx, ListFilter{OwnerID: u.ID, Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatalf("second page: %v", err)
+	}
+	if len(second) != 1 || second[0].ID != ids[0] {
+		t.Fatalf("second page = %+v", second)
+	}
+
+	// Every visible image is listed in upload order; a red one is hidden.
+	for index, assetID := range []string{"asset_a", "asset_b", "asset_red"} {
+		asset := Asset{
+			ID: assetID, OwnerID: u.ID, IdeaID: ids[2], Kind: "image",
+			OriginalName: assetID + ".jpg", StoredName: assetID + ".jpg",
+			Mime: "image/jpeg", Sha256: "sha-" + assetID,
+			CreatedAt: fmt.Sprintf("2026-02-0%dT00:00:00Z", index+1),
+		}
+		if assetID == "asset_red" {
+			asset.Red = true
+		}
+		if _, _, err := st.CreateAsset(ctx, asset); err != nil {
+			t.Fatalf("create asset %s: %v", assetID, err)
+		}
+	}
+	images, err := st.IdeaImages(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("idea images: %v", err)
+	}
+	if got := images[ids[2]]; !slices.Equal(got, []string{"asset_a", "asset_b"}) {
+		t.Fatalf("image order = %v", got)
 	}
 }
 

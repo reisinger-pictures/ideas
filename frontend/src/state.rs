@@ -12,9 +12,10 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant, Idea,
-    IdeaDetail, IdeaFilter, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare,
-    Published, Route, Section, Session, Source, User, split_tags, status_label,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
+    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, LinkCandidate, LinkStatus, Load, Me,
+    MoodboardPlan, PendingShare, Published, Route, Section, Session, Source, User, split_tags,
+    status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -273,6 +274,11 @@ pub struct State {
     pub route: Route,
     pub inbox: Load<Vec<Idea>>,
     pub inbox_seq: u64,
+    /// An older page is loading; the shown ideas stay on screen.
+    pub inbox_more_busy: bool,
+    pub inbox_more_error: Option<String>,
+    /// The last page was full: another page may exist.
+    pub inbox_has_more: bool,
     /// The idea whose favourite toggle is in flight (one at a time).
     pub favorite_busy: Option<String>,
     pub favorite_seq: u64,
@@ -401,9 +407,13 @@ pub struct State {
     pub board_leave_after_save: bool,
     /// Section that receives blocks from the idea picker.
     pub board_target: usize,
+    /// Image block the next picked picture fills; `None` appends a block.
+    pub board_target_block: Option<usize>,
     /// Inbox selection mode for generating a moodboard.
     pub selecting: bool,
     pub selected_ideas: HashSet<String>,
+    /// Selected ideas as last seen, including ones the filter hides.
+    pub selected_snapshots: Vec<Idea>,
     pub moodboard_title: TextEdit,
     pub moodboard_busy: bool,
     pub moodboard_seq: u64,
@@ -448,6 +458,9 @@ impl Default for State {
             route: Route::Inbox,
             inbox: Load::Idle,
             inbox_seq: 0,
+            inbox_more_busy: false,
+            inbox_more_error: None,
+            inbox_has_more: false,
             favorite_busy: None,
             favorite_seq: 0,
             favorite_error: None,
@@ -546,8 +559,10 @@ impl Default for State {
             board_leave_prompt: false,
             board_leave_after_save: false,
             board_target: 0,
+            board_target_block: None,
             selecting: false,
             selected_ideas: HashSet::new(),
+            selected_snapshots: Vec::new(),
             moodboard_title: TextEdit::new(""),
             moodboard_busy: false,
             moodboard_seq: 0,
@@ -701,6 +716,9 @@ impl State {
         self.session = Session::LoggedOut;
         self.route = Route::Inbox;
         self.inbox = Load::Idle;
+        self.inbox_more_busy = false;
+        self.inbox_more_error = None;
+        self.inbox_has_more = false;
         self.detail = Load::Idle;
         self.board = Load::Idle;
         self.boards = Load::Idle;
@@ -730,6 +748,7 @@ impl State {
         self.save_seq = Self::next(&mut self.save_seq);
         self.selecting = false;
         self.selected_ideas.clear();
+        self.selected_snapshots.clear();
         self.moodboard_busy = false;
         self.reset_ai();
         self.reset_board_drafts();
@@ -775,18 +794,41 @@ impl State {
     pub fn load_ideas(&mut self) {
         let seq = Self::next(&mut self.inbox_seq);
         self.inbox = Load::Loading;
+        self.inbox_more_busy = false;
+        self.inbox_more_error = None;
+        self.inbox_has_more = false;
         api::load_ideas(self, seq);
+    }
+
+    /// Loads the next page without dropping the shown ideas.
+    pub fn load_more_ideas(&mut self) {
+        if !self.inbox_has_more || self.inbox_more_busy {
+            return;
+        }
+        let Some(ideas) = self.inbox.ready() else {
+            return;
+        };
+        let offset = ideas.len();
+        self.inbox_more_busy = true;
+        self.inbox_more_error = None;
+        let seq = Self::next(&mut self.inbox_seq);
+        api::load_more_ideas(self, seq, offset);
     }
 
     pub fn apply_ideas(&mut self, seq: u64, result: Result<Vec<Idea>, ApiError>) -> bool {
         if seq != self.inbox_seq {
             return false;
         }
+        self.inbox_more_busy = false;
         match result {
             Ok(ideas) => {
-                // The selection only ever points at ideas of the visible list.
-                self.selected_ideas
-                    .retain(|id| ideas.iter().any(|idea| &idea.id == id));
+                // The selection survives filter changes: every selected idea
+                // keeps a snapshot, even when the new list no longer shows it.
+                for idea in &ideas {
+                    if self.selected_ideas.contains(&idea.id) {
+                        self.remember_selected(idea.clone());
+                    }
+                }
                 // A highlight never outlives the card it marks (e.g. when a
                 // filter hides the freshly saved idea).
                 if let Some(id) = &self.highlighted_idea
@@ -795,6 +837,7 @@ impl State {
                     self.highlighted_idea = None;
                     self.highlight_deadline = None;
                 }
+                self.inbox_has_more = ideas.len() >= INBOX_PAGE_SIZE;
                 self.inbox = Load::Ready(ideas);
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -802,10 +845,68 @@ impl State {
                 // No card will show the highlight after a failed reload.
                 self.highlighted_idea = None;
                 self.highlight_deadline = None;
+                self.inbox_has_more = false;
                 self.inbox = Load::Failed(err.message());
             }
         }
         true
+    }
+
+    /// Appends one older page to the shown list.
+    pub fn apply_ideas_more(&mut self, seq: u64, result: Result<Vec<Idea>, ApiError>) -> bool {
+        if seq != self.inbox_seq {
+            return false;
+        }
+        self.inbox_more_busy = false;
+        match result {
+            Ok(mut page) => {
+                self.inbox_has_more = page.len() >= INBOX_PAGE_SIZE;
+                for idea in &page {
+                    if self.selected_ideas.contains(&idea.id) {
+                        self.remember_selected(idea.clone());
+                    }
+                }
+                if let Load::Ready(ideas) = &mut self.inbox {
+                    for idea in page.drain(..) {
+                        if !ideas.iter().any(|existing| existing.id == idea.id) {
+                            ideas.push(idea);
+                        }
+                    }
+                }
+                self.inbox_more_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.inbox_more_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Stores the latest shape of a selected idea, even if it is hidden.
+    fn remember_selected(&mut self, idea: Idea) {
+        if let Some(existing) = self
+            .selected_snapshots
+            .iter_mut()
+            .find(|existing| existing.id == idea.id)
+        {
+            *existing = idea;
+        } else {
+            self.selected_snapshots.push(idea);
+        }
+    }
+
+    /// Selected ideas the active filter currently hides.
+    pub fn selected_hidden_count(&self) -> usize {
+        let visible = self
+            .inbox
+            .ready()
+            .map(|ideas| {
+                ideas
+                    .iter()
+                    .filter(|idea| self.selected_ideas.contains(&idea.id))
+                    .count()
+            })
+            .unwrap_or(0);
+        self.selected_ideas.len().saturating_sub(visible)
     }
 
     pub fn set_status_filter(&mut self, status: Option<String>) {
@@ -1482,11 +1583,21 @@ impl State {
         self.detail_busy = false;
         match result {
             Ok(idea) => {
-                let visibility_changed = self
+                // The inbox card carries title, status and flags: refresh it
+                // right away instead of leaving the old shape behind.
+                let listed = self
                     .inbox
                     .ready()
-                    .and_then(|ideas| ideas.iter().find(|cached| cached.id == idea.id))
-                    .is_some_and(|cached| cached.archived != idea.archived);
+                    .is_some_and(|ideas| ideas.iter().any(|cached| cached.id == idea.id));
+                let matches = self.idea_matches_filter(&idea);
+                if (listed && !matches)
+                    || (!listed && self.filter.is_active())
+                    || !self.filter.q.trim().is_empty()
+                {
+                    self.load_ideas();
+                } else {
+                    self.refresh_inbox_idea(&idea);
+                }
                 if let Load::Ready(detail) = &mut self.detail {
                     detail.idea = idea;
                 }
@@ -1495,9 +1606,6 @@ impl State {
                 } else {
                     SaveState::Saved
                 };
-                if visibility_changed {
-                    self.load_ideas();
-                }
                 self.maybe_delete_accepted_dictation_audio();
                 self.maybe_leave_detail_after_save();
             }
@@ -1509,6 +1617,40 @@ impl State {
             }
         }
         true
+    }
+
+    /// Whether a saved idea still belongs to the active inbox filter.
+    fn idea_matches_filter(&self, idea: &Idea) -> bool {
+        let filter = &self.filter;
+        if filter.archived != idea.archived {
+            return false;
+        }
+        if let Some(status) = &filter.status
+            && idea.status != *status
+        {
+            return false;
+        }
+        if filter.favorite && !idea.favorite {
+            return false;
+        }
+        if let Some(tag) = &filter.tag
+            && !idea.tags.contains(tag)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Updates the shown inbox card and the selection snapshot of one idea.
+    fn refresh_inbox_idea(&mut self, idea: &Idea) {
+        if let Load::Ready(ideas) = &mut self.inbox
+            && let Some(cached) = ideas.iter_mut().find(|cached| cached.id == idea.id)
+        {
+            *cached = idea.clone();
+        }
+        if self.selected_ideas.contains(&idea.id) {
+            self.remember_selected(idea.clone());
+        }
     }
 
     /// Flips the archive flag and saves it right away.
@@ -1566,7 +1708,24 @@ impl State {
                     self.remember_tag(tag);
                 }
                 self.detail_tags_saved = unchanged;
-                self.load_ideas();
+                // The card carries the tags too: refresh it in place so the
+                // loaded pages survive. A tag or search filter may change
+                // membership, so those reload.
+                let refreshed = self.detail.ready().cloned();
+                if let Some(detail) = refreshed {
+                    if let Load::Ready(ideas) = &mut self.inbox
+                        && let Some(cached) =
+                            ideas.iter_mut().find(|cached| cached.id == detail.idea.id)
+                    {
+                        cached.tags = submitted;
+                    }
+                    if self.selected_ideas.contains(&detail.idea.id) {
+                        self.remember_selected(detail.idea);
+                    }
+                }
+                if self.filter.tag.is_some() || !self.filter.q.trim().is_empty() {
+                    self.load_ideas();
+                }
                 self.maybe_leave_detail_after_save();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -1599,6 +1758,10 @@ impl State {
         self.detail_busy = false;
         match result {
             Ok(()) => {
+                if let Some(id) = self.current_idea_id().map(str::to_owned) {
+                    self.selected_ideas.remove(&id);
+                    self.selected_snapshots.retain(|idea| idea.id != id);
+                }
                 self.leave_after_save = false;
                 self.create_board_after_save = false;
                 self.save_state = SaveState::Idle;
@@ -2905,6 +3068,7 @@ impl State {
         if self.board_target >= self.board_sections.len() {
             self.board_target = 0;
         }
+        self.board_target_block = None;
     }
 
     /// Whether the draft differs from the loaded board.
@@ -3064,6 +3228,7 @@ impl State {
             return;
         }
         self.board_sections.swap(index, target as usize);
+        self.board_target_block = None;
         self.board_saved = false;
     }
 
@@ -3084,6 +3249,7 @@ impl State {
         if self.board_target >= self.board_sections.len() {
             self.board_target = self.board_sections.len().saturating_sub(1);
         }
+        self.board_target_block = None;
         self.board_saved = false;
     }
 
@@ -3097,6 +3263,7 @@ impl State {
             return;
         }
         section.blocks.swap(block, target as usize);
+        self.board_target_block = None;
         self.board_saved = false;
     }
 
@@ -3106,6 +3273,7 @@ impl State {
         };
         if block < section.blocks.len() {
             section.blocks.remove(block);
+            self.board_target_block = None;
             self.board_saved = false;
         }
     }
@@ -3121,60 +3289,87 @@ impl State {
         self.board_saved = false;
     }
 
-    /// Adds an empty image frame: the material picker fills it from an idea.
-    pub fn add_image_block(&mut self, section: usize) {
-        let Some(section) = self.board_sections.get_mut(section) else {
-            return;
+    /// Adds an empty image frame and makes it the next picker target.
+    pub fn add_image_block(&mut self, section: usize) -> usize {
+        let Some(target) = self.board_sections.get_mut(section) else {
+            return 0;
         };
-        section.blocks.push(BlockDraft {
+        target.blocks.push(BlockDraft {
             kind: "image".to_owned(),
             ..BlockDraft::default()
         });
+        let index = target.blocks.len() - 1;
+        self.board_target = section;
+        self.board_target_block = Some(index);
         self.board_saved = false;
+        index
     }
 
-    /// Adds the idea as an image block (its cover) or a text block.
+    /// Adds the idea as an image block or a text block.
     pub fn add_idea_block(&mut self, idea_id: &str, as_image: bool) {
+        if as_image {
+            self.add_idea_image_block(idea_id, "");
+            return;
+        }
         let Some(idea) = self.inbox_idea(idea_id) else {
             return;
         };
         let Some(section) = self.board_sections.get_mut(self.board_target) else {
             return;
         };
-        if as_image && !idea.cover_asset_id.is_empty() {
-            // An empty frame from "+ Bild" is filled instead of stacking a
-            // second picture next to it.
-            if let Some(frame) = section
-                .blocks
-                .iter_mut()
-                .find(|block| block.kind == "image" && block.asset_id.is_empty())
-            {
-                frame.asset_id = idea.cover_asset_id;
-                frame.idea_id = idea.id;
-                frame.text = TextEdit::new(idea.title);
-                self.board_saved = false;
-                return;
-            }
-            section.blocks.push(BlockDraft {
-                kind: "image".to_owned(),
-                asset_id: idea.cover_asset_id,
-                idea_id: idea.id,
-                text: TextEdit::new(idea.title),
-                pinned: false,
-            });
-        } else {
-            let mut text = idea.title.clone();
-            if !idea.summary().is_empty() {
-                text.push('\n');
-                text.push_str(idea.summary());
-            }
-            section.blocks.push(BlockDraft {
-                kind: "text".to_owned(),
-                idea_id: idea.id,
-                text: TextEdit::new(text),
-                ..BlockDraft::default()
-            });
+        let mut text = idea.title.clone();
+        if !idea.summary().is_empty() {
+            text.push('\n');
+            text.push_str(idea.summary());
         }
+        section.blocks.push(BlockDraft {
+            kind: "text".to_owned(),
+            idea_id: idea.id,
+            text: TextEdit::new(text),
+            ..BlockDraft::default()
+        });
+        self.board_saved = false;
+    }
+
+    /// Adds one image of an idea. A focused image block takes it; otherwise a
+    /// new block is appended. The empty `asset_id` means the idea's cover.
+    pub fn add_idea_image_block(&mut self, idea_id: &str, asset_id: &str) {
+        let Some(idea) = self.inbox_idea(idea_id) else {
+            return;
+        };
+        let asset = if asset_id.is_empty() {
+            idea.cover_asset_id.clone()
+        } else {
+            asset_id.to_owned()
+        };
+        if asset.is_empty() {
+            return;
+        }
+        let Some(section) = self.board_sections.get_mut(self.board_target) else {
+            return;
+        };
+        // The block the user clicked wins over any other empty frame.
+        if let Some(block) = self
+            .board_target_block
+            .and_then(|index| section.blocks.get_mut(index))
+            && block.kind == "image"
+        {
+            block.asset_id = asset;
+            block.idea_id = idea.id;
+            if block.text.text.trim().is_empty() {
+                block.text = TextEdit::new(idea.title);
+            }
+            self.board_target_block = None;
+            self.board_saved = false;
+            return;
+        }
+        section.blocks.push(BlockDraft {
+            kind: "image".to_owned(),
+            asset_id: asset,
+            idea_id: idea.id,
+            text: TextEdit::new(idea.title),
+            pinned: false,
+        });
         self.board_saved = false;
     }
 
@@ -3191,8 +3386,25 @@ impl State {
 
     pub fn set_board_target(&mut self, section: usize) {
         if section < self.board_sections.len() {
+            if self.board_target != section {
+                self.board_target_block = None;
+            }
             self.board_target = section;
         }
+    }
+
+    /// Points the picker at one image block of a section.
+    pub fn focus_board_block(&mut self, section: usize, block: usize) {
+        if section < self.board_sections.len() && block < self.board_sections[section].blocks.len()
+        {
+            self.board_target = section;
+            self.board_target_block = Some(block);
+        }
+    }
+
+    /// Lets the next picked picture append a new block again.
+    pub fn clear_board_block_target(&mut self) {
+        self.board_target_block = None;
     }
 
     fn inbox_idea(&self, id: &str) -> Option<Idea> {
@@ -3208,42 +3420,64 @@ impl State {
     pub fn start_selection(&mut self) {
         self.selecting = true;
         self.selected_ideas.clear();
+        self.selected_snapshots.clear();
         self.moodboard_error = None;
     }
 
     pub fn cancel_selection(&mut self) {
         self.selecting = false;
         self.selected_ideas.clear();
+        self.selected_snapshots.clear();
         self.moodboard_title = TextEdit::new("");
         self.moodboard_error = None;
     }
 
     pub fn toggle_idea_selected(&mut self, id: &str) {
-        if !self.selected_ideas.remove(id) {
-            self.selected_ideas.insert(id.to_owned());
+        if self.selected_ideas.remove(id) {
+            self.selected_snapshots.retain(|idea| idea.id != id);
+            return;
+        }
+        self.selected_ideas.insert(id.to_owned());
+        if let Some(idea) = self
+            .inbox
+            .ready()
+            .and_then(|ideas| ideas.iter().find(|idea| idea.id == id))
+        {
+            self.remember_selected(idea.clone());
         }
     }
 
+    /// Adds every shown idea; hidden selections stay selected.
     pub fn select_all_ideas(&mut self) {
-        if let Load::Ready(ideas) = &self.inbox {
-            self.selected_ideas = ideas.iter().map(|idea| idea.id.clone()).collect();
+        let ideas = self.inbox.ready().cloned().unwrap_or_default();
+        for idea in ideas {
+            self.selected_ideas.insert(idea.id.clone());
+            self.remember_selected(idea);
         }
     }
 
     pub fn clear_selected_ideas(&mut self) {
         self.selected_ideas.clear();
+        self.selected_snapshots.clear();
     }
 
-    /// The selected ideas in inbox order.
+    /// The selected ideas in inbox order, hidden ones after the shown list.
     pub fn selected_ideas(&self) -> Vec<Idea> {
-        match &self.inbox {
-            Load::Ready(ideas) => ideas
+        let mut out = Vec::new();
+        if let Load::Ready(ideas) = &self.inbox {
+            for idea in ideas
                 .iter()
                 .filter(|idea| self.selected_ideas.contains(&idea.id))
-                .cloned()
-                .collect(),
-            _ => Vec::new(),
+            {
+                out.push(idea.clone());
+            }
         }
+        for idea in &self.selected_snapshots {
+            if !out.iter().any(|chosen| chosen.id == idea.id) {
+                out.push(idea.clone());
+            }
+        }
+        out
     }
 
     /// Creates a board from the selected ideas in one go.
@@ -3270,6 +3504,7 @@ impl State {
             Ok(board) => {
                 self.selecting = false;
                 self.selected_ideas.clear();
+                self.selected_snapshots.clear();
                 self.moodboard_title = TextEdit::new("");
                 self.board_seq = Self::next(&mut self.board_seq);
                 self.route = Route::Board(board.id.clone());

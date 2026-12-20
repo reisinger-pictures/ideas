@@ -51,13 +51,16 @@ func (s *Server) listIdeas(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	covers, err := s.store.IdeaCovers(r.Context(), user.ID)
+	images, err := s.store.IdeaImages(r.Context(), user.ID)
 	if err != nil {
 		s.internal(w, r, err)
 		return
 	}
 	for i := range ideas {
-		ideas[i].CoverAssetID = covers[ideas[i].ID]
+		if ids := images[ideas[i].ID]; len(ids) > 0 {
+			ideas[i].CoverAssetID = ids[0]
+			ideas[i].ImageAssetIDs = ids
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ideas": ideas})
 }

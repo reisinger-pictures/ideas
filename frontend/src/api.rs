@@ -208,8 +208,8 @@ mod web {
     use crate::bridge;
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
-        Idea, IdeaDetail, Job, LinkStatus, Me, MoodboardPlan, PendingShare, Published,
-        TRANSCRIPT_KIND, entry, object, to_json,
+        INBOX_PAGE_SIZE, Idea, IdeaDetail, Job, LinkStatus, Me, MoodboardPlan, PendingShare,
+        Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -503,7 +503,10 @@ mod web {
         let Some(handle) = state.handle.clone() else {
             return;
         };
-        let path = format!("/api/ideas{}", state.filter.query_string());
+        let path = format!(
+            "/api/ideas{}",
+            state.filter.page_query_string(INBOX_PAGE_SIZE, 0)
+        );
         wasm_bindgen_futures::spawn_local(async move {
             let result: Result<Vec<Idea>, ApiError> =
                 match send("GET", &path, None, None, None).await {
@@ -511,6 +514,24 @@ mod web {
                     Err(err) => Err(err),
                 };
             handle.update_if(move |s, _| s.apply_ideas(seq, result));
+        });
+    }
+
+    pub fn load_more_ideas(state: &mut State, seq: u64, offset: usize) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!(
+            "/api/ideas{}",
+            state.filter.page_query_string(INBOX_PAGE_SIZE, offset)
+        );
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Vec<Idea>, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<IdeasEnvelope>(&raw).map(|answer| answer.ideas),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_ideas_more(seq, result));
         });
     }
 
@@ -1348,8 +1369,8 @@ pub use web::{
     accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
-    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
-    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    load_more_ideas, load_publications, poll_link_status_now, publish_board, request_ai,
+    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
     set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
@@ -1360,6 +1381,7 @@ mod native {
 
     pub fn load_me(_: &mut State, _: u64) {}
     pub fn load_ideas(_: &mut State, _: u64) {}
+    pub fn load_more_ideas(_: &mut State, _: u64, _: usize) {}
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
     pub fn save_idea(_: &mut State, _: &str) {}
     pub fn save_tags(_: &mut State, _: &str) {}
@@ -1396,8 +1418,8 @@ pub use native::{
     accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
-    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
-    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    load_more_ideas, load_publications, poll_link_status_now, publish_board, request_ai,
+    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
     set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 

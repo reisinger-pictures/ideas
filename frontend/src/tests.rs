@@ -11,9 +11,9 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, Idea, IdeaDetail,
-    LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section,
-    Session, Source, User, split_tags,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, INBOX_PAGE_SIZE, Idea,
+    IdeaDetail, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route,
+    Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -182,6 +182,47 @@ fn stale_list_answer_is_dropped() {
     assert_eq!(state.inbox, Load::Idle);
     assert!(state.apply_ideas(2, Ok(vec![idea("idea_1", "Neu")])));
     assert!(matches!(&state.inbox, Load::Ready(ideas) if ideas[0].title == "Neu"));
+}
+
+#[test]
+fn a_full_page_offers_more_and_appends_the_next_one() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(
+        (0..INBOX_PAGE_SIZE)
+            .map(|index| idea(&format!("idea_{index}"), "Alt"))
+            .collect(),
+    );
+    state.inbox_has_more = true;
+    state.inbox_seq = 7;
+    state.inbox_more_busy = true;
+
+    let mut older = idea("idea_older", "Älter");
+    older.image_asset_ids = vec!["asset_old".to_owned()];
+    assert!(state.apply_ideas_more(7, Ok(vec![older])));
+    assert!(!state.inbox_more_busy);
+    // A short page is the last one.
+    assert!(!state.inbox_has_more);
+    let ideas = state.inbox.ready().expect("inbox");
+    assert_eq!(ideas.len(), INBOX_PAGE_SIZE + 1);
+    assert_eq!(
+        ideas.last().map(|idea| idea.id.as_str()),
+        Some("idea_older")
+    );
+    assert_eq!(ideas.last().expect("older").image_asset_ids, ["asset_old"]);
+}
+
+#[test]
+fn a_failed_older_page_keeps_the_shown_ideas() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    state.inbox_has_more = true;
+    state.inbox_seq = 3;
+    state.inbox_more_busy = true;
+
+    assert!(state.apply_ideas_more(3, Err(ApiError::Network)));
+    assert!(!state.inbox_more_busy);
+    assert!(state.inbox_more_error.is_some());
+    assert_eq!(state.inbox.ready().expect("inbox").len(), 1);
 }
 
 #[test]
@@ -1131,6 +1172,65 @@ fn an_empty_image_frame_takes_the_next_picture() {
 }
 
 #[test]
+fn the_picker_fills_the_clicked_image_block() {
+    let mut state = board_state();
+    state.set_board_target(0);
+    state.add_image_block(0);
+    let first = state.board_sections[0].blocks.len() - 1;
+    state.add_image_block(0);
+    let second = state.board_sections[0].blocks.len() - 1;
+
+    // The user clicks the first frame, not the newest one.
+    state.focus_board_block(0, first);
+    state.add_idea_block("idea_1", true);
+    assert_eq!(state.board_sections[0].blocks[first].asset_id, "asset_1");
+    assert!(state.board_sections[0].blocks[second].asset_id.is_empty());
+    assert_eq!(state.board_target_block, None);
+
+    // Without a target the next picture becomes its own block.
+    state.add_idea_block("idea_1", true);
+    assert_eq!(state.board_sections[0].blocks.len(), second + 2);
+    assert!(state.board_sections[0].blocks[second].asset_id.is_empty());
+}
+
+#[test]
+fn the_picker_can_choose_another_image_of_an_idea() {
+    let mut state = board_state();
+    if let Load::Ready(ideas) = &mut state.inbox {
+        ideas[0].image_asset_ids = vec!["asset_1".to_owned(), "asset_2".to_owned()];
+    }
+    state.set_board_target(1);
+    state.add_idea_image_block("idea_1", "asset_2");
+    let blocks = &state.board_sections[1].blocks;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].asset_id, "asset_2");
+    assert_eq!(blocks[0].idea_id, "idea_1");
+}
+
+#[test]
+fn the_material_picker_targets_the_opened_block() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    press(&mut rt, "block-image-0");
+    let frame = rt.state.board_sections[0].blocks.len() - 1;
+    assert_eq!(rt.state.board_target_block, Some(frame));
+    press(&mut rt, "idea-image-idea_1");
+    assert_eq!(rt.state.board_sections[0].blocks[frame].asset_id, "asset_1");
+    assert_eq!(rt.state.board_target_block, None);
+}
+
+#[test]
+fn the_picker_offers_to_clear_an_active_filter() {
+    let mut state = board_state();
+    state.filter.tag = Some("meer".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("picker-reset-filter").is_some());
+    press(&mut rt, "picker-reset-filter");
+    assert!(!rt.state.filter.is_active());
+}
+
+#[test]
 fn a_single_section_has_no_sort_or_remove_actions() {
     let mut state = board_state();
     state.board_sections.truncate(1);
@@ -1230,6 +1330,36 @@ fn creating_a_board_saves_unsaved_detail_drafts_first() {
     };
     assert!(state.apply_board_created(seq, Ok(board)));
     assert_eq!(state.route, Route::Board("board_9".to_owned()));
+}
+
+#[test]
+fn a_filter_change_keeps_the_selection_and_counts_the_hidden() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand"), idea("idea_2", "Hafen")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.toggle_idea_selected("idea_2");
+    assert_eq!(state.selected_hidden_count(), 0);
+
+    // The filtered answer only shows the first idea; the second stays selected.
+    let seq = state.inbox_seq;
+    assert!(state.apply_ideas(seq, Ok(vec![idea("idea_1", "Strand")])));
+    assert_eq!(state.selected_ideas.len(), 2);
+    assert_eq!(state.selected_hidden_count(), 1);
+
+    // The moodboard still receives the hidden idea.
+    let chosen = state.selected_ideas();
+    assert_eq!(chosen.len(), 2);
+    assert!(chosen.iter().any(|idea| idea.id == "idea_2"));
+
+    // "Alle" adds the shown ideas without dropping hidden ones.
+    state.select_all_ideas();
+    assert_eq!(state.selected_ideas.len(), 2);
+    // "Keine" clears everything, hidden included.
+    state.clear_selected_ideas();
+    assert!(state.selected_ideas.is_empty());
+    assert!(state.selected_snapshots.is_empty());
+    assert_eq!(state.selected_hidden_count(), 0);
 }
 
 #[test]
@@ -2233,6 +2363,18 @@ fn ai_compare_view_lists_the_variants() {
     assert_eq!(rt.state.ai.selected, Some(1));
     press(&mut rt, "ai-apply");
     assert!(rt.state.ai.undo.is_some());
+}
+
+#[test]
+fn a_full_page_shows_the_load_more_action() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    state.inbox_has_more = true;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("load-more-ideas").is_some());
+    press(&mut rt, "load-more-ideas");
+    assert!(rt.state.inbox_more_busy);
 }
 
 #[test]
