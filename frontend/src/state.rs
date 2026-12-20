@@ -3086,16 +3086,17 @@ impl State {
         let Route::Board(id) = self.route.clone() else {
             return;
         };
+        let expires = match self.board_expires.text.trim().parse::<i32>() {
+            Ok(days) if (0..=3650).contains(&days) => days,
+            _ => {
+                self.board_error =
+                    Some("Gültigkeit: bitte eine Zahl zwischen 0 und 3650 Tagen.".to_owned());
+                return;
+            }
+        };
         self.board_busy = true;
         self.board_error = None;
         let password = self.board_password.text.clone();
-        let expires = self
-            .board_expires
-            .text
-            .trim()
-            .parse::<i32>()
-            .unwrap_or(0)
-            .clamp(0, 3650);
         let intro = self.board_intro.text.trim().to_owned();
         let outro = self.board_outro.text.trim().to_owned();
         api::publish_board(self, &id, password, expires, intro, outro);

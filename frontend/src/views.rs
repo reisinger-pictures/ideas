@@ -383,18 +383,28 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                     .child(motive("Ruhe", tok::accent(3, dark), 100.0)),
             )
             .child(
-                el().key("login")
-                    .role("button")
-                    .label("Anmelden")
-                    .self_center()
-                    .px(16.0)
-                    .py(10.0)
-                    .radius(10.0)
-                    .fill(tok::accent(0, dark))
-                    .on_press(|_s: &mut State, tx: &mut Tx| {
-                        let _ = tx.open_url_same_tab("/auth/login");
-                    })
-                    .child(text("Anmelden").font(type_::LABEL).color(t.knob)),
+                col()
+                    .gap(8.0)
+                    .align(Align::Center)
+                    .child(
+                        el().key("login")
+                            .role("button")
+                            .label("Anmelden")
+                            .self_center()
+                            .px(16.0)
+                            .py(10.0)
+                            .radius(10.0)
+                            .fill(tok::accent(0, dark))
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab("/auth/login");
+                            })
+                            .child(text("Anmelden").font(type_::LABEL).color(t.knob)),
+                    )
+                    .child(
+                        text("Mit deinem freigeschalteten Konto anmelden.".to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    ),
             ),
     )
 }
@@ -735,6 +745,13 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         chip("filter-toggle", "Filter", expanded, t, dark)
             .on_press(|s: &mut State| s.filter_open = !s.filter_open),
     );
+    if state.filter.is_active() {
+        // Reset stays in reach even when the extra filters are collapsed.
+        first = first.child(
+            chip("filter-reset", "Zurücksetzen", false, t, dark)
+                .on_press(|s: &mut State| s.reset_filters()),
+        );
+    }
     let mut bar = col().w_full().gap(8.0).child(first);
     if expanded {
         let mut statuses = row().w_full().gap(6.0).flex_wrap();
@@ -759,12 +776,6 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
             )
             .on_press(|s: &mut State| s.toggle_archived_filter()),
         );
-        if state.filter.is_active() {
-            statuses = statuses.child(
-                chip("filter-reset", "Zurücksetzen", false, t, dark)
-                    .on_press(|s: &mut State| s.reset_filters()),
-            );
-        }
         bar = bar.child(statuses);
     }
 
@@ -951,7 +962,7 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
         ),
         Load::Ready(ideas) if ideas.is_empty() => centered_card(
             "empty",
-            "Was möchtest du einmal fotografieren?",
+            "Noch keine Ideen.",
             Some("Ein Licht, ein Ort, eine Stimmung – ein paar Worte reichen."),
             t,
             dark,
@@ -2842,9 +2853,12 @@ fn board_card(board: &Board, t: Theme) -> El {
         )
         .child(
             text(format!(
-                "{} · {} Bereiche",
+                "{} · {}",
                 template_label(&board.template),
-                board.sections.len()
+                match board.sections.len() {
+                    1 => "1 Bereich".to_owned(),
+                    n => format!("{n} Bereiche"),
+                }
             ))
             .font(type_::LABEL)
             .color(t.text_secondary),
