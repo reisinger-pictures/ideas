@@ -229,6 +229,7 @@ fn status_filter_starts_a_new_list_request() {
     rt.frame(0.0);
     assert!(rt.find("idea-idea_1").is_some());
 
+    press(&mut rt, "filter-toggle");
     press(&mut rt, "filter-done");
     assert_eq!(rt.state.filter.status.as_deref(), Some("done"));
     assert!(rt.state.inbox.is_loading());
@@ -514,6 +515,7 @@ fn archiving_saves_the_flag_and_the_archived_filter_lists_it() {
     rt.state.close_detail();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
+    press(&mut rt, "filter-toggle");
     press(&mut rt, "filter-archived");
     assert!(rt.state.filter.archived);
 }
@@ -1887,4 +1889,47 @@ fn short_account_truncates_only_long_addresses() {
 fn date_only_strips_the_time() {
     assert_eq!(date_only("2026-12-20T12:42:15Z"), "2026-12-20");
     assert_eq!(date_only(""), "");
+}
+
+#[test]
+fn capture_collapses_when_ideas_are_listed() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("capture-open").is_some());
+    assert!(rt.find("capture-title").is_none());
+    press(&mut rt, "capture-open");
+    assert!(rt.find("capture-title").is_some());
+    // The source field stays behind its own action.
+    assert!(rt.find("capture-url").is_none());
+    // Opening the form moves focus into the title field (on a phone the
+    // keyboard comes up). A bare pointer press would only leave that focus,
+    // so the click is sent the way the user experiences it: as one click.
+    rt.click("capture-link");
+    assert!(rt.find("capture-url").is_some());
+}
+
+#[test]
+fn empty_inbox_shows_the_inspiration_prompts() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(Vec::new());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "prompt-1");
+    assert_eq!(rt.state.draft_title.text, "Das letzte Abendlicht");
+    // A filled draft hides the prompts again.
+    assert!(rt.find("prompt-0").is_none());
+}
+
+#[test]
+fn filter_toggle_reveals_the_rare_statuses() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("filter-done").is_none());
+    press(&mut rt, "filter-toggle");
+    assert!(rt.find("filter-done").is_some());
+    assert!(rt.find("filter-archived").is_some());
 }

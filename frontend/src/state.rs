@@ -271,6 +271,12 @@ pub struct State {
     pub search: TextEdit,
     pub draft_title: TextEdit,
     pub draft_url: TextEdit,
+    /// The capture form is open although ideas are on screen.
+    pub capture_open: bool,
+    /// The optional source field is shown.
+    pub link_open: bool,
+    /// The rare status filters are shown.
+    pub filter_open: bool,
     pub picked_file: Option<PickedFile>,
     pub capture_busy: bool,
     pub capture_seq: u64,
@@ -401,6 +407,9 @@ impl Default for State {
             search: TextEdit::new(""),
             draft_title: TextEdit::new(""),
             draft_url: TextEdit::new(""),
+            capture_open: false,
+            link_open: false,
+            filter_open: false,
             picked_file: None,
             capture_busy: false,
             capture_seq: 0,
@@ -754,6 +763,12 @@ impl State {
 
     // --- capture ----------------------------------------------------------
 
+    /// Fills the draft with an inspiration impulse and opens the form.
+    pub fn use_prompt(&mut self, prompt: &str) {
+        self.capture_open = true;
+        self.draft_title.replace_text(prompt.to_owned());
+    }
+
     /// Whether the capture form has anything to send.
     pub fn can_capture(&self) -> bool {
         !self.capture_busy
@@ -845,6 +860,8 @@ impl State {
                         self.draft_title.clear();
                         self.draft_url.clear();
                         self.picked_file = None;
+                        self.capture_open = false;
+                        self.link_open = false;
                         bridge::clear_picked_file();
                     }
                 }

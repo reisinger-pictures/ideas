@@ -407,8 +407,34 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
 }
 
 fn capture_card(state: &State, t: Theme, dark: bool) -> El {
+    let empty_list = matches!(&state.inbox, Load::Ready(ideas) if ideas.is_empty());
+    let has_draft = !state.draft_title.text.trim().is_empty()
+        || !state.draft_url.text.trim().is_empty()
+        || state.picked_file.is_some()
+        || state.capture_error.is_some()
+        || state.capture_busy
+        || state.draft.is_some();
+    // With ideas on screen the full form would push the collection down: one
+    // row keeps capturing a single press away. Typed content always keeps the
+    // form open so nothing is hidden.
+    if !empty_list && !state.capture_open && !has_draft {
+        return row().w_full().gap(8.0).center_y().child(
+            action("capture-open", "+ Idee festhalten", true, false, t, dark)
+                .on_press(|s: &mut State| s.capture_open = true),
+        );
+    }
+    // In the empty inbox the whole form is shown anyway: the source field
+    // appears with it. With ideas on screen it stays behind "+ Link".
+    let link_visible = state.link_open || !state.draft_url.text.trim().is_empty() || empty_list;
     let can_save = state.can_capture();
-    let mut file_row = row().w_full().gap(8.0).center_y().child(
+    let mut file_row = row().w_full().gap(8.0).center_y();
+    if !link_visible {
+        file_row = file_row.child(
+            action("capture-link", "+ Link", true, false, t, dark)
+                .on_press(|s: &mut State| s.link_open = true),
+        );
+    }
+    file_row = file_row.child(
         action(
             "pick-file",
             "Datei wählen",
@@ -449,21 +475,46 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
     if state.draft.is_some() {
         card = card.child(draft_offer(state, t, dark));
     }
-    card = card
-        .child(
-            field(
-                &state.draft_title,
-                "capture-title",
-                "Neue Idee",
-                "Was ist dir aufgefallen?",
-                false,
-                t,
-            )
-            .min_h(64.0)
-            .max_h(140.0)
-            .on_edit(|s: &mut State| &mut s.draft_title),
+    if empty_list {
+        card = card.child(
+            text("Was möchtest du einmal fotografieren?".to_owned())
+                .font(type_::TITLE)
+                .color(t.text)
+                .wrap(),
+        );
+    }
+    card = card.child(
+        field(
+            &state.draft_title,
+            "capture-title",
+            "Neue Idee",
+            "Was ist dir aufgefallen?",
+            false,
+            t,
         )
-        .child(
+        .min_h(64.0)
+        .max_h(140.0)
+        .on_edit(|s: &mut State| &mut s.draft_title),
+    );
+    if empty_list && state.draft_title.text.trim().is_empty() {
+        let mut prompts = row().w_full().gap(6.0).flex_wrap();
+        for (i, prompt) in [
+            "Spiegelungen im Regen",
+            "Das letzte Abendlicht",
+            "Ein stilles Porträt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            prompts = prompts.child(
+                chip(&format!("prompt-{i}"), prompt, false, t, dark)
+                    .on_press(move |s: &mut State| s.use_prompt(prompt)),
+            );
+        }
+        card = card.child(prompts);
+    }
+    if link_visible {
+        card = card.child(
             field(
                 &state.draft_url,
                 "capture-url",
@@ -473,44 +524,44 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                 t,
             )
             .on_edit(|s: &mut State| &mut s.draft_url),
-        )
-        .child(file_row)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(
-                        if state.capture_busy {
-                            "Wird gespeichert …"
-                        } else if !state.share_online {
-                            "Offline – der Entwurf wird lokal gesichert."
-                        } else {
-                            ""
-                        }
-                        .to_owned(),
-                    )
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .grow(1.0),
-                )
-                .child(
-                    action(
-                        "capture-save",
-                        if state.capture_busy {
-                            "Speichert …"
-                        } else {
-                            "Speichern"
-                        },
-                        can_save,
-                        true,
-                        t,
-                        dark,
-                    )
-                    .on_press(|s: &mut State| s.save_capture()),
-                ),
         );
+    }
+    card = card.child(file_row).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(
+                    if state.capture_busy {
+                        "Wird gespeichert …"
+                    } else if !state.share_online {
+                        "Offline – der Entwurf wird lokal gesichert."
+                    } else {
+                        ""
+                    }
+                    .to_owned(),
+                )
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .grow(1.0),
+            )
+            .child(
+                action(
+                    "capture-save",
+                    if state.capture_busy {
+                        "Speichert …"
+                    } else {
+                        "Speichern"
+                    },
+                    can_save,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.save_capture()),
+            ),
+    );
     if let Some(error) = &state.capture_error {
         card = card.child(
             text(error.clone())
@@ -590,25 +641,63 @@ fn archive_filters(state: &State, t: Theme, dark: bool) -> El {
 }
 
 fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
-    let mut chips = row().w_full().gap(6.0).flex_wrap();
-    for (value, label) in STATUS_FILTERS {
-        let active = if value.is_empty() {
-            state.filter.status.is_none()
-        } else {
-            state.filter.status.as_deref() == Some(value)
-        };
-        let status = (!value.is_empty()).then(|| value.to_owned());
-        let key = if value.is_empty() {
-            "filter-all".to_owned()
-        } else {
-            format!("filter-{value}")
-        };
-        chips = chips.child(
-            chip(&key, label, active, t, dark)
-                .on_press(move |s: &mut State| s.set_status_filter(status.clone())),
+    // First level: what one reaches for most often. The status set, the
+    // archive and reset live behind "Filter" so the list keeps the room.
+    let expanded = state.filter_open
+        || state.filter.status.is_some()
+        || state.filter.archived
+        || state.filter.tag.is_some();
+    let mut first = row().w_full().gap(6.0).flex_wrap();
+    first = first.child(
+        chip("filter-all", "Alle", state.filter.status.is_none(), t, dark)
+            .on_press(|s: &mut State| s.set_status_filter(None)),
+    );
+    first = first.child(
+        chip(
+            "filter-favorite",
+            "★ Favoriten",
+            state.filter.favorite,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.toggle_favorite_filter()),
+    );
+    first = first.child(
+        chip("filter-toggle", "Filter", expanded, t, dark)
+            .on_press(|s: &mut State| s.filter_open = !s.filter_open),
+    );
+    let mut bar = col().w_full().gap(8.0).child(first);
+    if expanded {
+        let mut statuses = row().w_full().gap(6.0).flex_wrap();
+        for (value, label) in STATUS_FILTERS
+            .into_iter()
+            .filter(|(value, _)| !value.is_empty())
+        {
+            let active = state.filter.status.as_deref() == Some(value);
+            let status = Some(value.to_owned());
+            statuses = statuses.child(
+                chip(&format!("filter-{value}"), label, active, t, dark)
+                    .on_press(move |s: &mut State| s.set_status_filter(status.clone())),
+            );
+        }
+        statuses = statuses.child(
+            chip(
+                "filter-archived",
+                "Archiviert",
+                state.filter.archived,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.toggle_archived_filter()),
         );
+        if state.filter.is_active() {
+            statuses = statuses.child(
+                chip("filter-reset", "Zurücksetzen", false, t, dark)
+                    .on_press(|s: &mut State| s.reset_filters()),
+            );
+        }
+        bar = bar.child(statuses);
     }
-    let archive_row = archive_filters(state, t, dark);
 
     let tags = state.inbox_tags();
     let has_tags = !tags.is_empty();
@@ -651,7 +740,7 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         action("search-go", "Suchen", true, false, t, dark)
             .on_press(|s: &mut State| s.submit_search()),
     );
-    let mut bar = col().w_full().gap(8.0).child(chips).child(archive_row);
+    let mut bar = bar;
     if has_tags {
         bar = bar.child(tag_chips);
     }
