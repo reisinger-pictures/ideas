@@ -56,9 +56,30 @@ function isStaticAsset(url) {
 }
 
 const DB_NAME = 'ideas';
-const DB_VERSION = 1;
+// Keep in sync with frontend/src/bridge.js and web/share-resume.js.
+const DB_VERSION = 2;
 const SHARE_STORE = 'ideas-pending-shares';
+const META_STORE = 'ideas-meta';
 const SHARE_REDIRECT = '/?share=pending';
+
+// Content identity of a share: fields joined with the unit separator, then
+// FNV-1a (64 bit) over the UTF-8 bytes. Mirrored by frontend/src/shares.rs;
+// the app drops repeated deliveries with it and the server makes the create
+// request idempotent with it.
+function shareFingerprint(fields) {
+  const bytes = new TextEncoder().encode(fields.join('\u001f'));
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function shareFingerprintOf(share) {
+  const files = (share.files ?? []).map((file) => `${file.name}:${file.size}`);
+  return shareFingerprint([share.title, share.text, share.url, ...files]);
+}
 
 function isPrivate(url) {
   return (
@@ -149,13 +170,25 @@ async function handleShare(request) {
       .getAll('media')
       .filter((value) => typeof value !== 'string')
       .map((file) => ({ name: file.name, type: file.type, size: file.size, file }));
-    await putPendingShare({
+    const share = {
       title: form.get('title') ?? '',
       text: form.get('text') ?? '',
       url: form.get('url') ?? '',
       files,
-      receivedAt: Date.now(),
-    });
+    };
+    const db = await openDb();
+    try {
+      await putPendingShare(db, {
+        ...share,
+        fingerprint: shareFingerprintOf(share),
+        // The last confirmed account of this device, if any. Without it the
+        // entry stays unowned and the first login claims it.
+        owner: await readAccount(db),
+        receivedAt: Date.now(),
+      });
+    } finally {
+      db.close();
+    }
   } catch (error) {
     // The app still opens and can tell the user that the share did not arrive.
     console.error('Share konnte nicht zwischengespeichert werden:', error);
@@ -168,8 +201,17 @@ function openDb() {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
+      let shares;
       if (!db.objectStoreNames.contains(SHARE_STORE)) {
-        db.createObjectStore(SHARE_STORE, { keyPath: 'id', autoIncrement: true });
+        shares = db.createObjectStore(SHARE_STORE, { keyPath: 'id', autoIncrement: true });
+      } else {
+        shares = request.transaction.objectStore(SHARE_STORE);
+      }
+      if (!shares.indexNames.contains('fingerprint')) {
+        shares.createIndex('fingerprint', 'fingerprint', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE, { keyPath: 'key' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -177,17 +219,30 @@ function openDb() {
   });
 }
 
-async function putPendingShare(entry) {
-  const db = await openDb();
-  try {
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(SHARE_STORE, 'readwrite');
-      tx.objectStore(SHARE_STORE).add(entry);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
-  }
+/// The account that signed in last on this device, or ''.
+function readAccount(db) {
+  return new Promise((resolve) => {
+    const request = db.transaction(META_STORE, 'readonly').objectStore(META_STORE).get('account');
+    request.onsuccess = () => resolve(request.result?.value ?? '');
+    request.onerror = () => resolve('');
+  });
+}
+
+/// Queues a share once per account: a second delivery with the same content
+/// is dropped. The same content queued for another account stays separate.
+async function putPendingShare(db, entry) {
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(SHARE_STORE, 'readwrite');
+    const store = tx.objectStore(SHARE_STORE);
+    const existing = store.index('fingerprint').get(entry.fingerprint);
+    existing.onsuccess = () => {
+      const found = existing.result;
+      if (!found || (found.owner && entry.owner && found.owner !== entry.owner)) {
+        store.add(entry);
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
 }

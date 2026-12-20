@@ -1408,6 +1408,47 @@ func TestShareTargetRedirect(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestShareTargetBindsTheStashOwner(t *testing.T) {
+	a := newTestApp(t)
+	u := a.login("owner@example.test")
+
+	form := url.Values{"title": {"Für ein Konto"}}
+	resp := a.do(u.client, http.MethodPost, "/share", strings.NewReader(form.Encode()), u, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share target = %d", resp.StatusCode)
+	}
+	id := strings.TrimPrefix(resp.Header.Get("Location"), "/share/resume/")
+	resp.Body.Close()
+	if id == "" {
+		t.Fatal("share target has no stash id")
+	}
+
+	// The resume page stays readable without a session: the id is the
+	// capability and the script imports the content.
+	if resp := a.do(a.newClient(), http.MethodGet, "/share/resume/"+id, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("resume page = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	meta := decode(t, a.do(u.client, http.MethodGet, "/share/pending/"+id+"/meta", nil, nil, ""))
+	if meta["owner_id"] != u.id {
+		t.Fatalf("stash owner = %v, want %q", meta["owner_id"], u.id)
+	}
+
+	// An anonymous share carries no owner; the app binds it on first login.
+	resp = a.do(a.newClient(), http.MethodPost, "/share", strings.NewReader(form.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("anonymous share target = %d", resp.StatusCode)
+	}
+	anonID := strings.TrimPrefix(resp.Header.Get("Location"), "/share/resume/")
+	resp.Body.Close()
+	anonMeta := decode(t, a.do(a.newClient(), http.MethodGet, "/share/pending/"+anonID+"/meta", nil, nil, ""))
+	if owner, ok := anonMeta["owner_id"]; ok {
+		t.Fatalf("anonymous stash has owner %v", owner)
+	}
+}
+
 func TestShareTargetStashRoundTrip(t *testing.T) {
 	a := newTestApp(t)
 	c := a.newClient()

@@ -193,7 +193,7 @@ Baum erkennbar sind:
 | Veröffentlichung | Vorschau, veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
-| Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) |
+| Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal, konto-gebunden und dedupliziert; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) mit Eigentümer-Kennung |
 | Betrieb | `/healthz` | intern (Compose-Healthcheck) |
 
 ## Stand im Baum
