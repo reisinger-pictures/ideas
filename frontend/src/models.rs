@@ -217,6 +217,8 @@ pub struct Asset {
     pub height: i32,
     pub red: bool,
     pub yellow: bool,
+    /// The owner confirmed the anonymized preview of a yellow mark.
+    pub yellow_approved: bool,
     pub created_at: String,
 }
 
@@ -277,7 +279,48 @@ impl FromJson for Asset {
             height: i32_field(value, "height"),
             red: bool_field(value, "red"),
             yellow: bool_field(value, "yellow"),
+            yellow_approved: bool_field(value, "yellow_approved"),
             created_at: string_field(value, "created_at"),
+        })
+    }
+}
+
+/// One read grant of an idea (`grants` of the detail answer).
+///
+/// Revoked grants stay in the list as an audit entry, so the owner sees them
+/// as withdrawn instead of them silently disappearing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grant {
+    pub user_id: String,
+    pub email: String,
+    /// Only some answers carry a display name; empty otherwise.
+    pub display_name: String,
+    pub revoked_at: String,
+}
+
+impl Grant {
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_empty()
+    }
+
+    /// The name shown in the grant list: display name with email, else email.
+    pub fn label(&self) -> String {
+        let display = self.display_name.trim();
+        if display.is_empty() || display == self.email {
+            self.email.clone()
+        } else {
+            format!("{display} ({})", self.email)
+        }
+    }
+}
+
+impl FromJson for Grant {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            user_id: string_field(value, "user_id"),
+            email: string_field(value, "email"),
+            display_name: string_field(value, "display_name"),
+            revoked_at: string_field(value, "revoked_at"),
         })
     }
 }
@@ -580,6 +623,8 @@ pub struct IdeaDetail {
     pub link_candidates: Vec<LinkCandidate>,
     pub comments: HashMap<String, AssetComment>,
     pub ai_results: Vec<AIResult>,
+    /// Read grants; only the owner receives them.
+    pub grants: Vec<Grant>,
 }
 
 impl IdeaDetail {
@@ -649,6 +694,11 @@ impl FromJson for IdeaDetail {
             comments,
             ai_results: value
                 .get("ai_results")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            grants: value
+                .get("grants")
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
@@ -1217,6 +1267,39 @@ mod tests {
         assert_eq!(asset.mark_label(), Some("Gelb markiert"));
         asset.red = true;
         assert_eq!(asset.mark_label(), Some("Rot markiert"));
+    }
+
+    #[test]
+    fn assets_parse_the_yellow_approval() {
+        let asset: Asset =
+            parse_json(r#"{"id":"asset_1","yellow":true,"yellow_approved":true,"red":false}"#)
+                .expect("asset");
+        assert!(asset.yellow);
+        assert!(asset.yellow_approved);
+        assert!(!asset.red);
+
+        // The shared asset view has no approval field: it stays unapproved.
+        let shared: Asset = parse_json(r#"{"id":"asset_2","yellow":true}"#).expect("asset");
+        assert!(shared.yellow);
+        assert!(!shared.yellow_approved);
+    }
+
+    #[test]
+    fn detail_parses_grants_with_their_state() {
+        let raw = r#"{"idea":{"id":"idea_1"},"grants":[
+            {"user_id":"user_2","email":"leser@example.test","revoked_at":""},
+            {"user_id":"user_3","email":"alt@example.test","revoked_at":"2026-01-01T00:00:00Z"}
+        ]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert_eq!(detail.grants.len(), 2);
+        assert!(detail.grants[0].is_active());
+        assert_eq!(detail.grants[0].label(), "leser@example.test");
+        assert!(!detail.grants[1].is_active());
+
+        let named: Grant =
+            parse_json(r#"{"user_id":"user_4","email":"anna@example.test","display_name":"Anna"}"#)
+                .expect("grant");
+        assert_eq!(named.label(), "Anna (anna@example.test)");
     }
 
     #[test]

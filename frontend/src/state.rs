@@ -12,7 +12,7 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, Asset, AssetComment, Block, Board, BoardContent, Idea, IdeaDetail, IdeaFilter,
+    AIResult, Asset, AssetComment, Block, Board, BoardContent, Grant, Idea, IdeaDetail, IdeaFilter,
     LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route, Section,
     Session, Source, User, split_tags, status_label,
 };
@@ -20,6 +20,17 @@ use crate::shares::{self, OfflineDraft};
 
 /// How long the idea detail waits after the last edit before it saves.
 pub const AUTOSAVE_DEBOUNCE_MS: u64 = 800;
+
+/// The German message of a failed grant request. A missing idea is more
+/// precise than the generic not-found text of the transport.
+fn grant_error(err: &ApiError) -> String {
+    match err {
+        ApiError::Client { code, .. } if code == "not_found" => {
+            "Die Idee wurde nicht gefunden.".to_owned()
+        }
+        _ => err.message(),
+    }
+}
 
 /// One editable block of the board draft.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -291,6 +302,20 @@ pub struct State {
     /// The tags sent with the running request, applied to the detail on success.
     pub detail_tags_submitted: Vec<String>,
     pub comment_drafts: Vec<(String, CommentDraft)>,
+    pub comment_busy: HashSet<String>,
+    /// The asset whose yellow approval is in flight.
+    pub yellow_busy: Option<String>,
+    pub yellow_error: Option<String>,
+    pub yellow_seq: u64,
+    /// Email input of the grant form and its request state.
+    pub grant_email: TextEdit,
+    pub grant_busy: bool,
+    pub grant_error: Option<String>,
+    pub grant_seq: u64,
+    /// The grant being revoked, and its own request state.
+    pub grant_revoke_busy: Option<String>,
+    pub grant_revoke_error: Option<String>,
+    pub grant_revoke_seq: u64,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
     pub dictation_target: DictationTarget,
@@ -403,6 +428,17 @@ impl Default for State {
             detail_tags_seq: 0,
             detail_tags_submitted: Vec::new(),
             comment_drafts: Vec::new(),
+            comment_busy: HashSet::new(),
+            yellow_busy: None,
+            yellow_error: None,
+            yellow_seq: 0,
+            grant_email: TextEdit::new(""),
+            grant_busy: false,
+            grant_error: None,
+            grant_seq: 0,
+            grant_revoke_busy: None,
+            grant_revoke_error: None,
+            grant_revoke_seq: 0,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
             dictation_audio: None,
@@ -593,6 +629,12 @@ impl State {
         self.boards = Load::Idle;
         self.detail_busy = false;
         self.detail_tags_busy = false;
+        self.yellow_busy = None;
+        self.yellow_seq = self.yellow_seq.wrapping_add(1);
+        self.grant_busy = false;
+        self.grant_seq = self.grant_seq.wrapping_add(1);
+        self.grant_revoke_busy = None;
+        self.grant_revoke_seq = self.grant_revoke_seq.wrapping_add(1);
         self.leave_after_save = false;
         self.autosave_deadline = None;
         self.save_state = SaveState::Idle;
@@ -849,6 +891,16 @@ impl State {
         self.detail_tags_busy = false;
         self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
         self.dictation_target = DictationTarget::Idea;
+        self.yellow_busy = None;
+        self.yellow_error = None;
+        self.yellow_seq = Self::next(&mut self.yellow_seq);
+        self.grant_email.clear();
+        self.grant_busy = false;
+        self.grant_error = None;
+        self.grant_seq = Self::next(&mut self.grant_seq);
+        self.grant_revoke_busy = None;
+        self.grant_revoke_error = None;
+        self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -931,6 +983,15 @@ impl State {
         self.save_state = SaveState::Idle;
         self.detail_tags_busy = false;
         self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        self.yellow_busy = None;
+        self.yellow_error = None;
+        self.yellow_seq = Self::next(&mut self.yellow_seq);
+        self.grant_busy = false;
+        self.grant_error = None;
+        self.grant_seq = Self::next(&mut self.grant_seq);
+        self.grant_revoke_busy = None;
+        self.grant_revoke_error = None;
+        self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -1280,6 +1341,154 @@ impl State {
             draft.busy = false;
             draft.saved = false;
             draft.error = Some(message);
+        }
+        true
+    }
+
+    // --- yellow approval --------------------------------------------------
+
+    /// Asks the server to record the owner's confirmation of a yellow asset.
+    /// Only the owner of an unapproved, yellow (not red) asset may send it.
+    pub fn approve_yellow(&mut self, asset_id: &str) {
+        if self.yellow_busy.is_some() {
+            return;
+        }
+        let Some(detail) = self.detail.ready() else {
+            return;
+        };
+        if !detail.is_owner() {
+            return;
+        }
+        let Some(asset) = detail.assets.iter().find(|asset| asset.id == asset_id) else {
+            return;
+        };
+        if !asset.yellow || asset.red || asset.yellow_approved {
+            return;
+        }
+        self.yellow_busy = Some(asset_id.to_owned());
+        self.yellow_error = None;
+        self.yellow_seq = Self::next(&mut self.yellow_seq);
+        api::approve_yellow(self, asset_id);
+    }
+
+    pub fn apply_yellow_approval(
+        &mut self,
+        seq: u64,
+        asset_id: &str,
+        result: Result<Asset, ApiError>,
+    ) -> bool {
+        if seq != self.yellow_seq {
+            return false;
+        }
+        self.yellow_busy = None;
+        match result {
+            Ok(asset) => {
+                if let Load::Ready(detail) = &mut self.detail
+                    && let Some(existing) = detail
+                        .assets
+                        .iter_mut()
+                        .find(|existing| existing.id == asset_id)
+                {
+                    *existing = asset;
+                }
+                self.yellow_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.yellow_error = Some(err.message()),
+        }
+        true
+    }
+
+    // --- grants -----------------------------------------------------------
+
+    /// Grants read access to the account behind the typed email.
+    pub fn add_grant(&mut self) {
+        if self.grant_busy {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let email = self.grant_email.text.trim().to_lowercase();
+        if email.is_empty() {
+            self.grant_error = Some("Bitte gib eine E-Mail-Adresse ein.".to_owned());
+            return;
+        }
+        self.grant_busy = true;
+        self.grant_error = None;
+        self.grant_seq = Self::next(&mut self.grant_seq);
+        api::create_grant(self, &idea_id, &email);
+    }
+
+    pub fn apply_grant_created(&mut self, seq: u64, result: Result<Grant, ApiError>) -> bool {
+        if seq != self.grant_seq {
+            return false;
+        }
+        self.grant_busy = false;
+        match result {
+            Ok(created) => {
+                if self.grant_email.text.trim().to_lowercase() == created.email.to_lowercase() {
+                    self.grant_email.clear();
+                }
+                if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(existing) = detail
+                        .grants
+                        .iter_mut()
+                        .find(|grant| grant.user_id == created.user_id)
+                    {
+                        // A new grant revives the audit entry of a revoked one.
+                        existing.revoked_at.clear();
+                        existing.email = created.email;
+                    } else {
+                        detail.grants.push(created);
+                    }
+                }
+                self.grant_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.grant_error = Some(grant_error(&err)),
+        }
+        true
+    }
+
+    pub fn revoke_grant(&mut self, user_id: &str) {
+        if self.grant_revoke_busy.is_some() {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.grant_revoke_busy = Some(user_id.to_owned());
+        self.grant_revoke_error = None;
+        self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        api::revoke_grant(self, &idea_id, user_id);
+    }
+
+    pub fn apply_grant_revoked(
+        &mut self,
+        seq: u64,
+        user_id: &str,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.grant_revoke_seq {
+            return false;
+        }
+        self.grant_revoke_busy = None;
+        match result {
+            Ok(()) => {
+                if let Load::Ready(detail) = &mut self.detail
+                    && let Some(grant) = detail
+                        .grants
+                        .iter_mut()
+                        .find(|grant| grant.user_id == user_id)
+                {
+                    // The backend keeps the row as an audit entry.
+                    grant.revoked_at = "beendet".to_owned();
+                }
+                self.grant_revoke_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.grant_revoke_error = Some(grant_error(&err)),
         }
         true
     }

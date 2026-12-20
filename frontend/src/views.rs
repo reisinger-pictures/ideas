@@ -4,8 +4,8 @@ use rune::tok::{self, Theme, type_};
 use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Idea, LinkCandidate, Load, Route, STATUS_EDIT,
-    STATUS_FILTERS, Session, Source, status_label, template_label,
+    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -878,6 +878,7 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 content
                     .child(assets_section(state, detail, cx, t, dark))
                     .child(ai_results_section(detail, t, dark))
+                    .child(grants_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark)),
             );
         }
@@ -1932,6 +1933,13 @@ fn assets_section(
     for asset in &detail.assets {
         section = section.child(asset_card(state, asset, cx, detail.is_owner(), t, dark));
     }
+    if let Some(error) = &state.yellow_error {
+        section = section.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
     section
 }
 
@@ -1998,6 +2006,12 @@ fn asset_card(
         }),
     );
     card = card.child(head);
+
+    // A red mark is a hard block and offers no approval; a yellow mark needs
+    // the owner's confirmation of the anonymized preview before it is shared.
+    if owner && asset.yellow && !asset.red {
+        card = card.child(yellow_approval_row(state, asset, t, dark));
+    }
 
     if owner {
         let Some(draft) = state.comment_draft(&asset.id) else {
@@ -2135,6 +2149,184 @@ fn ai_results_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool)
         );
     }
     section
+}
+
+fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El {
+    let id = asset.id.clone();
+    let busy = state.yellow_busy.as_deref() == Some(asset.id.as_str());
+    let mut block = col().key(format!("yellow-{}", asset.id)).w_full().gap(4.0);
+    if asset.yellow_approved {
+        block = block.child(
+            text("Gelbe Vorschau freigegeben – das Bild darf geteilt werden.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else {
+        block = block
+            .child(
+                text(
+                    "Gelb markiert: Das Bild darf erst geteilt werden, wenn du die anonymisierte Vorschau geprüft hast."
+                        .to_owned(),
+                )
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+            )
+            .child(
+                action(
+                    &format!("asset-approve-{id}"),
+                    if busy {
+                        "Wird freigegeben …"
+                    } else {
+                        "Gelbe Vorschau geprüft – freigeben"
+                    },
+                    !busy && state.yellow_busy.is_none(),
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| s.approve_yellow(&id)),
+            );
+    }
+    block
+}
+
+fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    if !detail.is_owner() {
+        return col().gap(0.0);
+    }
+    let active = detail
+        .grants
+        .iter()
+        .filter(|grant| grant.is_active())
+        .count();
+    let mut section = col()
+        .key("grants")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text(format!("Lesefreigaben ({active})"))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Freigegebene Konten dürfen diese Idee lesen.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if detail.grants.is_empty() {
+        section = section.child(
+            text("Noch keine Freigaben.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for grant in &detail.grants {
+        section = section.child(grant_row(state, grant, t, dark));
+    }
+    let can_add = !state.grant_busy && !state.grant_email.text.trim().is_empty();
+    let mut add = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            field(
+                &state.grant_email,
+                "grant-email",
+                "E-Mail-Adresse",
+                "name@beispiel.de",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.grant_email),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(
+                        if state.grant_busy {
+                            "Wird freigegeben …"
+                        } else {
+                            ""
+                        }
+                        .to_owned(),
+                    )
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0),
+                )
+                .child(
+                    action("grant-add", "Freigeben", can_add, true, t, dark)
+                        .on_press(|s: &mut State| s.add_grant()),
+                ),
+        );
+    if let Some(error) = &state.grant_error {
+        add = add.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    if let Some(error) = &state.grant_revoke_error {
+        add = add.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    section.child(add)
+}
+
+fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
+    let id = grant.user_id.clone();
+    let busy = state.grant_revoke_busy.as_deref() == Some(grant.user_id.as_str());
+    let mut line = row()
+        .key(format!("grant-{}", grant.user_id))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .child(text(grant.label()).font(type_::BODY).color(t.text))
+                .child(
+                    text(
+                        if grant.is_active() {
+                            "Lesezugriff"
+                        } else {
+                            "Zurückgezogen"
+                        }
+                        .to_owned(),
+                    )
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        );
+    if grant.is_active() {
+        line = line.child(
+            action(
+                &format!("grant-revoke-{}", grant.user_id),
+                if busy {
+                    "Wird entfernt …"
+                } else {
+                    "Entfernen"
+                },
+                !busy && state.grant_revoke_busy.is_none(),
+                false,
+                t,
+                dark,
+            )
+            .on_press(move |s: &mut State| s.revoke_grant(&id)),
+        );
+    }
+    line
 }
 
 fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
