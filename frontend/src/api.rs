@@ -50,6 +50,8 @@ impl ApiError {
                     "Diktat ist auf diesem Server nicht eingerichtet.".to_owned()
                 }
                 "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
+                "not_yellow" => "Nur ein gelb markiertes Bild braucht eine Freigabe.".to_owned(),
+                "unknown_user" => "Zu dieser E-Mail-Adresse gibt es kein Konto.".to_owned(),
                 "too_large" => "Die Datei ist zu groß.".to_owned(),
                 "unsupported" => "Dieser Dateityp wird nicht unterstützt.".to_owned(),
                 _ if message.is_empty() => "Die Anfrage wurde abgelehnt.".to_owned(),
@@ -148,7 +150,7 @@ impl CaptureSubmission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureOutcome {
     /// Idea and all picked files are stored.
-    Saved,
+    Saved { idea_id: String },
     /// The idea exists, but a file upload failed.
     Partial { idea_id: String, message: String },
     /// Nothing was stored.
@@ -205,8 +207,9 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AIResult, Asset, AssetComment, Board, BoardContent, FromJson, Idea, IdeaDetail, Job, Me,
-        MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
+        AIResult, Asset, AssetComment, Board, BoardContent, FromJson, Grant, Idea, IdeaDetail, Job,
+        LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object,
+        to_json,
     };
     use rune::rune_json::Value;
 
@@ -255,6 +258,23 @@ mod web {
                 asset: value
                     .get("asset")
                     .map(Asset::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct AssetsEnvelope {
+        assets: Vec<Asset>,
+    }
+
+    impl FromJson for AssetsEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                assets: value
+                    .get("assets")
+                    .map(Vec::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -398,7 +418,7 @@ mod web {
                 message: err.message(),
             };
         }
-        CaptureOutcome::Saved
+        CaptureOutcome::Saved { idea_id }
     }
 
     async fn share_task(csrf: &str, share: PendingShare, owner: &str) -> ShareOutcome {
@@ -581,6 +601,69 @@ mod web {
         });
     }
 
+    pub fn approve_yellow(state: &mut State, asset_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.yellow_seq;
+        let asset_id = asset_id.to_owned();
+        let answer_id = asset_id.clone();
+        let path = format!("/api/assets/{asset_id}/yellow-approval");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Asset, ApiError> =
+                match send("POST", &path, Some(&csrf), None, None).await {
+                    Ok(raw) => parse::<AssetEnvelope>(&raw).map(|answer| answer.asset),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_yellow_approval(seq, &answer_id, result));
+        });
+    }
+
+    pub fn create_grant(state: &mut State, idea_id: &str, email: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.grant_seq;
+        let body = object([entry("email", Value::String(email.to_owned()))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/ideas/{idea_id}/grants");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Grant, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_grant_created(seq, result));
+        });
+    }
+
+    pub fn revoke_grant(state: &mut State, idea_id: &str, user_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.grant_revoke_seq;
+        let user_id = user_id.to_owned();
+        let answer_id = user_id.clone();
+        let path = format!("/api/ideas/{idea_id}/grants/{user_id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_grant_revoked(seq, &answer_id, result));
+        });
+    }
+
     pub fn load_boards(state: &mut State, seq: u64) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -760,6 +843,164 @@ mod web {
         wasm_bindgen_futures::spawn_local(async move {
             let outcome = capture_task(&csrf, submission, existing, file).await;
             handle.update_if(move |s, _| s.apply_capture(seq, outcome));
+        });
+    }
+
+    /// How often and how long the app waits for a link fetch.
+    const LINK_POLL_ATTEMPTS: u32 = 15;
+    const LINK_POLL_INTERVAL_MS: i32 = 2000;
+
+    /// Polls the link import until candidates or a final source state arrive.
+    async fn poll_link_status(handle: &rune::AppHandle<State>, idea_id: &str, seq: u64) {
+        let path = format!("/api/ideas/{idea_id}/link-import");
+        for attempt in 0..LINK_POLL_ATTEMPTS {
+            if attempt > 0 {
+                bridge::sleep_ms(LINK_POLL_INTERVAL_MS).await;
+            }
+            match send("GET", &path, None, None, None).await {
+                Ok(raw) => {
+                    let Ok(status) = parse::<LinkStatus>(&raw) else {
+                        continue;
+                    };
+                    let terminal = !status.candidates.is_empty()
+                        || (!status.sources.is_empty()
+                            && status
+                                .sources
+                                .iter()
+                                .all(|source| source.is_ready() || source.is_error()));
+                    handle.update_if(move |s, _| s.apply_link_status(seq, Ok(status)));
+                    if terminal {
+                        return;
+                    }
+                }
+                Err(ApiError::Unauthorized) => {
+                    handle.update_if(move |s, _| {
+                        s.apply_link_status(seq, Err(ApiError::Unauthorized))
+                    });
+                    return;
+                }
+                // A transient network error is retried with the next poll.
+                Err(_) => {}
+            }
+        }
+        handle.update_if(move |s, _| s.apply_link_timeout(seq));
+    }
+
+    /// Stores the link again and restarts the isolated fetch, then polls.
+    pub fn start_link_import(state: &mut State, idea_id: &str, url: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.link_seq;
+        let idea_id = idea_id.to_owned();
+        let body = object([entry("url", Value::String(url.to_owned()))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/ideas/{idea_id}/link-import");
+            match send("POST", &path, Some(&csrf), Some(body), None).await {
+                Ok(_) => {
+                    handle.update_if(move |s, _| s.apply_link_started(seq, Ok(())));
+                    poll_link_status(&handle, &idea_id, seq).await;
+                }
+                Err(err) => {
+                    handle.update_if(move |s, _| s.apply_link_started(seq, Err(err)));
+                }
+            }
+        });
+    }
+
+    /// Polls an already stored link without restarting the fetch.
+    pub fn poll_link_status_now(state: &mut State, idea_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let seq = state.link_seq;
+        let idea_id = idea_id.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            poll_link_status(&handle, &idea_id, seq).await;
+        });
+    }
+
+    /// Turns the selected candidates into assets.
+    pub fn import_link_candidates(state: &mut State, idea_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.link_seq;
+        let ids: Vec<Value> = state
+            .link_selected
+            .iter()
+            .map(|id| Value::String(id.clone()))
+            .collect();
+        let idea_id = idea_id.to_owned();
+        let body = object([entry("ids", Value::Array(ids))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/ideas/{idea_id}/link-candidates/import");
+            let result: Result<Vec<Asset>, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<AssetsEnvelope>(&raw).map(|answer| answer.assets),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_link_imported(seq, result));
+        });
+    }
+
+    /// Drops all pending candidates, keeping the source link.
+    pub fn dismiss_link_candidates(state: &mut State, idea_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.link_seq;
+        let idea_id = idea_id.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/ideas/{idea_id}/link-candidates/dismiss");
+            let result = send("POST", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_link_dismissed(seq, result));
+        });
+    }
+
+    /// Uploads the picked screenshot as a regular asset of the idea.
+    pub fn upload_link_screenshot(state: &mut State, idea_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.link_seq;
+        let idea_id = idea_id.to_owned();
+        let Some(file) = bridge::link_screenshot_value() else {
+            handle.update_if(move |s, _| {
+                s.apply_link_asset(
+                    seq,
+                    Err(ApiError::Client {
+                        code: String::new(),
+                        message: "Bitte wähle zuerst eine Datei.".to_owned(),
+                    }),
+                )
+            });
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = upload_asset(&csrf, &idea_id, file).await;
+            bridge::clear_link_screenshot();
+            handle.update_if(move |s, _| s.apply_link_asset(seq, result));
         });
     }
 
@@ -1036,10 +1277,12 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
-    delete_idea, forget_asset, forget_share, load_board, load_boards, load_idea, load_ideas,
-    load_me, publish_board, request_ai, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_tags, start_dictation,
+    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
+    delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
+    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
+    save_capture, save_comment, save_idea, save_tags, start_dictation, start_link_import,
+    upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1054,6 +1297,9 @@ mod native {
     pub fn save_tags(_: &mut State, _: &str) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
+    pub fn approve_yellow(_: &mut State, _: &str) {}
+    pub fn create_grant(_: &mut State, _: &str, _: &str) {}
+    pub fn revoke_grant(_: &mut State, _: &str, _: &str) {}
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
     pub fn create_board(_: &mut State, _: &str, _: &str) {}
@@ -1068,14 +1314,21 @@ mod native {
     pub fn start_dictation(_: &mut State) {}
     pub fn delete_dictation_asset(_: &mut State) {}
     pub fn forget_asset(_: &State, _: &str) {}
+    pub fn start_link_import(_: &mut State, _: &str, _: &str) {}
+    pub fn poll_link_status_now(_: &mut State, _: &str) {}
+    pub fn import_link_candidates(_: &mut State, _: &str) {}
+    pub fn dismiss_link_candidates(_: &mut State, _: &str) {}
+    pub fn upload_link_screenshot(_: &mut State, _: &str) {}
     pub fn request_ai(_: &mut State, _: &str, _: &str) {}
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
-    delete_idea, forget_asset, forget_share, load_board, load_boards, load_idea, load_ideas,
-    load_me, publish_board, request_ai, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_tags, start_dictation,
+    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
+    delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
+    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
+    save_capture, save_comment, save_idea, save_tags, start_dictation, start_link_import,
+    upload_link_screenshot,
 };
 
 #[cfg(test)]
@@ -1105,6 +1358,26 @@ mod tests {
             message: "unknown status".to_owned(),
         };
         assert_eq!(err.message(), "unknown status");
+    }
+
+    #[test]
+    fn media_and_grant_codes_get_german_texts() {
+        let unknown_user = ApiError::Client {
+            code: "unknown_user".to_owned(),
+            message: "no account with this email".to_owned(),
+        };
+        assert_eq!(
+            unknown_user.message(),
+            "Zu dieser E-Mail-Adresse gibt es kein Konto."
+        );
+        let not_yellow = ApiError::Client {
+            code: "not_yellow".to_owned(),
+            message: "only a yellow marked asset needs an approval".to_owned(),
+        };
+        assert_eq!(
+            not_yellow.message(),
+            "Nur ein gelb markiertes Bild braucht eine Freigabe."
+        );
     }
 
     #[test]

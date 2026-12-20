@@ -3,7 +3,6 @@ package api
 import (
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -83,8 +82,8 @@ func (s *Server) createIdea(w http.ResponseWriter, r *http.Request) {
 	}
 	sourceURL := strings.TrimSpace(req.SourceURL)
 	if sourceURL != "" {
-		u, err := url.Parse(sourceURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		var ok bool
+		if sourceURL, ok = validSourceURL(sourceURL); !ok {
 			s.fail(w, r, http.StatusBadRequest, "invalid_source_url", "source_url must be an http(s) link without credentials")
 			return
 		}
@@ -100,6 +99,10 @@ func (s *Server) createIdea(w http.ResponseWriter, r *http.Request) {
 			s.internal(w, r, err)
 			return
 		}
+		if err := s.store.SetSourceStatus(r.Context(), sourceID, "pending", ""); err != nil {
+			s.internal(w, r, err)
+			return
+		}
 		if _, err := s.store.EnqueueJob(r.Context(), user.ID, "link-import",
 			"link-import:"+sourceID, linkimport.JobPayload{IdeaID: idea.ID, URL: sourceURL}); err != nil {
 			s.internal(w, r, err)
@@ -110,14 +113,15 @@ func (s *Server) createIdea(w http.ResponseWriter, r *http.Request) {
 }
 
 type ideaDetail struct {
-	Idea        store.Idea                   `json:"idea"`
-	Role        string                       `json:"role"`
-	Assets      any                          `json:"assets"`
-	Sources     []map[string]string          `json:"sources,omitempty"`
-	Comments    map[string]map[string]string `json:"comments,omitempty"`
-	AIResults   []map[string]any             `json:"ai_results,omitempty"`
-	Grants      []map[string]string          `json:"grants,omitempty"`
-	PersonLinks []store.PersonLink           `json:"person_links,omitempty"`
+	Idea           store.Idea                   `json:"idea"`
+	Role           string                       `json:"role"`
+	Assets         any                          `json:"assets"`
+	Sources        []map[string]string          `json:"sources,omitempty"`
+	LinkCandidates []store.LinkCandidate        `json:"link_candidates,omitempty"`
+	Comments       map[string]map[string]string `json:"comments,omitempty"`
+	AIResults      []map[string]any             `json:"ai_results,omitempty"`
+	Grants         []map[string]string          `json:"grants,omitempty"`
+	PersonLinks    []store.PersonLink           `json:"person_links,omitempty"`
 }
 
 func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +151,10 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 	}
 	detail.Assets = assets
 	if detail.Sources, err = s.store.Sources(r.Context(), id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if detail.LinkCandidates, err = s.store.LinkCandidates(r.Context(), user.ID, id); err != nil {
 		s.internal(w, r, err)
 		return
 	}

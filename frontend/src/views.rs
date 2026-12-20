@@ -4,10 +4,13 @@ use rune::tok::{self, Theme, type_};
 use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS,
-    Session, status_label, template_label,
+    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, status_label, template_label,
 };
-use crate::state::{AiPhase, CommentDraft, DictationPhase, SaveState, SectionDraft, State};
+use crate::state::{
+    AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
+    State,
+};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -867,12 +870,15 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 .child(detail_editor(state, detail, t, dark));
             if detail.is_owner() {
                 content = content
+                    .child(link_import_card(state, cx, t, dark))
                     .child(dictation_card(state, t, dark))
                     .child(ai_card(state, detail, t, dark));
             }
             body = body.child(
                 content
                     .child(assets_section(state, detail, cx, t, dark))
+                    .child(ai_results_section(detail, t, dark))
+                    .child(grants_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark)),
             );
         }
@@ -1183,6 +1189,275 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
     line
 }
 
+// --- link import -----------------------------------------------------------
+
+fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+    let phase = state.link_phase;
+    let busy = matches!(phase, LinkPhase::Importing | LinkPhase::Saving);
+    let mut card = col()
+        .key("link-import")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(text("Linkimport").font(type_::TITLE).color(t.text));
+
+    for source in &state.link_sources {
+        card = card.child(source_row(source, t));
+    }
+
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                field(&state.link_url, "link-url", "Link", "https://…", true, t)
+                    .grow(1.0)
+                    .on_edit(|s: &mut State| &mut s.link_url),
+            )
+            .child(
+                action(
+                    "link-fetch",
+                    if busy { "Abrufen …" } else { "Link abrufen" },
+                    !busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.start_link_import()),
+            ),
+    );
+
+    if phase == LinkPhase::Importing {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Link wird abgerufen …")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(
+                    action("link-poll", "Erneut prüfen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.poll_link_import()),
+                ),
+        );
+    }
+    if let Some(error) = &state.link_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+        card = card.child(row().w_full().gap(8.0).flex_wrap().child(
+            action("link-retry", "Erneut versuchen", !busy, true, t, dark).on_press(
+                |s: &mut State| {
+                    if s.link_candidates.is_empty() {
+                        s.start_link_import();
+                    } else {
+                        s.import_link_candidates();
+                    }
+                },
+            ),
+        ));
+    }
+    if phase == LinkPhase::Saving {
+        card = card.child(
+            text("Wird gespeichert …")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if let Some(notice) = &state.link_notice {
+        card = card.child(
+            text(notice.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+
+    if phase == LinkPhase::Ready {
+        if state.link_candidates.is_empty() {
+            card = card.child(
+                text("Keine Bilder gefunden. Du kannst einen Screenshot hinzufügen.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        } else {
+            card = card.child(candidate_picker(state, cx, t, dark));
+        }
+    }
+    card.child(screenshot_row(state, t, dark))
+}
+
+fn source_row(source: &Source, t: Theme) -> El {
+    let status = if source.is_error() {
+        if source.error.is_empty() {
+            "Abruf fehlgeschlagen"
+        } else {
+            source.error.as_str()
+        }
+    } else if source.is_ready() {
+        "Abgerufen"
+    } else {
+        "Wird abgerufen …"
+    };
+    let mut row = col().w_full().gap(2.0);
+    if !source.title.is_empty() {
+        row = row.child(text(source.title.clone()).font(type_::LABEL).color(t.text));
+    }
+    row.child(
+        text(source.url.clone())
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    )
+    .child(
+        text(status.to_owned())
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    )
+}
+
+fn candidate_picker(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+    let mut picker = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Bilder der Seite")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            text("Wähle aus, welche Bilder zur Idee gehören.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    for (index, candidate) in state.link_candidates.iter().enumerate() {
+        picker = picker.child(candidate_row(state, candidate, index, cx, t, dark));
+    }
+    picker.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                action(
+                    "link-import-selected",
+                    &format!("Auswahl übernehmen ({})", state.link_selected.len()),
+                    !state.link_selected.is_empty(),
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.import_link_candidates()),
+            )
+            .child(
+                action("link-dismiss", "Alle verwerfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.dismiss_link_candidates()),
+            ),
+    )
+}
+
+fn candidate_row(
+    state: &State,
+    candidate: &LinkCandidate,
+    index: usize,
+    cx: &mut Cx<State>,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let selected = state.link_selected.contains(&candidate.id);
+    let id = candidate.id.clone();
+    let mut meta = format!("Bild {}", index + 1);
+    if !candidate.dimensions().is_empty() {
+        meta.push_str(&format!(" · {}", candidate.dimensions()));
+    }
+    meta.push_str(&format!(" · {}", candidate.size_label()));
+    let mut row = row()
+        .key(format!("candidate-{}", candidate.id))
+        .role("checkbox")
+        .checked(selected)
+        .label(format!("Bild {} auswählen", index + 1))
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .padding(8.0)
+        .radius(10.0)
+        .fill(if selected { t.control_track } else { t.bg })
+        .on_press(move |s: &mut State| s.toggle_link_candidate(&id));
+    if let Some(cache) = state.images.as_ref() {
+        let preview = cache.url(&candidate.preview_path(), 56.0, cx.env().scale);
+        row = row.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+    }
+    row.child(
+        col()
+            .gap(2.0)
+            .grow(1.0)
+            .shrink()
+            .child(
+                text(candidate.host().to_owned())
+                    .font(type_::BODY)
+                    .color(t.text),
+            )
+            .child(text(meta).font(type_::LABEL).color(t.text_secondary)),
+    )
+    .child(
+        text(if selected { "✓" } else { "○" })
+            .font(type_::BODY)
+            .color(if selected {
+                tok::accent(0, dark)
+            } else {
+                t.text_secondary
+            }),
+    )
+}
+
+fn screenshot_row(state: &State, t: Theme, dark: bool) -> El {
+    let busy = matches!(state.link_phase, LinkPhase::Importing | LinkPhase::Saving);
+    let mut row = row().w_full().gap(8.0).center_y().flex_wrap().child(
+        action(
+            "link-screenshot-pick",
+            "Screenshot wählen",
+            !busy,
+            false,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.pick_link_screenshot()),
+    );
+    if let Some(file) = &state.link_screenshot {
+        row = row
+            .child(
+                text(format!("{} · {}", file.name, file.size_label()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                action("link-screenshot-remove", "Entfernen", !busy, false, t, dark)
+                    .on_press(|s: &mut State| s.remove_link_screenshot()),
+            )
+            .child(
+                action(
+                    "link-screenshot-upload",
+                    "Screenshot hinzufügen",
+                    !busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.upload_link_screenshot()),
+            );
+    }
+    row
+}
+
 // --- dictation -------------------------------------------------------------
 
 fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
@@ -1250,6 +1525,46 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
                         .fill(t.control_track)
                         .child(text(transcript.clone()).font(type_::BODY).color(t.text)),
                 ),
+        );
+    }
+    if let Some(detail) = state.detail.ready() {
+        let mut targets = row().w_full().gap(6.0).flex_wrap();
+        targets = targets.child(
+            chip(
+                "dictation-target-idea",
+                "Idee-Notiz",
+                state.dictation_target == DictationTarget::Idea,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.select_dictation_target(DictationTarget::Idea)),
+        );
+        for asset in detail.assets.iter().filter(|asset| asset.kind != "audio") {
+            let id = asset.id.clone();
+            let active = state.dictation_target == DictationTarget::Asset(id.clone());
+            targets = targets.child(
+                chip(
+                    &format!("dictation-target-{id}"),
+                    asset.display_name(),
+                    active,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| {
+                    s.select_dictation_target(DictationTarget::Asset(id.clone()))
+                }),
+            );
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(format!("Ziel: {}", state.dictation_target_label()))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(targets),
         );
     }
     if let Some(error) = &state.dictation_error {
@@ -1324,8 +1639,12 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         action(
                             "dictation-accept",
-                            "Übernehmen",
-                            state.dictation_note_target().is_some(),
+                            if state.dictation_target_asset().is_some() {
+                                "In Datei-Notiz übernehmen"
+                            } else {
+                                "In Idee-Notiz übernehmen"
+                            },
+                            state.can_accept_dictation(),
                             true,
                             t,
                             dark,
@@ -1614,6 +1933,13 @@ fn assets_section(
     for asset in &detail.assets {
         section = section.child(asset_card(state, asset, cx, detail.is_owner(), t, dark));
     }
+    if let Some(error) = &state.yellow_error {
+        section = section.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
     section
 }
 
@@ -1681,23 +2007,37 @@ fn asset_card(
     );
     card = card.child(head);
 
+    // A red mark is a hard block and offers no approval; a yellow mark needs
+    // the owner's confirmation of the anonymized preview before it is shared.
+    if owner && asset.yellow && !asset.red {
+        card = card.child(yellow_approval_row(state, asset, t, dark));
+    }
+
     if owner {
         let Some(draft) = state.comment_draft(&asset.id) else {
             return card;
         };
-        let busy = state.comment_busy.contains(&asset.id);
-        card = card.child(comment_editor(&asset.id, draft, busy, t, dark));
+        let dirty = state.comment_dirty(&asset.id);
+        card = card.child(comment_editor(&asset.id, draft, dirty, t, dark));
     }
     card
 }
 
-fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, dark: bool) -> El {
+fn comment_editor(asset_id: &str, draft: &CommentDraft, dirty: bool, t: Theme, dark: bool) -> El {
     let id = asset_id.to_owned();
     let mut fields = col().w_full().gap(6.0);
     for (name, label) in COMMENT_FIELDS {
         let edit = draft.field(name);
         let field_id = id.clone();
         let field_name = name.to_owned();
+        let note_id = id.clone();
+        if name == "take" {
+            fields = fields.child(
+                text("Vorgaben für die nächste Variante")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
         fields = fields.child(
             col()
                 .w_full()
@@ -1719,37 +2059,48 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, da
                     // The card is white; a white input would be invisible.
                     .fill(t.bg)
                     .min_h(36.0)
+                    // Same limits as the comment endpoint.
+                    .max_len(if name == "raw" { 2000 } else { 1000 })
                     .on_edit(move |s: &mut State| {
                         s.comment_draft_mut(&field_id).field_mut(&field_name)
+                    })
+                    .on_input_change(move |s: &mut State, _tx: &mut Tx| {
+                        s.note_comment_edit(&note_id)
                     }),
                 ),
         );
     }
+    let status = if draft.busy {
+        "Wird gespeichert …".to_owned()
+    } else if let Some(error) = &draft.error {
+        error.clone()
+    } else if draft.saved && !dirty {
+        "Gespeichert.".to_owned()
+    } else if dirty {
+        "Noch nicht gespeichert.".to_owned()
+    } else {
+        String::new()
+    };
     fields.child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                text(
-                    if busy {
-                        "Wird gespeichert …"
-                    } else if draft.saved {
-                        "Gespeichert."
+                text(status)
+                    .font(type_::LABEL)
+                    .color(if draft.error.is_some() && !draft.busy {
+                        tok::accent(2, dark)
                     } else {
-                        ""
-                    }
-                    .to_owned(),
-                )
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .grow(1.0),
+                        t.text_secondary
+                    })
+                    .grow(1.0),
             )
             .child(
                 action(
                     &format!("comment-save-{id}"),
-                    "Kommentar speichern",
-                    !busy,
+                    "Notizen speichern",
+                    !draft.busy && dirty,
                     false,
                     t,
                     dark,
@@ -1757,6 +2108,225 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, busy: bool, t: Theme, da
                 .on_press(move |s: &mut State| s.save_comment(&id)),
             ),
     )
+}
+
+fn ai_results_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
+    if detail.ai_results.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(text("KI-Ergebnisse").font(type_::TITLE).color(t.text))
+        .child(
+            text("Gespeicherte Ergebnisse der KI – nur lesbar.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    for result in &detail.ai_results {
+        let mut head = row().w_full().gap(6.0).center_y().child(
+            text(result.kind_label())
+                .font(type_::LABEL)
+                .color(t.text)
+                .grow(1.0),
+        );
+        if !result.date_label().is_empty() {
+            head = head.child(
+                text(result.date_label().to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        section = section.child(
+            el().key(format!("ai-result-{}", result.id))
+                .w_full()
+                .padding(10.0)
+                .radius(10.0)
+                .fill(t.card)
+                .child(head)
+                .child(text(result.display_text()).font(type_::BODY).color(t.text)),
+        );
+    }
+    section
+}
+
+fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El {
+    let id = asset.id.clone();
+    let busy = state.yellow_busy.as_deref() == Some(asset.id.as_str());
+    let mut block = col().key(format!("yellow-{}", asset.id)).w_full().gap(4.0);
+    if asset.yellow_approved {
+        block = block.child(
+            text("Gelbe Vorschau freigegeben – das Bild darf geteilt werden.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else {
+        block = block
+            .child(
+                text(
+                    "Gelb markiert: Das Bild darf erst geteilt werden, wenn du die anonymisierte Vorschau geprüft hast."
+                        .to_owned(),
+                )
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+            )
+            .child(
+                action(
+                    &format!("asset-approve-{id}"),
+                    if busy {
+                        "Wird freigegeben …"
+                    } else {
+                        "Gelbe Vorschau geprüft – freigeben"
+                    },
+                    !busy && state.yellow_busy.is_none(),
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| s.approve_yellow(&id)),
+            );
+    }
+    block
+}
+
+fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    if !detail.is_owner() {
+        return col().gap(0.0);
+    }
+    let active = detail
+        .grants
+        .iter()
+        .filter(|grant| grant.is_active())
+        .count();
+    let mut section = col()
+        .key("grants")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text(format!("Lesefreigaben ({active})"))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Freigegebene Konten dürfen diese Idee lesen.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if detail.grants.is_empty() {
+        section = section.child(
+            text("Noch keine Freigaben.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for grant in &detail.grants {
+        section = section.child(grant_row(state, grant, t, dark));
+    }
+    let can_add = !state.grant_busy && !state.grant_email.text.trim().is_empty();
+    let mut add = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            field(
+                &state.grant_email,
+                "grant-email",
+                "E-Mail-Adresse",
+                "name@beispiel.de",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.grant_email),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(
+                        if state.grant_busy {
+                            "Wird freigegeben …"
+                        } else {
+                            ""
+                        }
+                        .to_owned(),
+                    )
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0),
+                )
+                .child(
+                    action("grant-add", "Freigeben", can_add, true, t, dark)
+                        .on_press(|s: &mut State| s.add_grant()),
+                ),
+        );
+    if let Some(error) = &state.grant_error {
+        add = add.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    if let Some(error) = &state.grant_revoke_error {
+        add = add.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    section.child(add)
+}
+
+fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
+    let id = grant.user_id.clone();
+    let busy = state.grant_revoke_busy.as_deref() == Some(grant.user_id.as_str());
+    let mut line = row()
+        .key(format!("grant-{}", grant.user_id))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .child(text(grant.label()).font(type_::BODY).color(t.text))
+                .child(
+                    text(
+                        if grant.is_active() {
+                            "Lesezugriff"
+                        } else {
+                            "Zurückgezogen"
+                        }
+                        .to_owned(),
+                    )
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        );
+    if grant.is_active() {
+        line = line.child(
+            action(
+                &format!("grant-revoke-{}", grant.user_id),
+                if busy {
+                    "Wird entfernt …"
+                } else {
+                    "Entfernen"
+                },
+                !busy && state.grant_revoke_busy.is_none(),
+                false,
+                t,
+                dark,
+            )
+            .on_press(move |s: &mut State| s.revoke_grant(&id)),
+        );
+    }
+    line
 }
 
 fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
