@@ -840,6 +840,8 @@ fn board_publish_shows_links_and_revoke_hides_them() {
     assert!(rt.find("copy-url").is_some());
     assert!(rt.find("open-pdf").is_some());
 
+    // Revoking lives in the share settings behind "Mehr".
+    press(&mut rt, "publication-more");
     press(&mut rt, "revoke");
     assert!(rt.state.board_busy);
     assert!(rt.state.apply_revoked(1, Ok(())));
@@ -916,9 +918,40 @@ fn board_sections_and_blocks_can_be_reordered_and_edited() {
 }
 
 #[test]
+fn an_empty_image_frame_takes_the_next_picture() {
+    let mut state = board_state();
+    state.add_image_block(0);
+    let frame = state.board_sections[0].blocks.len() - 1;
+    assert_eq!(state.board_sections[0].blocks[frame].kind, "image");
+    assert!(state.board_sections[0].blocks[frame].asset_id.is_empty());
+
+    state.set_board_target(0);
+    state.add_idea_block("idea_1", true);
+    // The empty frame is filled instead of a second picture being stacked.
+    assert_eq!(state.board_sections[0].blocks.len(), frame + 1);
+    assert_eq!(state.board_sections[0].blocks[frame].asset_id, "asset_1");
+    assert_eq!(state.board_sections[0].blocks[frame].idea_id, "idea_1");
+}
+
+#[test]
+fn a_single_section_has_no_sort_or_remove_actions() {
+    let mut state = board_state();
+    state.board_sections.truncate(1);
+    state.board_target = 0;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("section-up-0").is_none());
+    assert!(rt.find("section-down-0").is_none());
+    assert!(rt.find("section-remove-0").is_none());
+}
+
+#[test]
 fn board_delete_arms_then_leaves_the_board() {
     let mut rt = runtime(board_state());
     rt.frame(0.0);
+    // Deleting is destructive: it only appears under "Mehr".
+    assert!(rt.find("board-delete").is_none());
+    press(&mut rt, "board-more");
     press(&mut rt, "board-delete");
     assert!(rt.state.board_delete_armed);
     press(&mut rt, "board-delete");
