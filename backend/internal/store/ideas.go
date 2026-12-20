@@ -456,12 +456,15 @@ type SharedAsset struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// SharedAssets lists assets visible to a reader: only images that are not
-// red and belong to the granted idea.
+// SharedAssets lists assets visible to a reader: only images of the granted
+// idea that are not red and whose yellow mark was approved by the owner.
 func (s *Store) SharedAssets(ctx context.Context, ideaID string) ([]SharedAsset, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id, kind, mime, width, height, yellow, created_at
-		FROM assets WHERE idea_id = ? AND kind = 'image' AND red = 0 ORDER BY created_at`, ideaID)
+		FROM assets
+		WHERE idea_id = ? AND kind = 'image' AND red = 0
+		  AND (yellow = 0 OR yellow_approved = 1)
+		ORDER BY created_at`, ideaID)
 	if err != nil {
 		return nil, err
 	}

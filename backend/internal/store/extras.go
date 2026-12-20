@@ -103,8 +103,8 @@ func (s *Store) PublicationAssets(ctx context.Context, publicationID string) ([]
 }
 
 // PublicationBlocked reports whether any asset of the stand is blocked now.
-// A red mark blocks it, and so does a missing asset: deleting an asset must
-// never resurrect an old stand that still references it. The frozen
+// Red, unapproved yellow and a missing asset all block it: deleting an asset
+// must never resurrect an old stand that still references it, and the frozen
 // publication_assets row keeps that dependency after the asset row is gone.
 // It is the race check after a snapshot was written and is repeated on every
 // public request.
@@ -113,7 +113,7 @@ func (s *Store) PublicationBlocked(ctx context.Context, publicationID string) (b
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM publication_assets pa
 		LEFT JOIN assets a ON a.id = pa.asset_id
-		WHERE pa.publication_id = ? AND (a.id IS NULL OR a.red = 1)`, publicationID).Scan(&n)
+		WHERE pa.publication_id = ? AND (a.id IS NULL OR `+blockedAssetSQL+`)`, publicationID).Scan(&n)
 	return n > 0, err
 }
 

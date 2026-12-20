@@ -140,7 +140,8 @@ func (im *Importer) prepareImage(res *Result, data []byte, maxPixels int64) erro
 }
 
 // PreviewName is the cleaned preview of an original. It contains no metadata
-// and no original file name, so it is safe for the yellow sharing path.
+// and no original file name, so it is the anonymized preview the owner
+// reviews and explicitly approves before a yellow asset is shared.
 func PreviewName(stored string) string { return stored + ".jpg" }
 
 // OriginalPath is where the untouched upload lives (never served).

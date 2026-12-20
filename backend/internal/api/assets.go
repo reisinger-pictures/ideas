@@ -146,10 +146,11 @@ func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A red mark blocks every derivative for third parties, even when the
-	// reader holds a grant on the idea; the owner still sees their own file.
-	// Yellow stays visible until the anonymized-preview approval exists
-	// (tracked in I05).
-	if a.Kind != "image" || (a.Red && a.OwnerID != user.ID) {
+	// reader holds a grant on the idea. A yellow mark is only shareable after
+	// the owner approved the anonymized preview. The owner always sees their
+	// own file.
+	blocked := a.Red || (a.Yellow && !a.YellowApproved)
+	if a.Kind != "image" || (blocked && a.OwnerID != user.ID) {
 		s.notFound(w, r)
 		return
 	}
@@ -169,6 +170,28 @@ func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `inline; filename="preview.jpg"`)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeContent(w, r, "preview.jpg", info.ModTime(), f)
+}
+
+// approveYellow records that the owner reviewed the cleaned, metadata-free
+// preview of a yellow marked asset and wants it shared. A red mark stays a
+// hard block; an asset without a yellow mark needs no approval.
+func (s *Server) approveYellow(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	a, err := s.store.Asset(r.Context(), user.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	if !a.Yellow {
+		s.fail(w, r, http.StatusUnprocessableEntity, "not_yellow", "only a yellow marked asset needs an approval")
+		return
+	}
+	updated, err := s.store.SetYellowApproved(r.Context(), user.ID, a.ID, true)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"asset": updated})
 }
 
 func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
