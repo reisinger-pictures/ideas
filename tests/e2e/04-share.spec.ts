@@ -54,10 +54,7 @@ test.describe.serial('Teilen', () => {
       await guestPage.goto(publication.guestUrl);
 
       const field = guestPage.locator('input[type="password"], input[name="password"]').first();
-      if ((await field.count()) === 0) {
-        test.skip(true, 'Passwortschutz ist im Backend noch nicht umgesetzt');
-        return;
-      }
+      await expect(field, 'a protected publication asks for the password').toBeVisible();
       await field.fill(password);
       await field.press('Enter');
       await expect(guestPage.locator('body')).toContainText(title);
