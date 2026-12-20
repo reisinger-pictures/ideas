@@ -30,7 +30,7 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Moodboard', exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
 
-      const title = page.getByRole('textbox', { name: 'Titel', exact: true });
+      const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
       await expect(title).toHaveValue(firstTitle);
       await title.fill(renamed);
       await page.getByRole('button', { name: 'Bildpaare', exact: true }).click();
@@ -75,7 +75,7 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Moodboards öffnen', exact: true }).click();
       await page.getByRole('button', { name: renamed, exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
-      await expect(page.getByRole('textbox', { name: 'Titel', exact: true })).toHaveValue(
+      await expect(page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true })).toHaveValue(
         renamed,
       );
       const blockTexts = page.getByRole('textbox', { name: 'Text', exact: true });
@@ -87,7 +87,7 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Zurück', exact: true }).click();
       await page.getByRole('button', { name: 'Zurück', exact: true }).click();
       await expect(ideaCard(page, firstTitle)).toBeVisible();
-      await page.getByRole('button', { name: 'Ideen auswählen', exact: true }).click();
+      await page.getByRole('button', { name: 'Moodboard zusammenstellen', exact: true }).click();
       await expect(mirror(page)).toContainText(/0 von \d+ Ideen ausgewählt/);
       await ideaCard(page, firstTitle).click();
       await expect(mirror(page)).toContainText(/1 von \d+ Ideen ausgewählt/);
@@ -98,9 +98,9 @@ test.describe.serial('Moodboard-Editor', () => {
       await page
         .getByRole('textbox', { name: 'Titel (optional)', exact: true })
         .fill(generated);
-      await page.getByRole('button', { name: 'Moodboard erzeugen', exact: true }).click();
+      await page.getByRole('button', { name: 'Moodboard erstellen', exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
-      await expect(page.getByRole('textbox', { name: 'Titel', exact: true })).toHaveValue(
+      await expect(page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true })).toHaveValue(
         generated,
       );
 
