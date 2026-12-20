@@ -151,7 +151,8 @@ Tabellen hängen über `owner_id` an `users`.
 | `idea_revisions` | nachvollziehbare Fassungen einer Idee | über `idea_id` |
 | `assets` | Original-Metadaten (Art, MIME, Größe, Maße, SHA-256, Rot/Gelb) | `owner_id`, `idea_id` |
 | `idea_assets` | Zuordnung Bild ↔ Idee mit Rohtext und Übernehmen/Ändern/Vermeiden | über beide |
-| `sources` | importierte Links mit Titel und Abrufzeit | über `idea_id` |
+| `sources` | importierte Links mit Titel, Abrufzeit, Status und Fehlerhinweis | über `idea_id` |
+| `link_candidates` | abgerufene Bildkandidaten eines Links bis zur Auswahl, mit Original und bereinigter Vorschau | `owner_id`, `idea_id`, `source_id` |
 | `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
 | `person_links` | privater Vermerk zu einer Person; gewährt nie Zugriff | `owner_id` |
 | `idea_grants` | explizites Leserecht für ein benanntes Konto, widerrufbar | `grantee_user_id` |
@@ -170,7 +171,9 @@ Linkimport) und einen Index auf `publication_assets(asset_id)` für die Sperrpr�
 Veröffentlichung. `0003_publication_snapshot.sql` löst die Veröffentlichungs-Medien vom
 Asset-Lebenszyklus. `0004_asset_identity.sql` macht Uploads idempotent: eindeutig über
 `(owner_id, idea_id, sha256)`, sodass ein wiederholter Upload dieselbe Asset-Zeile trifft und
-`store.CreateAsset` beide Inserts in einer Transaktion ausführt.
+`store.CreateAsset` beide Inserts in einer Transaktion ausführt. `0005_link_candidates.sql`
+legt die Kandidaten eines Linkimports ab (Bytes in der Zeile, damit ein verworfener Kandidat
+nichts auf der Platte hinterlässt) und ergänzt Status und Fehlerhinweis an `sources`.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -186,6 +189,7 @@ Baum erkennbar sind:
 | Anmeldung | Login-Start, `/auth/callback`, Logout, Test-Login | Browser; Test-Login nur Loopback im Testmodus |
 | Ideen | Anlegen, Lesen, Ändern, Löschen, Status, Archiv, Tags, Favoriten, Suche | angemeldetes Konto, eigentümergebunden |
 | Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen | Eigentümer; Leser nur freigegebene Felder |
+| Linkimport | Link abrufen, Status, Bildkandidaten ansehen, auswählen, verwerfen | Eigentümer |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern, Ergebnis übernehmen | Eigentümer, nur zulässige Assets |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
@@ -202,8 +206,8 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0004_asset_identity.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
-  Sessions, Benutzer und Extras.
+  (`0001_init.sql` bis `0005_link_candidates.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  Sessions, Benutzer, Linkkandidaten und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.
 - `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
@@ -213,8 +217,9 @@ Vorhanden:
 - `backend/internal/publication`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` – unveränderliche
   Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer
   Linkimport und der Lease-basierte Job-Runner.
-- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren und Bildnotizen,
-  Moodboards, Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und Anbindung an die API.
+- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen und
+  Linkimport-Auswahl, Moodboards, Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und
+  Anbindung an die API.
 - `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger

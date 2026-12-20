@@ -91,8 +91,24 @@ pub fn load_pending_shares(state: &mut State) {
     }
 }
 
+/// Where a file picked through the hidden input belongs.
+#[derive(Clone, Copy)]
+enum PickTarget {
+    Capture,
+    LinkScreenshot,
+}
+
 /// Opens the hidden file input; the browser reports the choice back into state.
 pub fn pick_file(state: &mut State, accept: &str) {
+    pick(state, accept, PickTarget::Capture);
+}
+
+/// Opens the hidden file input for a screenshot of the link import.
+pub fn pick_link_screenshot(state: &mut State) {
+    pick(state, "image/*", PickTarget::LinkScreenshot);
+}
+
+fn pick(state: &mut State, accept: &str, target: PickTarget) {
     #[cfg(target_arch = "wasm32")]
     {
         let Some(handle) = state.handle.clone() else {
@@ -102,14 +118,22 @@ pub fn pick_file(state: &mut State, accept: &str) {
         wasm_bindgen_futures::spawn_local(async move {
             if let Some(file) = pick_file_value(&accept).await {
                 let info = file_info(&file);
-                store_picked_file(Some(file));
-                handle.update_if(move |s, _| s.set_picked_file(Some(info)));
+                match target {
+                    PickTarget::Capture => {
+                        store_picked_file(Some(file));
+                        handle.update_if(move |s, _| s.set_picked_file(Some(info)));
+                    }
+                    PickTarget::LinkScreenshot => {
+                        store_link_screenshot(Some(file));
+                        handle.update_if(move |s, _| s.set_link_screenshot(Some(info)));
+                    }
+                }
             }
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (state, accept);
+        let _ = (state, accept, target);
     }
 }
 
@@ -117,6 +141,12 @@ pub fn pick_file(state: &mut State, accept: &str) {
 pub fn clear_picked_file() {
     #[cfg(target_arch = "wasm32")]
     store_picked_file(None);
+}
+
+/// Forgets the picked link screenshot.
+pub fn clear_link_screenshot() {
+    #[cfg(target_arch = "wasm32")]
+    store_link_screenshot(None);
 }
 
 /// Asks for the microphone and starts recording; the answer comes back into state.
@@ -202,6 +232,12 @@ pub fn clear_recorded_audio() {
 #[cfg(target_arch = "wasm32")]
 pub fn picked_file_value() -> Option<wasm_bindgen::JsValue> {
     PICKED_FILE.with(|slot| slot.borrow().clone())
+}
+
+/// The picked screenshot `File` of the link import.
+#[cfg(target_arch = "wasm32")]
+pub fn link_screenshot_value() -> Option<wasm_bindgen::JsValue> {
+    LINK_SCREENSHOT.with(|slot| slot.borrow().clone())
 }
 
 /// Waits without blocking the UI thread; used between transcript polls.
@@ -368,6 +404,8 @@ pub use imp::{
 std::thread_local! {
     static PICKED_FILE: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
         const { std::cell::RefCell::new(None) };
+    static LINK_SCREENSHOT: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
+        const { std::cell::RefCell::new(None) };
     static RECORDED_AUDIO: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -375,6 +413,11 @@ std::thread_local! {
 #[cfg(target_arch = "wasm32")]
 fn store_picked_file(file: Option<wasm_bindgen::JsValue>) {
     PICKED_FILE.with(|slot| *slot.borrow_mut() = file);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_link_screenshot(file: Option<wasm_bindgen::JsValue>) {
+    LINK_SCREENSHOT.with(|slot| *slot.borrow_mut() = file);
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -4,10 +4,10 @@ use rune::tok::{self, Theme, type_};
 use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::models::{
-    Asset, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS, Session,
-    status_label,
+    Asset, Board, COMMENT_FIELDS, Idea, LinkCandidate, Load, Route, STATUS_EDIT, STATUS_FILTERS,
+    Session, Source, status_label,
 };
-use crate::state::{CommentDraft, DictationPhase, State};
+use crate::state::{CommentDraft, DictationPhase, LinkPhase, State};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -640,7 +640,9 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 .scroll_edge_fade(12.0)
                 .child(detail_editor(state, detail, t, dark));
             if detail.is_owner() {
-                content = content.child(dictation_card(state, t, dark));
+                content = content
+                    .child(link_import_card(state, cx, t, dark))
+                    .child(dictation_card(state, t, dark));
             }
             body = body.child(
                 content
@@ -781,6 +783,275 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         );
     }
     card
+}
+
+// --- link import -----------------------------------------------------------
+
+fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+    let phase = state.link_phase;
+    let busy = matches!(phase, LinkPhase::Importing | LinkPhase::Saving);
+    let mut card = col()
+        .key("link-import")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(text("Linkimport").font(type_::TITLE).color(t.text));
+
+    for source in &state.link_sources {
+        card = card.child(source_row(source, t));
+    }
+
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                field(&state.link_url, "link-url", "Link", "https://…", true, t)
+                    .grow(1.0)
+                    .on_edit(|s: &mut State| &mut s.link_url),
+            )
+            .child(
+                action(
+                    "link-fetch",
+                    if busy { "Abrufen …" } else { "Link abrufen" },
+                    !busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.start_link_import()),
+            ),
+    );
+
+    if phase == LinkPhase::Importing {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Link wird abgerufen …")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(
+                    action("link-poll", "Erneut prüfen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.poll_link_import()),
+                ),
+        );
+    }
+    if let Some(error) = &state.link_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+        card = card.child(row().w_full().gap(8.0).flex_wrap().child(
+            action("link-retry", "Erneut versuchen", !busy, true, t, dark).on_press(
+                |s: &mut State| {
+                    if s.link_candidates.is_empty() {
+                        s.start_link_import();
+                    } else {
+                        s.import_link_candidates();
+                    }
+                },
+            ),
+        ));
+    }
+    if phase == LinkPhase::Saving {
+        card = card.child(
+            text("Wird gespeichert …")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if let Some(notice) = &state.link_notice {
+        card = card.child(
+            text(notice.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+
+    if phase == LinkPhase::Ready {
+        if state.link_candidates.is_empty() {
+            card = card.child(
+                text("Keine Bilder gefunden. Du kannst einen Screenshot hinzufügen.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        } else {
+            card = card.child(candidate_picker(state, cx, t, dark));
+        }
+    }
+    card.child(screenshot_row(state, t, dark))
+}
+
+fn source_row(source: &Source, t: Theme) -> El {
+    let status = if source.is_error() {
+        if source.error.is_empty() {
+            "Abruf fehlgeschlagen"
+        } else {
+            source.error.as_str()
+        }
+    } else if source.is_ready() {
+        "Abgerufen"
+    } else {
+        "Wird abgerufen …"
+    };
+    let mut row = col().w_full().gap(2.0);
+    if !source.title.is_empty() {
+        row = row.child(text(source.title.clone()).font(type_::LABEL).color(t.text));
+    }
+    row.child(
+        text(source.url.clone())
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    )
+    .child(
+        text(status.to_owned())
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    )
+}
+
+fn candidate_picker(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+    let mut picker = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Bilder der Seite")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            text("Wähle aus, welche Bilder zur Idee gehören.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    for (index, candidate) in state.link_candidates.iter().enumerate() {
+        picker = picker.child(candidate_row(state, candidate, index, cx, t, dark));
+    }
+    picker.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                action(
+                    "link-import-selected",
+                    &format!("Auswahl übernehmen ({})", state.link_selected.len()),
+                    !state.link_selected.is_empty(),
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.import_link_candidates()),
+            )
+            .child(
+                action("link-dismiss", "Alle verwerfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.dismiss_link_candidates()),
+            ),
+    )
+}
+
+fn candidate_row(
+    state: &State,
+    candidate: &LinkCandidate,
+    index: usize,
+    cx: &mut Cx<State>,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let selected = state.link_selected.contains(&candidate.id);
+    let id = candidate.id.clone();
+    let mut meta = format!("Bild {}", index + 1);
+    if !candidate.dimensions().is_empty() {
+        meta.push_str(&format!(" · {}", candidate.dimensions()));
+    }
+    meta.push_str(&format!(" · {}", candidate.size_label()));
+    let mut row = row()
+        .key(format!("candidate-{}", candidate.id))
+        .role("checkbox")
+        .checked(selected)
+        .label(format!("Bild {} auswählen", index + 1))
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .padding(8.0)
+        .radius(10.0)
+        .fill(if selected { t.control_track } else { t.bg })
+        .on_press(move |s: &mut State| s.toggle_link_candidate(&id));
+    if let Some(cache) = state.images.as_ref() {
+        let preview = cache.url(&candidate.preview_path(), 56.0, cx.env().scale);
+        row = row.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+    }
+    row.child(
+        col()
+            .gap(2.0)
+            .grow(1.0)
+            .shrink()
+            .child(
+                text(candidate.host().to_owned())
+                    .font(type_::BODY)
+                    .color(t.text),
+            )
+            .child(text(meta).font(type_::LABEL).color(t.text_secondary)),
+    )
+    .child(
+        text(if selected { "✓" } else { "○" })
+            .font(type_::BODY)
+            .color(if selected {
+                tok::accent(0, dark)
+            } else {
+                t.text_secondary
+            }),
+    )
+}
+
+fn screenshot_row(state: &State, t: Theme, dark: bool) -> El {
+    let busy = matches!(state.link_phase, LinkPhase::Importing | LinkPhase::Saving);
+    let mut row = row().w_full().gap(8.0).center_y().flex_wrap().child(
+        action(
+            "link-screenshot-pick",
+            "Screenshot wählen",
+            !busy,
+            false,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.pick_link_screenshot()),
+    );
+    if let Some(file) = &state.link_screenshot {
+        row = row
+            .child(
+                text(format!("{} · {}", file.name, file.size_label()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                action("link-screenshot-remove", "Entfernen", !busy, false, t, dark)
+                    .on_press(|s: &mut State| s.remove_link_screenshot()),
+            )
+            .child(
+                action(
+                    "link-screenshot-upload",
+                    "Screenshot hinzufügen",
+                    !busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.upload_link_screenshot()),
+            );
+    }
+    row
 }
 
 // --- dictation -------------------------------------------------------------

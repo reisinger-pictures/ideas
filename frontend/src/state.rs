@@ -12,8 +12,8 @@ use rune::{AppHandle, ImageCache, TextEdit};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AssetComment, Board, Idea, IdeaDetail, IdeaFilter, Load, Me, PendingShare, Published, Route,
-    Session, User, status_label,
+    Asset, AssetComment, Board, Idea, IdeaDetail, IdeaFilter, LinkCandidate, LinkStatus, Load, Me,
+    PendingShare, Published, Route, Session, Source, User, status_label,
 };
 
 /// The four edit fields of one asset comment.
@@ -92,6 +92,22 @@ pub enum DictationPhase {
     Deleting,
 }
 
+/// The link import of the idea detail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkPhase {
+    /// Nothing pending: no link, or the last import was handled.
+    #[default]
+    Idle,
+    /// The page is being fetched in the background.
+    Importing,
+    /// The fetched candidates (or the source states) are ready.
+    Ready,
+    /// Selected candidates or a screenshot are being stored.
+    Saving,
+    /// The fetch or the import failed; retry is offered.
+    Error,
+}
+
 /// Everything one running app instance holds.
 pub struct State {
     /// Handle back into this state; `None` in headless tests.
@@ -135,6 +151,16 @@ pub struct State {
     /// Whether the transcribe request was already accepted for this asset.
     pub dictation_requested: bool,
     pub dictation_seq: u64,
+    pub link_phase: LinkPhase,
+    pub link_url: TextEdit,
+    pub link_sources: Vec<Source>,
+    pub link_candidates: Vec<LinkCandidate>,
+    pub link_selected: HashSet<String>,
+    /// Screenshot picked for the link import (a separate slot from the capture).
+    pub link_screenshot: Option<PickedFile>,
+    pub link_error: Option<String>,
+    pub link_notice: Option<String>,
+    pub link_seq: u64,
     pub boards: Load<Vec<Board>>,
     pub boards_seq: u64,
     pub board: Load<Board>,
@@ -194,6 +220,15 @@ impl Default for State {
             dictation_error: None,
             dictation_requested: false,
             dictation_seq: 0,
+            link_phase: LinkPhase::Idle,
+            link_url: TextEdit::new(""),
+            link_sources: Vec::new(),
+            link_candidates: Vec::new(),
+            link_selected: HashSet::new(),
+            link_screenshot: None,
+            link_error: None,
+            link_notice: None,
+            link_seq: 0,
             boards: Load::Idle,
             boards_seq: 0,
             board: Load::Idle,
@@ -248,6 +283,14 @@ impl State {
             return false;
         }
         self.picked_file = file;
+        true
+    }
+
+    pub fn set_link_screenshot(&mut self, file: Option<PickedFile>) -> bool {
+        if self.link_screenshot == file {
+            return false;
+        }
+        self.link_screenshot = file;
         true
     }
 
@@ -408,21 +451,28 @@ impl State {
         }
         self.capture_busy = false;
         match outcome {
-            CaptureOutcome::Saved => {
+            CaptureOutcome::Saved { idea_id } => {
                 let submitted = self.capture_submitted.take();
-                if let Some(submitted) = submitted
-                    && self.draft_title.text == submitted.body
-                    && self.draft_url.text.trim() == submitted.source_url
-                {
-                    self.draft_title.clear();
-                    self.draft_url.clear();
-                    self.picked_file = None;
-                    bridge::clear_picked_file();
+                let mut source_url = String::new();
+                if let Some(submitted) = &submitted {
+                    source_url = submitted.source_url.clone();
+                    if self.draft_title.text == submitted.body
+                        && self.draft_url.text.trim() == submitted.source_url
+                    {
+                        self.draft_title.clear();
+                        self.draft_url.clear();
+                        self.picked_file = None;
+                        bridge::clear_picked_file();
+                    }
                 }
                 self.capture_client_id = None;
                 self.capture_idea_id = None;
                 self.capture_error = None;
                 self.load_ideas();
+                // A captured link jumps into the idea so the picker is in view.
+                if !source_url.is_empty() {
+                    self.open_idea(&idea_id);
+                }
             }
             CaptureOutcome::Partial { idea_id, message } => {
                 self.capture_idea_id = Some(idea_id);
@@ -438,8 +488,11 @@ impl State {
     // --- idea detail ------------------------------------------------------
 
     pub fn open_idea(&mut self, id: &str) {
-        if self.current_idea_id() != Some(id) && self.dictation != DictationPhase::Idle {
-            self.discard_dictation();
+        if self.current_idea_id() != Some(id) {
+            if self.dictation != DictationPhase::Idle {
+                self.discard_dictation();
+            }
+            self.reset_link_import();
         }
         self.route = Route::Idea(id.to_owned());
         self.detail = Load::Loading;
@@ -460,6 +513,11 @@ impl State {
                 self.detail_body.replace_text(detail.idea.body.clone());
                 self.detail_status = detail.idea.status.clone();
                 self.detail_favorite = detail.idea.favorite;
+                let was_idle = self.link_phase == LinkPhase::Idle;
+                self.sync_link_from_detail(&detail);
+                if was_idle && self.link_phase == LinkPhase::Importing {
+                    self.poll_link_import();
+                }
                 self.comment_drafts = detail
                     .assets
                     .iter()
@@ -480,6 +538,7 @@ impl State {
         if self.dictation != DictationPhase::Idle {
             self.discard_dictation();
         }
+        self.reset_link_import();
         self.route = Route::Inbox;
         self.detail = Load::Idle;
         self.detail_seq = Self::next(&mut self.detail_seq);
@@ -897,6 +956,334 @@ impl State {
                     DictationPhase::Error
                 };
                 self.dictation_error = Some(message);
+            }
+        }
+        true
+    }
+
+    // --- link import ------------------------------------------------------
+
+    /// Drops the link import card of the previous idea.
+    fn reset_link_import(&mut self) {
+        self.link_phase = LinkPhase::Idle;
+        self.link_url.clear();
+        self.link_sources.clear();
+        self.link_candidates.clear();
+        self.link_selected.clear();
+        self.link_screenshot = None;
+        self.link_error = None;
+        self.link_notice = None;
+        self.link_seq = Self::next(&mut self.link_seq);
+    }
+
+    /// Copies sources and candidates from a loaded detail, keeping a
+    /// selection the user already made.
+    fn sync_link_from_detail(&mut self, detail: &IdeaDetail) {
+        self.link_sources = detail.sources.clone();
+        let previous = std::mem::take(&mut self.link_selected);
+        self.link_candidates = detail.link_candidates.clone();
+        self.link_selected = self
+            .link_candidates
+            .iter()
+            .filter(|candidate| previous.contains(&candidate.id))
+            .map(|candidate| candidate.id.clone())
+            .collect();
+        if self.link_selected.is_empty()
+            && let Some(first) = self.link_candidates.first()
+        {
+            // The first candidate is the lead image: proposed, not forced.
+            self.link_selected.insert(first.id.clone());
+        }
+        if self.link_url.text.trim().is_empty()
+            && let Some(source) = self.link_sources.first()
+        {
+            self.link_url.replace_text(source.url.clone());
+        }
+        if self.link_phase != LinkPhase::Idle {
+            return;
+        }
+        if !self.link_candidates.is_empty() {
+            self.link_phase = LinkPhase::Ready;
+        } else if self.link_sources.iter().any(Source::is_error) {
+            self.link_phase = LinkPhase::Error;
+            self.link_error = self
+                .link_sources
+                .iter()
+                .find_map(|source| (!source.error.is_empty()).then(|| source.error.clone()));
+        } else if self.link_sources.iter().any(Source::is_pending) {
+            self.link_phase = LinkPhase::Importing;
+        }
+    }
+
+    /// Stores the link and starts the isolated fetch.
+    pub fn start_link_import(&mut self) {
+        if matches!(self.link_phase, LinkPhase::Importing | LinkPhase::Saving) {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let url = self.link_url.text.trim().to_owned();
+        if url.is_empty() {
+            self.link_phase = LinkPhase::Error;
+            self.link_error = Some("Bitte füge einen Link ein.".to_owned());
+            return;
+        }
+        self.link_seq = Self::next(&mut self.link_seq);
+        self.link_phase = LinkPhase::Importing;
+        self.link_error = None;
+        self.link_notice = None;
+        api::start_link_import(self, &idea_id, &url);
+    }
+
+    pub fn apply_link_started(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+        if seq != self.link_seq {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                self.link_error = None;
+                self.link_phase = LinkPhase::Importing;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.link_phase = LinkPhase::Error;
+                self.link_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Polls the stored link without restarting the fetch.
+    pub fn poll_link_import(&mut self) {
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.link_seq = Self::next(&mut self.link_seq);
+        self.link_error = None;
+        api::poll_link_status_now(self, &idea_id);
+    }
+
+    pub fn apply_link_status(&mut self, seq: u64, result: Result<LinkStatus, ApiError>) -> bool {
+        if seq != self.link_seq {
+            return false;
+        }
+        match result {
+            Ok(status) => {
+                self.link_sources = status.sources;
+                let previous = std::mem::take(&mut self.link_selected);
+                self.link_candidates = status.candidates;
+                self.link_selected = self
+                    .link_candidates
+                    .iter()
+                    .filter(|candidate| previous.contains(&candidate.id))
+                    .map(|candidate| candidate.id.clone())
+                    .collect();
+                if self.link_selected.is_empty()
+                    && let Some(first) = self.link_candidates.first()
+                {
+                    self.link_selected.insert(first.id.clone());
+                }
+                if !self.link_candidates.is_empty() {
+                    self.link_phase = LinkPhase::Ready;
+                    self.link_error = None;
+                } else if self.link_sources.iter().any(Source::is_error) {
+                    self.link_phase = LinkPhase::Error;
+                    self.link_error = self.link_sources.iter().find_map(|source| {
+                        (!source.error.is_empty()).then(|| source.error.clone())
+                    });
+                } else if self.link_sources.iter().any(Source::is_pending) {
+                    self.link_phase = LinkPhase::Importing;
+                } else if !self.link_sources.is_empty() {
+                    self.link_phase = LinkPhase::Ready;
+                }
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.link_phase = LinkPhase::Error;
+                self.link_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// The poll ran out of attempts; the link itself stays.
+    pub fn apply_link_timeout(&mut self, seq: u64) -> bool {
+        if seq != self.link_seq {
+            return false;
+        }
+        if self.link_phase == LinkPhase::Importing {
+            self.link_phase = LinkPhase::Error;
+            self.link_error = Some(
+                "Der Abruf dauert länger als erwartet. Du kannst es erneut versuchen.".to_owned(),
+            );
+        }
+        true
+    }
+
+    pub fn toggle_link_candidate(&mut self, id: &str) {
+        if self.link_phase != LinkPhase::Ready {
+            return;
+        }
+        if !self.link_selected.remove(id) {
+            self.link_selected.insert(id.to_owned());
+        }
+    }
+
+    pub fn select_all_link_candidates(&mut self, selected: bool) {
+        if self.link_phase != LinkPhase::Ready {
+            return;
+        }
+        self.link_selected = if selected {
+            self.link_candidates
+                .iter()
+                .map(|candidate| candidate.id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+    }
+
+    /// Turns the selected candidates into assets.
+    pub fn import_link_candidates(&mut self) {
+        if self.link_phase != LinkPhase::Ready || self.link_selected.is_empty() {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.link_seq = Self::next(&mut self.link_seq);
+        self.link_phase = LinkPhase::Saving;
+        self.link_error = None;
+        self.link_notice = None;
+        api::import_link_candidates(self, &idea_id);
+    }
+
+    pub fn apply_link_imported(&mut self, seq: u64, result: Result<Vec<Asset>, ApiError>) -> bool {
+        if seq != self.link_seq {
+            return false;
+        }
+        match result {
+            Ok(assets) => {
+                let mut added = Vec::new();
+                if let Load::Ready(detail) = &mut self.detail {
+                    for asset in assets {
+                        if detail.assets.iter().any(|existing| existing.id == asset.id) {
+                            continue;
+                        }
+                        added.push(asset.id.clone());
+                        detail.assets.push(asset);
+                    }
+                }
+                for id in added {
+                    self.comment_drafts.push((id, CommentDraft::default()));
+                }
+                self.link_candidates.clear();
+                self.link_selected.clear();
+                self.link_phase = LinkPhase::Idle;
+                self.link_error = None;
+                self.link_notice = Some("Bilder übernommen.".to_owned());
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.link_phase = LinkPhase::Ready;
+                self.link_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Drops the pending candidates; the source link stays.
+    pub fn dismiss_link_candidates(&mut self) {
+        if !matches!(self.link_phase, LinkPhase::Ready) {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.link_seq = Self::next(&mut self.link_seq);
+        self.link_phase = LinkPhase::Saving;
+        self.link_error = None;
+        api::dismiss_link_candidates(self, &idea_id);
+    }
+
+    pub fn apply_link_dismissed(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+        if seq != self.link_seq {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                self.link_candidates.clear();
+                self.link_selected.clear();
+                self.link_phase = LinkPhase::Idle;
+                self.link_notice = Some("Bilder verworfen.".to_owned());
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.link_phase = LinkPhase::Ready;
+                self.link_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Forgets the picked screenshot.
+    pub fn remove_link_screenshot(&mut self) {
+        self.set_link_screenshot(None);
+        bridge::clear_link_screenshot();
+    }
+
+    /// Asks for a screenshot when a page has no usable images.
+    pub fn pick_link_screenshot(&mut self) {
+        if matches!(self.link_phase, LinkPhase::Importing | LinkPhase::Saving) {
+            return;
+        }
+        bridge::pick_link_screenshot(self);
+    }
+
+    /// Uploads the picked screenshot as a regular asset.
+    pub fn upload_link_screenshot(&mut self) {
+        if self.link_screenshot.is_none()
+            || matches!(self.link_phase, LinkPhase::Importing | LinkPhase::Saving)
+        {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.link_seq = Self::next(&mut self.link_seq);
+        self.link_phase = LinkPhase::Saving;
+        self.link_error = None;
+        self.link_notice = None;
+        api::upload_link_screenshot(self, &idea_id);
+    }
+
+    pub fn apply_link_asset(&mut self, seq: u64, result: Result<Asset, ApiError>) -> bool {
+        if seq != self.link_seq {
+            return false;
+        }
+        match result {
+            Ok(asset) => {
+                let id = asset.id.clone();
+                let added = if let Load::Ready(detail) = &mut self.detail
+                    && !detail.assets.iter().any(|existing| existing.id == id)
+                {
+                    detail.assets.push(asset);
+                    true
+                } else {
+                    false
+                };
+                if added {
+                    self.comment_drafts.push((id, CommentDraft::default()));
+                }
+                self.link_screenshot = None;
+                self.link_phase = LinkPhase::Idle;
+                self.link_notice = Some("Screenshot hinzugefügt.".to_owned());
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.link_phase = LinkPhase::Idle;
+                self.link_error = Some(err.message());
             }
         }
         true

@@ -10,10 +10,10 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit};
 use crate::api::{ApiError, CaptureOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    Asset, AssetComment, Board, Idea, IdeaDetail, Load, Me, PendingShare, Publication, Published,
-    Route, Session, Source, User,
+    Asset, AssetComment, Board, Idea, IdeaDetail, LinkCandidate, LinkStatus, Load, Me,
+    PendingShare, Publication, Published, Route, Session, Source, User,
 };
-use crate::state::{DictationPhase, State};
+use crate::state::{DictationPhase, LinkPhase, State};
 use crate::views::view;
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -124,7 +124,12 @@ fn capture_keeps_the_draft_until_the_answer_arrives() {
     rt.frame(1.0 / 60.0);
     press(&mut rt, "capture-save");
     let seq = rt.state.capture_seq;
-    assert!(rt.state.apply_capture(seq, CaptureOutcome::Saved));
+    assert!(rt.state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
     assert!(rt.state.draft_title.text.is_empty());
     assert!(rt.state.capture_client_id.is_none());
 }
@@ -191,8 +196,9 @@ fn detail_state() -> State {
         sources: vec![Source {
             url: "https://example.test/quelle".to_owned(),
             title: "Quelle".to_owned(),
-            fetched_at: String::new(),
+            ..Source::default()
         }],
+        link_candidates: Vec::new(),
         comments: HashMap::from([(
             "asset_1".to_owned(),
             AssetComment {
@@ -476,4 +482,193 @@ fn stale_dictation_answers_are_dropped() {
     assert!(!state.apply_dictation_transcript(seq, Ok("alt".to_owned())));
     assert!(state.dictation_transcript.is_none());
     assert_eq!(state.dictation, DictationPhase::Idle);
+}
+
+// --- link import -----------------------------------------------------------
+
+fn candidate(id: &str, url: &str) -> LinkCandidate {
+    LinkCandidate {
+        id: id.to_owned(),
+        source_id: "src_1".to_owned(),
+        url: url.to_owned(),
+        bytes: 2048,
+        width: 1200,
+        height: 630,
+    }
+}
+
+fn ready_source() -> Source {
+    Source {
+        url: "https://example.test/seite".to_owned(),
+        title: "Seite".to_owned(),
+        fetched_at: "2026-01-01T00:00:00Z".to_owned(),
+        status: "ready".to_owned(),
+        error: String::new(),
+    }
+}
+
+#[test]
+fn link_picker_preselects_the_lead_and_toggles() {
+    let mut state = detail_state();
+    state.link_seq = 5;
+    assert!(state.apply_link_status(
+        5,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/eins.jpg"),
+                candidate("lcan_2", "https://example.test/zwei.jpg"),
+            ],
+        })
+    ));
+    assert_eq!(state.link_phase, LinkPhase::Ready);
+    assert!(state.link_selected.contains("lcan_1"));
+    assert!(!state.link_selected.contains("lcan_2"));
+
+    state.toggle_link_candidate("lcan_2");
+    assert!(state.link_selected.contains("lcan_2"));
+    state.toggle_link_candidate("lcan_1");
+    assert!(!state.link_selected.contains("lcan_1"));
+
+    state.select_all_link_candidates(true);
+    assert_eq!(state.link_selected.len(), 2);
+    state.select_all_link_candidates(false);
+    assert!(state.link_selected.is_empty());
+}
+
+#[test]
+fn stale_link_status_is_dropped() {
+    let mut state = detail_state();
+    state.link_phase = LinkPhase::Idle;
+    state.link_seq = 3;
+    assert!(!state.apply_link_status(2, Ok(LinkStatus::default())));
+    assert_eq!(state.link_phase, LinkPhase::Idle);
+}
+
+#[test]
+fn link_fetch_error_offers_retry() {
+    let mut state = detail_state();
+    state.link_url = TextEdit::new("https://example.test/seite");
+    state.start_link_import();
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+    let seq = state.link_seq;
+    assert!(state.apply_link_started(seq, Err(ApiError::Network)));
+    assert_eq!(state.link_phase, LinkPhase::Error);
+    assert!(state.link_error.is_some());
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("link-retry").is_some());
+    assert!(rt.find("link-url").is_some());
+}
+
+#[test]
+fn a_link_timeout_keeps_the_url_for_a_retry() {
+    let mut state = detail_state();
+    state.link_url = TextEdit::new("https://example.test/seite");
+    state.start_link_import();
+    let seq = state.link_seq;
+    assert!(state.apply_link_timeout(seq));
+    assert_eq!(state.link_phase, LinkPhase::Error);
+    assert_eq!(state.link_url.text, "https://example.test/seite");
+}
+
+#[test]
+fn selecting_candidates_saves_them_as_assets() {
+    let mut state = detail_state();
+    state.link_seq = 7;
+    assert!(state.apply_link_status(
+        7,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![candidate("lcan_1", "https://example.test/eins.jpg")],
+        })
+    ));
+    state.import_link_candidates();
+    assert_eq!(state.link_phase, LinkPhase::Saving);
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Ok(vec![asset("asset_2")])));
+    assert_eq!(state.link_phase, LinkPhase::Idle);
+    let detail = state.detail.ready().expect("detail");
+    assert!(detail.assets.iter().any(|a| a.id == "asset_2"));
+    assert!(state.comment_draft("asset_2").is_some());
+    assert!(state.link_candidates.is_empty());
+}
+
+#[test]
+fn failed_candidate_import_keeps_the_picker() {
+    let mut state = detail_state();
+    state.link_seq = 7;
+    assert!(state.apply_link_status(
+        7,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![candidate("lcan_1", "https://example.test/eins.jpg")],
+        })
+    ));
+    state.import_link_candidates();
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Err(ApiError::Server)));
+    assert_eq!(state.link_phase, LinkPhase::Ready);
+    assert_eq!(state.link_candidates.len(), 1);
+    assert!(state.link_error.is_some());
+}
+
+#[test]
+fn a_pending_source_starts_the_import_and_prefills_the_url() {
+    let mut state = ready_state();
+    state.route = Route::Idea("idea_1".to_owned());
+    state.detail_seq = 1;
+    let detail = IdeaDetail {
+        idea: idea("idea_1", "Titel"),
+        role: "owner".to_owned(),
+        sources: vec![Source {
+            url: "https://example.test/seite".to_owned(),
+            status: "pending".to_owned(),
+            ..Source::default()
+        }],
+        ..IdeaDetail::default()
+    };
+    assert!(state.apply_idea(1, Ok(detail)));
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+    assert_eq!(state.link_url.text, "https://example.test/seite");
+}
+
+#[test]
+fn link_picker_is_rendered_with_selectable_candidates() {
+    let mut state = detail_state();
+    state.link_seq = 7;
+    assert!(state.apply_link_status(
+        7,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/eins.jpg"),
+                candidate("lcan_2", "https://example.test/zwei.jpg"),
+            ],
+        })
+    ));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("link-import").is_some());
+    assert!(rt.find("candidate-lcan_1").is_some());
+    assert!(rt.find("link-import-selected").is_some());
+    press(&mut rt, "candidate-lcan_2");
+    assert!(rt.state.link_selected.contains("lcan_2"));
+}
+
+#[test]
+fn a_captured_link_opens_the_idea() {
+    let mut state = ready_state();
+    state.draft_title = TextEdit::new("Link");
+    state.draft_url = TextEdit::new("https://example.test/seite");
+    assert!(state.start_capture().is_some());
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_7".to_owned(),
+        }
+    ));
+    assert_eq!(state.route, Route::Idea("idea_7".to_owned()));
 }

@@ -226,6 +226,35 @@ pub struct Source {
     pub url: String,
     pub title: String,
     pub fetched_at: String,
+    /// Visible state of the link fetch: empty, "pending", "running", "ready" or "error".
+    pub status: String,
+    /// Short German hint when the fetch failed.
+    pub error: String,
+}
+
+impl Source {
+    /// The link is stored but the page has not been fetched yet.
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "running")
+            || (self.status.is_empty() && self.fetched_at.is_empty())
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.status == "ready"
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.status == "error"
+    }
+
+    /// Title for the source row, falling back to the URL.
+    pub fn label(&self) -> &str {
+        if self.title.is_empty() {
+            &self.url
+        } else {
+            &self.title
+        }
+    }
 }
 
 impl FromJson for Source {
@@ -234,6 +263,94 @@ impl FromJson for Source {
             url: string_field(value, "url"),
             title: string_field(value, "title"),
             fetched_at: string_field(value, "fetched_at"),
+            status: string_field(value, "status"),
+            error: string_field(value, "error"),
+        })
+    }
+}
+
+/// One fetched image of a captured link, waiting for the owner's selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkCandidate {
+    pub id: String,
+    pub source_id: String,
+    pub url: String,
+    pub bytes: i64,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl LinkCandidate {
+    /// Size in a short human form.
+    pub fn size_label(&self) -> String {
+        let bytes = self.bytes.max(0) as f64;
+        if bytes >= 1_048_576.0 {
+            format!("{:.1} MB", bytes / 1_048_576.0)
+        } else if bytes >= 1024.0 {
+            format!("{:.0} KB", bytes / 1024.0)
+        } else {
+            format!("{} B", self.bytes.max(0))
+        }
+    }
+
+    /// Pixel size, empty when the server did not report one.
+    pub fn dimensions(&self) -> String {
+        if self.width > 0 && self.height > 0 {
+            format!("{}×{}", self.width, self.height)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Host of the image URL, for the candidate row.
+    pub fn host(&self) -> &str {
+        let rest = self
+            .url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&self.url);
+        rest.split('/').next().unwrap_or(rest)
+    }
+
+    /// Same-origin preview path the image cache loads.
+    pub fn preview_path(&self) -> String {
+        format!("/api/link-candidates/{}/preview", self.id)
+    }
+}
+
+impl FromJson for LinkCandidate {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            source_id: string_field(value, "source_id"),
+            url: string_field(value, "url"),
+            bytes: i64_field(value, "bytes"),
+            width: i32_field(value, "width"),
+            height: i32_field(value, "height"),
+        })
+    }
+}
+
+/// `GET /api/ideas/{id}/link-import`: source states and pending candidates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub sources: Vec<Source>,
+    pub candidates: Vec<LinkCandidate>,
+}
+
+impl FromJson for LinkStatus {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            sources: value
+                .get("sources")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            candidates: value
+                .get("candidates")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -310,6 +427,7 @@ pub struct IdeaDetail {
     pub role: String,
     pub assets: Vec<Asset>,
     pub sources: Vec<Source>,
+    pub link_candidates: Vec<LinkCandidate>,
     pub comments: HashMap<String, AssetComment>,
     pub ai_results: Vec<AIResult>,
 }
@@ -358,6 +476,11 @@ impl FromJson for IdeaDetail {
                 .unwrap_or_default(),
             sources: value
                 .get("sources")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            link_candidates: value
+                .get("link_candidates")
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
