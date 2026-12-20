@@ -3049,7 +3049,7 @@ fn template_miniature(value: &str, ink: rune::Color) -> El {
     let tile = |height: f32| el().grow(1.0).h(height).radius(3.0).fill(ink);
     match value {
         "pairs" => row().w_full().gap(3.0).child(tile(18.0)).child(tile(18.0)),
-        "series" => row()
+        "quiet" => row()
             .w_full()
             .gap(3.0)
             .child(tile(18.0))
