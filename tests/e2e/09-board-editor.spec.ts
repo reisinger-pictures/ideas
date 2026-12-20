@@ -129,5 +129,21 @@ test.describe.serial('Moodboard-Editor', () => {
       expect(blocks.map((block) => block.text).join('\n')).toContain(firstTitle);
       expect(blocks.map((block) => block.text).join('\n')).toContain(secondTitle);
     });
+
+    await test.step('Moodboard direkt aus der Boards-Liste anlegen', async () => {
+      await page.getByRole('button', { name: 'Zurück', exact: true }).click();
+      await page.getByRole('button', { name: 'Neues Moodboard', exact: true }).click();
+      await expect(mirror(page)).toContainText('Moodboard bearbeiten');
+
+      const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
+      await expect(title).toHaveValue('Neues Moodboard');
+      const direct = `Direkt ${suffix}`;
+      await title.fill(direct);
+      await page.getByRole('button', { name: 'Speichern', exact: true }).click();
+      await expect(page.getByText(/Gespeichert\./).first()).toBeVisible();
+
+      const listed = (await listBoards(page.request)).find((board) => board.title === direct);
+      expect(listed, 'the board created from the list exists').toBeTruthy();
+    });
   });
 });

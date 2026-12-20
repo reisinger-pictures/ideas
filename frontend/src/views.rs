@@ -2920,6 +2920,32 @@ fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) ->
 
 fn boards_view(state: &State, t: Theme, dark: bool) -> El {
     let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
+    // A board can start here, without a detour through an idea.
+    body = body.child(
+        row().w_full().gap(8.0).center_y().child(
+            action(
+                "boards-create",
+                if state.board_busy {
+                    "Erstellt …"
+                } else {
+                    "Neues Moodboard"
+                },
+                !state.board_busy,
+                true,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.create_board_from_list()),
+        ),
+    );
+    if let Some(error) = &state.board_error {
+        body = body.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark))
+                .wrap(),
+        );
+    }
     match &state.boards {
         Load::Idle | Load::Loading => {
             body = body.child(centered_card(
@@ -2946,7 +2972,7 @@ fn boards_view(state: &State, t: Theme, dark: bool) -> El {
             body = body.child(centered_card(
                 "boards-empty",
                 "Noch keine Moodboards",
-                Some("Öffne eine Idee und lege dort ein Moodboard an."),
+                Some("Lege ein neues Moodboard an oder stelle eines aus dem Posteingang zusammen."),
                 t,
                 dark,
             ));
@@ -2972,38 +2998,40 @@ fn boards_view(state: &State, t: Theme, dark: bool) -> El {
 
 fn board_card(board: &Board, t: Theme) -> El {
     let id = board.id.clone();
+    // A card without a title still needs a name for assistive tech.
+    let title = if board.title.is_empty() {
+        "Moodboard ohne Titel".to_owned()
+    } else {
+        board.title.clone()
+    };
     row()
         .key(format!("board-{id}"))
         .role("button")
-        .label(board.title.clone())
+        .label(title.clone())
         .w_full()
         .gap(8.0)
         .padding(14.0)
         .radius(12.0)
         .fill(t.card)
         .on_press(move |s: &mut State| s.open_board(&id))
-        .child(
-            text(if board.title.is_empty() {
-                "Moodboard".to_owned()
-            } else {
-                board.title.clone()
-            })
-            .font(type_::BODY)
-            .color(t.text)
-            .grow(1.0),
-        )
+        .child(text(title).font(type_::BODY).color(t.text).grow(1.0))
         .child(
             text(format!(
                 "{} · {}",
                 template_label(&board.template),
-                match board.sections.len() {
-                    1 => "1 Bereich".to_owned(),
-                    n => format!("{n} Bereiche"),
-                }
+                section_count_label(board.sections.len())
             ))
             .font(type_::LABEL)
             .color(t.text_secondary),
         )
+}
+
+/// Counts board sections in German: "1 Bereich", but "2 Bereiche".
+pub(crate) fn section_count_label(count: usize) -> String {
+    match count {
+        1 => "1 Bereich".to_owned(),
+        n => format!("{n} Bereiche"),
+    }
 }
 
 fn board_view(state: &State, scale: f32, t: Theme, dark: bool) -> El {

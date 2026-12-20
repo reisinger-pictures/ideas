@@ -19,7 +19,7 @@ use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
     AiPhase, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState, State,
 };
-use crate::views::{date_only, short_account, view};
+use crate::views::{date_only, section_count_label, short_account, view};
 
 const SIZE: (f32, f32) = (390.0, 760.0);
 
@@ -1417,6 +1417,53 @@ fn creating_a_board_saves_unsaved_detail_drafts_first() {
     };
     assert!(state.apply_board_created(seq, Ok(board)));
     assert_eq!(state.route, Route::Board("board_9".to_owned()));
+}
+
+#[test]
+fn a_moodboard_can_be_created_from_the_boards_list() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "boards-create");
+    assert!(rt.state.board_busy);
+    let board = Board {
+        id: "board_new".to_owned(),
+        title: "Neues Moodboard".to_owned(),
+        ..Board::default()
+    };
+    let seq = rt.state.board_seq;
+    assert!(rt.state.apply_board_created(seq, Ok(board)));
+    assert!(!rt.state.board_busy);
+    assert_eq!(rt.state.route, Route::Board("board_new".to_owned()));
+}
+
+#[test]
+fn board_cards_without_a_title_stay_announced() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(vec![Board {
+        id: "board_1".to_owned(),
+        ..Board::default()
+    }]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let card = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("board-board_1"))
+        .expect("board card");
+    assert_eq!(card.label.as_deref(), Some("Moodboard ohne Titel"));
+}
+
+#[test]
+fn board_section_counts_read_naturally() {
+    assert_eq!(section_count_label(0), "0 Bereiche");
+    assert_eq!(section_count_label(1), "1 Bereich");
+    assert_eq!(section_count_label(2), "2 Bereiche");
 }
 
 #[test]
