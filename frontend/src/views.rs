@@ -63,7 +63,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn header(state: &State, t: Theme) -> El {
-    let mut bar = row().w_full().center_y().gap(8.0);
+    // A long account address must never push the logout button off a narrow
+    // screen: the bar wraps instead.
+    let mut bar = row().w_full().center_y().gap(8.0).flex_wrap();
     if !matches!(state.route, Route::Inbox) {
         bar = bar.child(
             el().key("back")
@@ -1730,7 +1732,8 @@ fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bo
         card = card.child(actions);
     } else {
         card = card.child(
-            el().key("ai-not-configured")
+            col()
+                .key("ai-not-configured")
                 .w_full()
                 .padding(8.0)
                 .radius(8.0)
