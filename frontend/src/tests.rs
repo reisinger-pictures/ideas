@@ -11,11 +11,11 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    Asset, AssetComment, Block, Board, Idea, IdeaDetail, Load, Me, PendingShare, Publication,
-    Published, Route, Section, Session, Source, User,
+    AIResult, Asset, AssetComment, Block, Board, Idea, IdeaDetail, Load, Me, PendingShare,
+    Publication, Published, Route, Section, Session, Source, User,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
-use crate::state::{DictationPhase, SaveState, State};
+use crate::state::{AiPhase, DictationPhase, SaveState, State};
 use crate::views::view;
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -28,6 +28,7 @@ fn me() -> Me {
             display_name: "Test".to_owned(),
         },
         csrf: "csrf-token".to_owned(),
+        ai_enabled: true,
     }
 }
 
@@ -740,6 +741,7 @@ fn me_for(id: &str) -> Me {
             display_name: id.to_owned(),
         },
         csrf: "csrf-token".to_owned(),
+        ai_enabled: true,
     }
 }
 
@@ -1223,4 +1225,165 @@ fn stale_dictation_answers_are_dropped() {
     assert!(!state.apply_dictation_transcript(seq, Ok("alt".to_owned())));
     assert!(state.dictation_transcript.is_none());
     assert_eq!(state.dictation, DictationPhase::Idle);
+}
+
+// --- AI suggestions --------------------------------------------------------
+
+fn ai_result(kind: &str, content: &str) -> AIResult {
+    AIResult {
+        id: format!("ai_{kind}"),
+        revision: 1,
+        kind: kind.to_owned(),
+        content: content.to_owned(),
+        created_at: String::new(),
+    }
+}
+
+#[test]
+fn ai_variants_are_requested_compared_and_applied() {
+    let mut state = detail_state();
+    state.request_ai("variants");
+    assert_eq!(state.ai.phase, AiPhase::Requesting);
+    assert!(state.ai.busy());
+
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    assert_eq!(state.ai.phase, AiPhase::Waiting);
+
+    let result = ai_result(
+        "variants",
+        r#"{"variants":["Meer bei Nacht","Hafen im Nebel"]}"#,
+    );
+    assert!(state.apply_ai_result(seq, Ok(result)));
+    assert_eq!(state.ai.phase, AiPhase::Ready);
+    assert_eq!(state.ai.variants.len(), 2);
+    assert!(!state.ai.can_apply(), "nothing is selected yet");
+
+    state.select_ai_variant(1);
+    assert!(state.ai.can_apply());
+    let original = state.detail_body.text.clone();
+    state.apply_ai_variant();
+    assert_eq!(state.detail_body.text, "Hafen im Nebel");
+    assert_eq!(
+        state.ai.undo.as_ref().map(|undo| undo.body.as_str()),
+        Some(original.as_str())
+    );
+
+    state.undo_ai_variant();
+    assert_eq!(state.detail_body.text, original);
+    assert!(state.ai.undo.is_none());
+}
+
+#[test]
+fn an_applied_title_suggestion_can_be_undone() {
+    let mut state = detail_state();
+    state.request_ai("title");
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    let result = ai_result("title", r#"{"title":"Neuer Titel"}"#);
+    assert!(state.apply_ai_result(seq, Ok(result)));
+    state.select_ai_variant(0);
+    state.apply_ai_variant();
+    assert_eq!(state.detail_title.text, "Neuer Titel");
+    state.undo_ai_variant();
+    assert_eq!(state.detail_title.text, "Titel der Idee");
+}
+
+#[test]
+fn ai_errors_end_the_wait_cleanly() {
+    let mut state = detail_state();
+    state.request_ai("variants");
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    assert!(state.apply_ai_result(seq, Err("Zeitüberschreitung.".to_owned())));
+    assert_eq!(state.ai.phase, AiPhase::Error);
+    assert_eq!(state.ai.error.as_deref(), Some("Zeitüberschreitung."));
+    assert!(state.ai.variants.is_empty());
+    assert!(!state.ai.can_apply());
+}
+
+#[test]
+fn ai_without_configuration_shows_a_clear_state() {
+    let mut state = detail_state();
+    if let Session::Ready(me) = &mut state.session {
+        me.ai_enabled = false;
+    }
+    state.request_ai("variants");
+    assert_eq!(state.ai.phase, AiPhase::Unconfigured);
+    assert!(
+        state
+            .ai
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("nicht eingerichtet")
+    );
+}
+
+#[test]
+fn a_server_without_ai_is_reported_as_unconfigured() {
+    let mut state = detail_state();
+    state.request_ai("variants");
+    let seq = state.ai.seq;
+    let rejected = ApiError::Client {
+        code: "ai_disabled".to_owned(),
+        message: "AI is not configured".to_owned(),
+    };
+    assert!(state.apply_ai_requested(seq, Err(rejected)));
+    assert_eq!(state.ai.phase, AiPhase::Unconfigured);
+}
+
+#[test]
+fn stale_ai_answers_are_dropped() {
+    let mut state = detail_state();
+    state.request_ai("variants");
+    let seq = state.ai.seq;
+    state.dismiss_ai();
+    let result = ai_result("variants", r#"{"variants":["zu spät"]}"#);
+    assert!(!state.apply_ai_result(seq, Ok(result)));
+    assert!(state.ai.variants.is_empty());
+    assert_eq!(state.ai.phase, AiPhase::Idle);
+}
+
+#[test]
+fn ai_card_shows_the_configuration_state() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("ai-card").is_some());
+    assert!(rt.find("ai-request-variants").is_some());
+    assert!(rt.find("ai-not-configured").is_none());
+
+    let mut state = detail_state();
+    if let Session::Ready(me) = &mut state.session {
+        me.ai_enabled = false;
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("ai-not-configured").is_some());
+    assert!(rt.find("ai-request-variants").is_none());
+}
+
+#[test]
+fn ai_compare_view_lists_the_variants() {
+    let mut state = detail_state();
+    state.request_ai("variants");
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    let result = ai_result(
+        "variants",
+        r#"{"variants":["Meer bei Nacht","Hafen im Nebel"]}"#,
+    );
+    assert!(state.apply_ai_result(seq, Ok(result)));
+
+    // The AI card sits below the editor, assets and dictation; a tall frame
+    // keeps the compare buttons inside the viewport for pointer presses.
+    let mut rt = Runtime::new(state, view, (390.0, 4000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("ai-compare").is_some());
+    assert!(rt.find("ai-variant-0").is_some());
+    assert!(rt.find("ai-variant-1").is_some());
+    press(&mut rt, "ai-variant-1");
+    assert_eq!(rt.state.ai.selected, Some(1));
+    press(&mut rt, "ai-apply");
+    assert!(rt.state.ai.undo.is_some());
 }

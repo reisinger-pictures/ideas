@@ -20,7 +20,8 @@ Siehe auch: [Architektur](architecture.md) · [README](../README.md) · [CHANGEL
 - Für die Bedienung: ein aktueller Browser mit WebGPU oder WebGL2; für das Teilen-Menü ein
   Android-Gerät mit installierter PWA.
 - Für Diktat: ein lokales Whisper-Modell (wird nicht mitgeliefert). Für KI: ein erreichbarer
-  OpenAI-kompatibler Text-Adapter oder Hans.
+  OpenAI-kompatibler Text-Adapter oder Hans. Eine Hans-Spezifikation liegt dem Projekt nicht
+  vor; geprüft und getestet ist der OpenAI-kompatible Chat-Completions-Adapter.
 
 Der Dienst zielt auf unter 100 MiB RAM im Leerlauf ohne geladene Sprachmodelle. Dieser Wert wird
 erst in I16 gemessen; Transkription und große PDF-Exporte brauchen zusätzlich Speicher.
