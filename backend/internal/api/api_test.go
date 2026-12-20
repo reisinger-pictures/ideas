@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -192,6 +193,25 @@ func testJPEG(t *testing.T) []byte {
 		t.Fatalf("encode jpeg: %v", err)
 	}
 	return buf.Bytes()
+}
+
+// testJPEGWithXMPLabel embeds an XMP xmp:Label segment directly after SOI so
+// the importer sees the marker before it strips the metadata.
+func testJPEGWithXMPLabel(t *testing.T, label string) []byte {
+	t.Helper()
+	data := testJPEG(t)
+	xmp := []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmp:Label="` + label + `"/></rdf:RDF></x:xmpmeta>`)
+	payload := append([]byte("http://ns.adobe.com/xap/1.0/\x00"), xmp...)
+	seg := []byte{0xff, 0xe1}
+	var length [2]byte
+	binary.BigEndian.PutUint16(length[:], uint16(len(payload)+2))
+	seg = append(seg, length[:]...)
+	seg = append(seg, payload...)
+	out := make([]byte, 0, len(data)+len(seg))
+	out = append(out, data[:2]...)
+	out = append(out, seg...)
+	out = append(out, data[2:]...)
+	return out
 }
 
 func (a *testApp) upload(u *testUser, ideaID, name string, data []byte) *http.Response {
@@ -578,6 +598,156 @@ func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
 	resp.Body.Close()
 	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("reader red preview = %d", resp.StatusCode)
+	}
+}
+
+func TestYellowApprovalControlsThirdPartyAccess(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+
+	ideaID := a.createIdea(alice, "Gelbe Aufnahme")["id"].(string)
+	up := a.upload(alice, ideaID, "gelb.jpg", testJPEGWithXMPLabel(t, "Gelb"))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("upload = %d", up.StatusCode)
+	}
+	asset := decode(t, up)["asset"].(map[string]any)
+	assetID := asset["id"].(string)
+	if asset["yellow"] != true || asset["yellow_approved"] != false {
+		t.Fatalf("yellow asset must start unapproved: %+v", asset)
+	}
+
+	// The owner always sees their own preview.
+	if resp := a.do(alice.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner yellow preview = %d", resp.StatusCode)
+	}
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": bob.email})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Unapproved yellow is hidden from readers and their previews.
+	detail := decode(t, a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if shared := detail["assets"].([]any); len(shared) != 0 {
+		t.Fatalf("unapproved yellow leaked to a reader: %+v", shared)
+	}
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader unapproved yellow preview = %d", resp.StatusCode)
+	}
+
+	// Only the owner may approve, and only a yellow asset needs it.
+	if resp := a.jsonRequest(bob, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign approval = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approval = %d", resp.StatusCode)
+	}
+	approved := decode(t, resp)["asset"].(map[string]any)
+	if approved["yellow_approved"] != true {
+		t.Fatalf("approval not stored: %+v", approved)
+	}
+	// Repeating the confirmation is harmless.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("repeated approval = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// After approval the reader sees it and may load the preview.
+	detail = decode(t, a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if shared := detail["assets"].([]any); len(shared) != 1 {
+		t.Fatalf("approved yellow missing for the reader: %+v", shared)
+	}
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("reader approved yellow preview = %d", resp.StatusCode)
+	}
+
+	// A plain image needs no approval.
+	up = a.upload(alice, ideaID, "normal.jpg", testJPEG(t))
+	normalID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+normalID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("approval of a non-yellow asset = %d", resp.StatusCode)
+	}
+	if errCode := decode(t, resp)["error"]; errCode != "not_yellow" {
+		t.Fatalf("non-yellow approval error = %v", errCode)
+	}
+}
+
+func TestUnapprovedYellowBlocksPublication(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Gelbes Board")["id"].(string)
+	up := a.upload(alice, ideaID, "gelb.jpg", testJPEGWithXMPLabel(t, "Gelb"))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+	content := map[string]any{
+		"sections": []map[string]any{{
+			"title": "Kapitel", "kind": "gallery",
+			"blocks": []map[string]any{{"kind": "image", "asset_id": assetID, "text": "Gelbbild"}},
+		}},
+	}
+	resp = a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Publishing an unapproved yellow asset is a clear conflict.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("publish unapproved yellow = %d, want 409", resp.StatusCode)
+	}
+	if errCode := decode(t, resp)["error"]; errCode != "yellow_unapproved" {
+		t.Fatalf("publish error = %v", errCode)
+	}
+
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approval = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("publish approved yellow = %d", resp.StatusCode)
+	}
+	published := decode(t, resp)
+	token := published["token"].(string)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+
+	guest := a.newClient()
+	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public page = %d", resp.StatusCode)
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public media = %d", resp.StatusCode)
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public pdf = %d", resp.StatusCode)
+	}
+	if resp := a.do(alice.client, http.MethodGet, "/api/publications/"+pubID+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner pdf = %d", resp.StatusCode)
+	}
+
+	// Losing the approval blocks the frozen stand everywhere, like a red mark.
+	if _, err := a.store.DB.Exec(`UPDATE assets SET yellow_approved = 0 WHERE id = ?`, assetID); err != nil {
+		t.Fatalf("reset approval: %v", err)
+	}
+	for _, path := range []string{"/p/" + token, "/p/" + token + "/media/" + assetID, "/p/" + token + "/pdf"} {
+		if resp := a.do(guest, http.MethodGet, path, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s after lost approval = %d, want 404", path, resp.StatusCode)
+		}
+	}
+	// The owner still reaches the asset itself.
+	if resp := a.do(alice.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner preview after lost approval = %d", resp.StatusCode)
 	}
 }
 

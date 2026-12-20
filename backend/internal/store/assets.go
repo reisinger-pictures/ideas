@@ -20,15 +20,26 @@ type Asset struct {
 	Sha256       string `json:"sha256"`
 	Red          bool   `json:"red"`
 	Yellow       bool   `json:"yellow"`
-	CreatedAt    string `json:"created_at"`
+	// YellowApproved records the owner's explicit confirmation of the
+	// anonymized preview. It is only meaningful when Yellow is set; red is
+	// never shareable regardless of it.
+	YellowApproved bool   `json:"yellow_approved"`
+	CreatedAt      string `json:"created_at"`
 }
 
-const assetCols = `id, owner_id, idea_id, kind, original_name, stored_name, mime, bytes, width, height, sha256, red, yellow, created_at`
+// ErrAssetBlocked reports an asset that must not reach a third party: red
+// marked, or yellow without the owner's approval.
+var ErrAssetBlocked = errors.New("asset is blocked")
+
+// blockedAssetSQL matches assets that may not be shared. The alias must be a.
+const blockedAssetSQL = `(a.red = 1 OR (a.yellow = 1 AND a.yellow_approved = 0))`
+
+const assetCols = `id, owner_id, idea_id, kind, original_name, stored_name, mime, bytes, width, height, sha256, red, yellow, yellow_approved, created_at`
 
 func scanAsset(row scanner) (Asset, error) {
 	var a Asset
 	err := row.Scan(&a.ID, &a.OwnerID, &a.IdeaID, &a.Kind, &a.OriginalName, &a.StoredName, &a.Mime,
-		&a.Bytes, &a.Width, &a.Height, &a.Sha256, &a.Red, &a.Yellow, &a.CreatedAt)
+		&a.Bytes, &a.Width, &a.Height, &a.Sha256, &a.Red, &a.Yellow, &a.YellowApproved, &a.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Asset{}, ErrNotFound
 	}
@@ -49,10 +60,10 @@ func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, bool, error) {
 
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO assets (`+assetCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (owner_id, idea_id, sha256) DO NOTHING`,
 		a.ID, a.OwnerID, a.IdeaID, a.Kind, a.OriginalName, a.StoredName, a.Mime, a.Bytes,
-		a.Width, a.Height, a.Sha256, a.Red, a.Yellow, a.CreatedAt)
+		a.Width, a.Height, a.Sha256, a.Red, a.Yellow, a.YellowApproved, a.CreatedAt)
 	if err != nil {
 		return Asset{}, false, err
 	}
@@ -120,6 +131,21 @@ func (s *Store) Asset(ctx context.Context, ownerID, id string) (Asset, error) {
 // access themselves (shared read grant).
 func (s *Store) AssetAnyUser(ctx context.Context, id string) (Asset, error) {
 	return scanAsset(s.DB.QueryRowContext(ctx, `SELECT `+assetCols+` FROM assets WHERE id = ?`, id))
+}
+
+// SetYellowApproved records the owner's confirmation that the cleaned preview
+// of a yellow marked asset may be shared. It is owner-only and returns the
+// updated asset; a foreign or unknown id is ErrNotFound.
+func (s *Store) SetYellowApproved(ctx context.Context, ownerID, id string, approved bool) (Asset, error) {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE assets SET yellow_approved = ? WHERE id = ? AND owner_id = ?`, approved, id, ownerID)
+	if err != nil {
+		return Asset{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Asset{}, ErrNotFound
+	}
+	return s.Asset(ctx, ownerID, id)
 }
 
 func (s *Store) AssetComment(ctx context.Context, ideaID, assetID string) (map[string]string, error) {

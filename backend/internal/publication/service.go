@@ -26,8 +26,10 @@ import (
 )
 
 var (
-	ErrRedAsset        = errors.New("a red marked asset cannot be published")
-	ErrPasswordTooLong = errors.New("password is too long")
+	ErrRedAsset         = errors.New("a red marked asset cannot be published")
+	ErrYellowUnapproved = errors.New("a yellow marked asset needs the owner's approval before it can be published")
+	ErrBlockedAsset     = errors.New("a blocked asset cannot be published")
+	ErrPasswordTooLong  = errors.New("password is too long")
 )
 
 // Snapshot is the immutable stand of a board at publish time.
@@ -119,6 +121,11 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 				if a.Red {
 					return Result{}, ErrRedAsset
 				}
+				// Yellow means the preview is anonymized but the owner must
+				// have looked at it and approved it before it is shared.
+				if a.Yellow && !a.YellowApproved {
+					return Result{}, ErrYellowUnapproved
+				}
 				derivative := media.PreviewName(a.StoredName)
 				src := media.PreviewPath(s.DataDir, a.StoredName)
 				if _, err := os.Stat(src); err != nil {
@@ -165,9 +172,12 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 	p, err := s.Store.CreatePublication(ctx, pubID, ownerID, boardID, string(raw), passwordHash, expires, derivatives)
 	if err != nil {
 		cleanup()
+		if errors.Is(err, store.ErrAssetBlocked) {
+			return Result{}, ErrBlockedAsset
+		}
 		return Result{}, err
 	}
-	// Race check: a red mark may have landed between the check above and the
+	// Race check: a mark may have landed between the check above and the
 	// snapshot commit. The public handler repeats this on every request.
 	if blocked, err := s.Store.PublicationBlocked(ctx, p.ID); err != nil || blocked {
 		_ = s.Store.RevokePublication(ctx, ownerID, p.ID)
@@ -175,7 +185,7 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{}, ErrRedAsset
+		return Result{}, ErrBlockedAsset
 	}
 
 	token, err := NewToken()
@@ -196,7 +206,8 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 	}, nil
 }
 
-// Resolve checks token, revocation, expiry and the current red status.
+// Resolve checks token, revocation, expiry and the current block status
+// (red, or yellow without approval).
 func (s *Service) Resolve(ctx context.Context, token string) (store.Publication, Snapshot, error) {
 	if strings.TrimSpace(token) == "" {
 		return store.Publication{}, Snapshot{}, store.ErrNotFound

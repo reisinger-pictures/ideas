@@ -102,14 +102,14 @@ func (s *Store) PublicationAssets(ctx context.Context, publicationID string) ([]
 	return out, rows.Err()
 }
 
-// PublicationBlocked reports whether any asset of the stand is red now. It is
-// the race check after a snapshot was written and is repeated on every public
-// request.
+// PublicationBlocked reports whether any asset of the stand is blocked now
+// (red, or yellow without approval). It is the race check after a snapshot was
+// written and is repeated on every public request.
 func (s *Store) PublicationBlocked(ctx context.Context, publicationID string) (bool, error) {
 	var n int
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM publication_assets pa JOIN assets a ON a.id = pa.asset_id
-		WHERE pa.publication_id = ? AND a.red = 1`, publicationID).Scan(&n)
+		WHERE pa.publication_id = ? AND `+blockedAssetSQL, publicationID).Scan(&n)
 	return n > 0, err
 }
 

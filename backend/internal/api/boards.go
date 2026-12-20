@@ -142,6 +142,10 @@ func (s *Server) publishBoard(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, publication.ErrRedAsset):
 			s.fail(w, r, http.StatusConflict, "red_asset", "a red marked image cannot be published")
+		case errors.Is(err, publication.ErrYellowUnapproved):
+			s.fail(w, r, http.StatusConflict, "yellow_unapproved", "a yellow marked image needs the owner's approval before it can be published")
+		case errors.Is(err, publication.ErrBlockedAsset):
+			s.fail(w, r, http.StatusConflict, "asset_blocked", "a blocked image cannot be published")
 		case errors.Is(err, publication.ErrPasswordTooLong):
 			s.fail(w, r, http.StatusBadRequest, "invalid_input", "password is too long")
 		default:
