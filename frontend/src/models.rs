@@ -575,10 +575,21 @@ pub enum Route {
 pub struct IdeaFilter {
     pub status: Option<String>,
     pub archived: bool,
+    pub favorite: bool,
+    pub tag: Option<String>,
     pub q: String,
 }
 
 impl IdeaFilter {
+    /// Whether any search or filter narrows the list.
+    pub fn is_active(&self) -> bool {
+        self.status.is_some()
+            || self.archived
+            || self.favorite
+            || self.tag.is_some()
+            || !self.q.trim().is_empty()
+    }
+
     /// The query string, with a leading `?` when non-empty.
     pub fn query_string(&self) -> String {
         let mut parts = Vec::new();
@@ -587,6 +598,12 @@ impl IdeaFilter {
         }
         if self.archived {
             parts.push("archived=true".to_owned());
+        }
+        if self.favorite {
+            parts.push("favorite=true".to_owned());
+        }
+        if let Some(tag) = &self.tag {
+            parts.push(format!("tag={}", percent_encode(tag)));
         }
         let q = self.q.trim();
         if !q.is_empty() {
@@ -598,6 +615,30 @@ impl IdeaFilter {
             format!("?{}", parts.join("&"))
         }
     }
+}
+
+/// Splits the comma-separated tag input into trimmed, unique tag names.
+///
+/// Empty entries are dropped and the order of first appearance is kept. The
+/// backend accepts at most 20 tags of 50 characters each, so the result is
+/// capped the same way.
+pub fn split_tags(input: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for name in input.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let name: String = name.chars().take(50).collect();
+        if tags.contains(&name) {
+            continue;
+        }
+        tags.push(name);
+        if tags.len() == 20 {
+            break;
+        }
+    }
+    tags
 }
 
 /// Percent-encodes one query value (RFC 3986 unreserved characters stay).
@@ -666,15 +707,33 @@ mod tests {
     #[test]
     fn filter_builds_an_encoded_query() {
         assert_eq!(IdeaFilter::default().query_string(), "");
+        assert!(!IdeaFilter::default().is_active());
         let filter = IdeaFilter {
             status: Some("inbox".to_owned()),
             archived: true,
+            favorite: true,
+            tag: Some("Meer & See".to_owned()),
             q: "Meer & See".to_owned(),
         };
+        assert!(filter.is_active());
         assert_eq!(
             filter.query_string(),
-            "?status=inbox&archived=true&q=Meer%20%26%20See"
+            "?status=inbox&archived=true&favorite=true&tag=Meer%20%26%20See&q=Meer%20%26%20See"
         );
+    }
+
+    #[test]
+    fn tag_input_splits_trims_and_dedupes() {
+        assert_eq!(split_tags(""), Vec::<String>::new());
+        assert_eq!(
+            split_tags(" Meer , strand,, Meer ,golden hour "),
+            vec!["Meer", "strand", "golden hour"]
+        );
+        let many = (0..30)
+            .map(|index| format!("tag{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(split_tags(&many).len(), 20);
     }
 
     #[test]

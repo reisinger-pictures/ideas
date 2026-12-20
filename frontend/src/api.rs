@@ -169,6 +169,7 @@ pub struct IdeaPatch {
     pub body: String,
     pub status: String,
     pub favorite: bool,
+    pub archived: bool,
 }
 
 impl IdeaPatch {
@@ -179,8 +180,17 @@ impl IdeaPatch {
             entry("body", Value::String(self.body.clone())),
             entry("status", Value::String(self.status.clone())),
             entry("favorite", Value::Bool(self.favorite)),
+            entry("archived", Value::Bool(self.archived)),
         ])
     }
+}
+
+/// The JSON body of `POST /api/ideas/{id}/tags`.
+pub fn tags_value(tags: &[String]) -> Value {
+    object([entry(
+        "tags",
+        Value::Array(tags.iter().cloned().map(Value::String).collect()),
+    )])
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -191,7 +201,7 @@ mod web {
 
     use super::{
         ApiError, CaptureOutcome, CaptureSubmission, IdeaPatch, ShareOutcome, State, classify,
-        parse,
+        parse, tags_value,
     };
     use crate::bridge;
     use crate::models::{
@@ -465,12 +475,13 @@ mod web {
         let Some(csrf) = state.csrf() else {
             return;
         };
-        let seq = state.detail_seq;
+        let seq = state.save_seq;
         let patch = IdeaPatch {
             title: state.detail_title.text.clone(),
             body: state.detail_body.text.clone(),
             status: state.detail_status.clone(),
             favorite: state.detail_favorite,
+            archived: state.detail_archived,
         };
         let Ok(body) = to_json(&patch.to_value()) else {
             return;
@@ -483,6 +494,27 @@ mod web {
                     Err(err) => Err(err),
                 };
             handle.update_if(move |s, _| s.apply_idea_saved(seq, result));
+        });
+    }
+
+    pub fn save_tags(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.detail_tags_seq;
+        let tags = state.detail_tags_submitted.clone();
+        let Ok(body) = to_json(&tags_value(&tags)) else {
+            return;
+        };
+        let path = format!("/api/ideas/{id}/tags");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("POST", &path, Some(&csrf), Some(body), None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_tags_saved(seq, result));
         });
     }
 
@@ -804,7 +836,7 @@ mod web {
 pub use web::{
     accept_share, create_board, delete_dictation_asset, delete_idea, forget_asset, forget_share,
     load_board, load_boards, load_idea, load_ideas, load_me, publish_board, revoke_publication,
-    save_capture, save_comment, save_idea, start_dictation,
+    save_capture, save_comment, save_idea, save_tags, start_dictation,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -816,6 +848,7 @@ mod native {
     pub fn load_ideas(_: &mut State, _: u64) {}
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
     pub fn save_idea(_: &mut State, _: &str) {}
+    pub fn save_tags(_: &mut State, _: &str) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
     pub fn load_boards(_: &mut State, _: u64) {}
@@ -834,7 +867,7 @@ mod native {
 pub use native::{
     accept_share, create_board, delete_dictation_asset, delete_idea, forget_asset, forget_share,
     load_board, load_boards, load_idea, load_ideas, load_me, publish_board, revoke_publication,
-    save_capture, save_comment, save_idea, start_dictation,
+    save_capture, save_comment, save_idea, save_tags, start_dictation,
 };
 
 #[cfg(test)]
@@ -864,5 +897,22 @@ mod tests {
             message: "unknown status".to_owned(),
         };
         assert_eq!(err.message(), "unknown status");
+    }
+
+    #[test]
+    fn idea_patch_carries_the_archived_flag() {
+        let patch = IdeaPatch {
+            archived: true,
+            ..IdeaPatch::default()
+        };
+        let json = crate::models::to_json(&patch.to_value()).expect("json");
+        assert!(json.contains("\"archived\":true"));
+    }
+
+    #[test]
+    fn tags_value_lists_every_tag() {
+        let tags = vec!["meer".to_owned(), "strand".to_owned()];
+        let json = crate::models::to_json(&tags_value(&tags)).expect("json");
+        assert_eq!(json, "{\"tags\":[\"meer\",\"strand\"]}");
     }
 }

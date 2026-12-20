@@ -9,7 +9,7 @@ pub mod models;
 pub mod state;
 pub mod views;
 
-use rune::{App, AppSpec, ImageCache, Waker};
+use rune::{App, AppSpec, ImageCache, Tx, Waker};
 
 use crate::state::State;
 use crate::views::view;
@@ -19,11 +19,17 @@ fn setup(state: &mut State, waker: Waker) {
     state.images = Some(ImageCache::new(waker));
 }
 
+/// Per-frame hook: arms and fires the autosave debounce of the detail editor.
+fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    state.poll_autosave(now, tx)
+}
+
 /// Entrypoint of the browser build.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
     let mut spec = AppSpec::new("Ideas", (390.0, 760.0), State::default, view);
     spec.setup = Some(setup);
+    spec.poll = Some(poll);
     let app = App::new(spec);
     let handle = app.handle();
     let init_handle = handle.clone();

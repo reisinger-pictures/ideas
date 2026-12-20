@@ -7,14 +7,17 @@
 
 use std::collections::HashSet;
 
-use rune::{AppHandle, ImageCache, TextEdit};
+use rune::{AppHandle, ImageCache, TextEdit, Tx};
 
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AssetComment, Board, Idea, IdeaDetail, IdeaFilter, Load, Me, PendingShare, Published, Route,
-    Session, User, status_label,
+    Session, User, split_tags, status_label,
 };
+
+/// How long the idea detail waits after the last edit before it saves.
+pub const AUTOSAVE_DEBOUNCE_MS: u64 = 800;
 
 /// The four edit fields of one asset comment.
 #[derive(Default)]
@@ -69,6 +72,22 @@ impl CommentDraft {
     }
 }
 
+/// The autosave indicator of the idea detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SaveState {
+    /// Nothing was edited since the last load.
+    #[default]
+    Idle,
+    /// Edits wait for the debounce to elapse.
+    Pending,
+    /// One save request is in flight.
+    Saving,
+    /// The last save succeeded and nothing newer is pending.
+    Saved,
+    /// The last save failed; the draft is kept and can be retried.
+    Failed(String),
+}
+
 /// The dictation flow of the idea detail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DictationPhase {
@@ -120,9 +139,24 @@ pub struct State {
     pub detail_body: TextEdit,
     pub detail_status: String,
     pub detail_favorite: bool,
+    pub detail_archived: bool,
     pub detail_busy: bool,
     pub delete_armed: bool,
     pub detail_error: Option<String>,
+    /// Sequence of the save request; a late answer of an older save is dropped.
+    pub save_seq: u64,
+    /// The debounce deadline in frame-clock seconds; `None` re-arms on the next poll.
+    pub autosave_deadline: Option<f64>,
+    pub save_state: SaveState,
+    /// The back action waits for the running save instead of dropping the draft.
+    pub leave_after_save: bool,
+    pub detail_tags: TextEdit,
+    pub detail_tags_busy: bool,
+    pub detail_tags_saved: bool,
+    pub detail_tags_error: Option<String>,
+    pub detail_tags_seq: u64,
+    /// The tags sent with the running request, applied to the detail on success.
+    pub detail_tags_submitted: Vec<String>,
     pub comment_drafts: Vec<(String, CommentDraft)>,
     pub comment_busy: HashSet<String>,
     pub dictation: DictationPhase,
@@ -180,9 +214,20 @@ impl Default for State {
             detail_body: TextEdit::new(""),
             detail_status: "inbox".to_owned(),
             detail_favorite: false,
+            detail_archived: false,
             detail_busy: false,
             delete_armed: false,
             detail_error: None,
+            save_seq: 0,
+            autosave_deadline: None,
+            save_state: SaveState::Idle,
+            leave_after_save: false,
+            detail_tags: TextEdit::new(""),
+            detail_tags_busy: false,
+            detail_tags_saved: false,
+            detail_tags_error: None,
+            detail_tags_seq: 0,
+            detail_tags_submitted: Vec::new(),
             comment_drafts: Vec::new(),
             comment_busy: HashSet::new(),
             dictation: DictationPhase::Idle,
@@ -310,6 +355,12 @@ impl State {
         self.detail = Load::Idle;
         self.board = Load::Idle;
         self.boards = Load::Idle;
+        self.detail_busy = false;
+        self.detail_tags_busy = false;
+        self.leave_after_save = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Idle;
+        self.save_seq = Self::next(&mut self.save_seq);
     }
 
     // --- inbox ------------------------------------------------------------
@@ -342,9 +393,41 @@ impl State {
         self.load_ideas();
     }
 
+    pub fn toggle_favorite_filter(&mut self) {
+        self.filter.favorite = !self.filter.favorite;
+        self.load_ideas();
+    }
+
     pub fn submit_search(&mut self) {
         self.filter.q = self.search.text.trim().to_owned();
         self.load_ideas();
+    }
+
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        self.filter.tag = tag;
+        self.load_ideas();
+    }
+
+    /// Drops search text, status, tag, favorite and archive filter, then reloads.
+    pub fn reset_filters(&mut self) {
+        self.filter = IdeaFilter::default();
+        self.search.clear();
+        self.load_ideas();
+    }
+
+    /// The tags of the shown ideas, for the filter row (the active one stays).
+    pub fn inbox_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .inbox
+            .ready()
+            .map(|ideas| ideas.iter().flat_map(|idea| idea.tags.clone()).collect())
+            .unwrap_or_default();
+        if let Some(active) = &self.filter.tag {
+            tags.push(active.clone());
+        }
+        tags.sort();
+        tags.dedup();
+        tags
     }
 
     // --- capture ----------------------------------------------------------
@@ -446,6 +529,13 @@ impl State {
         self.detail_error = None;
         self.delete_armed = false;
         self.publication = None;
+        self.detail_busy = false;
+        self.leave_after_save = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Idle;
+        self.save_seq = Self::next(&mut self.save_seq);
+        self.detail_tags_busy = false;
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
     }
@@ -460,6 +550,15 @@ impl State {
                 self.detail_body.replace_text(detail.idea.body.clone());
                 self.detail_status = detail.idea.status.clone();
                 self.detail_favorite = detail.idea.favorite;
+                self.detail_archived = detail.idea.archived;
+                self.detail_tags.replace_text(detail.idea.tags.join(", "));
+                self.detail_tags_busy = false;
+                self.detail_tags_saved = false;
+                self.detail_tags_error = None;
+                self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+                self.detail_busy = false;
+                self.autosave_deadline = None;
+                self.save_state = SaveState::Idle;
                 self.comment_drafts = detail
                     .assets
                     .iter()
@@ -476,16 +575,58 @@ impl State {
         true
     }
 
+    /// Leaves the detail once pending edits are saved. Dirty edits flush first;
+    /// on a failed save the page stays with the draft and a retry.
     pub fn close_detail(&mut self) {
         if self.dictation != DictationPhase::Idle {
             self.discard_dictation();
         }
+        if self.detail_dirty() || self.detail_busy {
+            self.leave_after_save = true;
+            if !self.detail_busy {
+                self.save_detail();
+            }
+            return;
+        }
+        self.leave_detail();
+    }
+
+    fn leave_detail(&mut self) {
+        self.leave_after_save = false;
         self.route = Route::Inbox;
         self.detail = Load::Idle;
         self.detail_seq = Self::next(&mut self.detail_seq);
+        self.save_seq = Self::next(&mut self.save_seq);
+        self.detail_busy = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Idle;
+        self.detail_tags_busy = false;
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
         }
+    }
+
+    /// Drops the unsaved edits and returns to the inbox (the way out of a
+    /// repeated save error).
+    pub fn discard_detail_edits(&mut self) {
+        if let Some(detail) = self.detail.ready() {
+            let (title, body, status, favorite, archived) = (
+                detail.idea.title.clone(),
+                detail.idea.body.clone(),
+                detail.idea.status.clone(),
+                detail.idea.favorite,
+                detail.idea.archived,
+            );
+            self.detail_title.replace_text(title);
+            self.detail_body.replace_text(body);
+            self.detail_status = status;
+            self.detail_favorite = favorite;
+            self.detail_archived = archived;
+        }
+        self.save_state = SaveState::Idle;
+        self.autosave_deadline = None;
+        self.leave_detail();
     }
 
     pub fn detail_dirty(&self) -> bool {
@@ -494,7 +635,56 @@ impl State {
                 || detail.idea.body != self.detail_body.text
                 || detail.idea.status != self.detail_status
                 || detail.idea.favorite != self.detail_favorite
+                || detail.idea.archived != self.detail_archived
         })
+    }
+
+    /// Notes one edit of the detail editor: the debounce restarts.
+    pub fn note_detail_edit(&mut self) {
+        if !matches!(self.route, Route::Idea(_)) {
+            return;
+        }
+        self.autosave_deadline = None;
+        if !self.detail_busy {
+            self.save_state = SaveState::Pending;
+        }
+    }
+
+    /// The per-frame autosave tick: arms the debounce once, then saves when it
+    /// elapsed. At most one save request runs at a time.
+    pub fn poll_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !matches!(self.route, Route::Idea(_)) || self.detail.ready().is_none() {
+            return false;
+        }
+        if self.detail_busy {
+            return false;
+        }
+        if !self.detail_dirty() {
+            self.autosave_deadline = None;
+            if matches!(self.save_state, SaveState::Pending | SaveState::Failed(_)) {
+                self.save_state = SaveState::Idle;
+                return true;
+            }
+            return false;
+        }
+        // A failed save waits for the retry button or the next edit.
+        if matches!(self.save_state, SaveState::Failed(_)) {
+            return false;
+        }
+        match self.autosave_deadline {
+            None => {
+                let due = now + AUTOSAVE_DEBOUNCE_MS as f64 / 1000.0;
+                self.autosave_deadline = Some(due);
+                tx.wake_at(due);
+                false
+            }
+            Some(due) if now >= due => {
+                self.autosave_deadline = None;
+                self.save_detail();
+                true
+            }
+            Some(_) => false,
+        }
     }
 
     pub fn save_detail(&mut self) {
@@ -507,23 +697,100 @@ impl State {
         self.detail_busy = true;
         self.detail_error = None;
         self.delete_armed = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Saving;
+        self.save_seq = Self::next(&mut self.save_seq);
         api::save_idea(self, &id);
     }
 
     pub fn apply_idea_saved(&mut self, seq: u64, result: Result<Idea, ApiError>) -> bool {
-        if seq != self.detail_seq {
+        if seq != self.save_seq {
             return false;
         }
         self.detail_busy = false;
         match result {
             Ok(idea) => {
+                let visibility_changed = self
+                    .inbox
+                    .ready()
+                    .and_then(|ideas| ideas.iter().find(|cached| cached.id == idea.id))
+                    .is_some_and(|cached| cached.archived != idea.archived);
                 if let Load::Ready(detail) = &mut self.detail {
                     detail.idea = idea;
                 }
-                self.banner = Some("Gespeichert.".to_owned());
+                self.save_state = if self.detail_dirty() {
+                    SaveState::Pending
+                } else {
+                    SaveState::Saved
+                };
+                if visibility_changed {
+                    self.load_ideas();
+                }
+                if self.leave_after_save && !self.detail_dirty() {
+                    self.leave_detail();
+                }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.detail_error = Some(err.message()),
+            Err(err) => self.save_state = SaveState::Failed(err.message()),
+        }
+        true
+    }
+
+    /// Flips the archive flag and saves it right away.
+    pub fn toggle_archive(&mut self) {
+        if self.detail_busy {
+            return;
+        }
+        self.detail_archived = !self.detail_archived;
+        self.note_detail_edit();
+        self.save_detail();
+    }
+
+    // --- idea tags --------------------------------------------------------
+
+    /// The parsed tag input differs from the tags of the loaded idea.
+    pub fn detail_tags_dirty(&self) -> bool {
+        self.detail
+            .ready()
+            .is_some_and(|detail| split_tags(&self.detail_tags.text) != detail.idea.tags)
+    }
+
+    pub fn save_tags(&mut self) {
+        if self.detail_tags_busy {
+            return;
+        }
+        let Some(id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let tags = split_tags(&self.detail_tags.text);
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        self.detail_tags_busy = true;
+        self.detail_tags_saved = false;
+        self.detail_tags_error = None;
+        self.detail_tags_submitted = tags;
+        api::save_tags(self, &id);
+    }
+
+    pub fn apply_tags_saved(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+        if seq != self.detail_tags_seq {
+            return false;
+        }
+        self.detail_tags_busy = false;
+        match result {
+            Ok(()) => {
+                let submitted = self.detail_tags_submitted.clone();
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.idea.tags = submitted.clone();
+                }
+                // The input follows the stored form unless it changed meanwhile.
+                if split_tags(&self.detail_tags.text) == submitted {
+                    self.detail_tags.replace_text(submitted.join(", "));
+                }
+                self.detail_tags_saved = true;
+                self.load_ideas();
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.detail_tags_error = Some(err.message()),
         }
         true
     }
@@ -548,8 +815,13 @@ impl State {
         self.detail_busy = false;
         match result {
             Ok(()) => {
+                self.leave_after_save = false;
+                self.save_state = SaveState::Idle;
+                self.autosave_deadline = None;
+                self.save_seq = Self::next(&mut self.save_seq);
                 self.route = Route::Inbox;
                 self.detail = Load::Idle;
+                self.detail_seq = Self::next(&mut self.detail_seq);
                 self.load_ideas();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
