@@ -72,7 +72,7 @@ fn header(state: &State, t: Theme) -> El {
                 .role("button")
                 .label("Zurück")
                 .px(8.0)
-                .py(4.0)
+                .py(6.0)
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|s: &mut State| match &s.route {
@@ -96,7 +96,7 @@ fn header(state: &State, t: Theme) -> El {
                 .role("button")
                 .label("Moodboards öffnen")
                 .px(8.0)
-                .py(4.0)
+                .py(6.0)
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|s: &mut State| s.open_boards())
@@ -115,7 +115,7 @@ fn header(state: &State, t: Theme) -> El {
                 .role("button")
                 .label("Abmelden")
                 .px(8.0)
-                .py(4.0)
+                .py(6.0)
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|_s: &mut State, tx: &mut Tx| {
