@@ -35,9 +35,11 @@ test.describe.serial('Ohne GPU', () => {
     }
 
     // A pending share draft is data, not rendering: saving it must survive.
+    // Match only real draft controls: the capture form also has a textbox and
+    // a "Speichern" button, which is not a share draft.
     const draftField = page.getByRole('textbox').last();
     const saveDraft = page
-      .getByRole('button', { name: /entwurf|zwischenspeichern|speichern/i })
+      .getByRole('button', { name: /entwurf|zwischenspeichern/i })
       .first();
     if ((await draftField.count()) === 0 || (await saveDraft.count()) === 0) {
       test.fixme(
