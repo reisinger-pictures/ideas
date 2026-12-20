@@ -1180,7 +1180,10 @@ impl State {
             .find(|line| !line.trim().is_empty())
             .unwrap_or("");
         let title = if first_line.trim().is_empty() {
-            "Geteilte Idee".to_owned()
+            shares::working_title(
+                self.draft_url.text.trim(),
+                self.picked_file.as_ref().map(|file| file.name.as_str()),
+            )
         } else {
             first_line.trim().to_owned()
         };
@@ -1216,9 +1219,17 @@ impl State {
                 );
                 return;
             }
-            if self.persist_draft() {
+            let stored = self.persist_draft();
+            if self.picked_file.is_some() {
+                self.capture_error = Some(if stored {
+                    "Keine Verbindung: Text und Quelle sind als Entwurf gespeichert. Dateien werden offline nicht gesichert."
+                        .to_owned()
+                } else {
+                    "Keine Verbindung: Dateien werden offline nicht gesichert.".to_owned()
+                });
+            } else if stored {
                 self.capture_error = Some(
-                    "Keine Verbindung: Der Entwurf ist gespeichert und wird wieder angeboten."
+                    "Keine Verbindung: Text und Quelle sind als Entwurf gespeichert und werden wieder angeboten."
                         .to_owned(),
                 );
             }
@@ -3838,6 +3849,9 @@ impl State {
         bridge::save_draft(&account, &draft);
         self.draft_saved = Some((title, url));
         self.draft = Some(draft);
+        // The form is now the source of the draft: later edits update it
+        // instead of being blocked like an unrestored draft from storage.
+        self.draft_restored = true;
         true
     }
 

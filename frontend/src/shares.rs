@@ -81,6 +81,41 @@ pub fn bind_unowned(entries: &mut [PendingShare], account: &str) -> usize {
     bound
 }
 
+/// The visible host of a URL: no scheme, credentials, path or query.
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    rest.rsplit('@').next().unwrap_or(rest)
+}
+
+/// A working title for a capture without text: the picked file's name, else
+/// the host of the source URL, else a neutral label.
+pub fn working_title(url: &str, file_name: Option<&str>) -> String {
+    let file_name = file_name.map(str::trim).unwrap_or("");
+    if !file_name.is_empty() {
+        return file_name.to_owned();
+    }
+    let host = url_host(url.trim());
+    if !host.is_empty() {
+        return format!("Link: {host}");
+    }
+    "Geteilte Idee".to_owned()
+}
+
+/// A working title for shared content without text, which knows only the URL
+/// and how many files arrived.
+pub fn share_title(url: &str, file_count: usize) -> String {
+    if url.trim().is_empty() {
+        match file_count {
+            0 => "Geteilte Idee".to_owned(),
+            1 => "Geteilte Datei".to_owned(),
+            _ => "Geteilte Dateien".to_owned(),
+        }
+    } else {
+        working_title(url, None)
+    }
+}
+
 /// How long an unsaved offline draft stays around.
 pub const DRAFT_TTL_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
@@ -209,6 +244,36 @@ mod tests {
         assert_eq!(entries[0].owner, "user_1");
         assert_eq!(entries[1].owner, "user_2");
         assert_eq!(bind_unowned(&mut entries, "user_3"), 0);
+    }
+
+    #[test]
+    fn a_working_title_names_the_file_or_the_source() {
+        assert_eq!(
+            working_title("https://example.test/fotos/strand.jpg?x=1", None),
+            "Link: example.test"
+        );
+        assert_eq!(
+            working_title("https://user@example.test:8443/a", None),
+            "Link: example.test:8443"
+        );
+        assert_eq!(working_title("", Some("notiz.txt")), "notiz.txt");
+        // A picked file is more concrete than its source URL.
+        assert_eq!(
+            working_title("https://example.test", Some("notiz.txt")),
+            "notiz.txt"
+        );
+        assert_eq!(working_title("", None), "Geteilte Idee");
+    }
+
+    #[test]
+    fn a_share_title_falls_back_by_content() {
+        assert_eq!(
+            share_title("https://example.test/seite", 0),
+            "Link: example.test"
+        );
+        assert_eq!(share_title("", 1), "Geteilte Datei");
+        assert_eq!(share_title("", 2), "Geteilte Dateien");
+        assert_eq!(share_title("", 0), "Geteilte Idee");
     }
 
     #[test]
