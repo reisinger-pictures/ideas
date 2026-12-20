@@ -10,7 +10,7 @@ import {
   uploadAsset,
 } from './support/api';
 import { ensureFixtures, fixtures } from './support/fixtures';
-import { gotoApp, ideaCard } from './support/ui';
+import { gotoApp, ideaCard, mirror } from './support/ui';
 
 // Tall viewport: the notes card of an asset sits below the dictation card and
 // Rune scrolls inside the canvas while the DOM mirror stays in place.
@@ -53,6 +53,13 @@ test.describe.serial('Notizen je Datei', () => {
     await page.getByRole('textbox', { name: 'Übernehmen', exact: true }).fill('Übernehmen');
     await page.getByRole('textbox', { name: 'Ändern', exact: true }).fill('Ändern');
     await page.getByRole('textbox', { name: 'Vermeiden', exact: true }).fill('Vermeiden');
+
+    // The back action asks before an unsaved file note is dropped.
+    await page.getByRole('button', { name: 'Zurück', exact: true }).click();
+    await expect(mirror(page)).toContainText('Ungespeicherte Tags oder Notizen.');
+    await page.getByRole('button', { name: 'Weiter bearbeiten', exact: true }).click();
+    await expect(rawNote).toHaveValue(note);
+
     await page.getByRole('button', { name: 'Notizen speichern', exact: true }).click();
     await expect(page.getByText(/Gespeichert\./).first()).toBeVisible();
 

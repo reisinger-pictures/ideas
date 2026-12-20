@@ -84,8 +84,8 @@ read text from the mirror, not pixels.
 | `06-pdf.spec.ts` | The publication PDF starts with `%PDF` and is not empty. |
 | `07-reader-grant.spec.ts` | An owner grants an idea to a second account: the reader gets a read-only detail and the preview, cannot edit, and loses both after the revocation. |
 | `08-yellow-approval.spec.ts` | A yellow image stays hidden from readers and blocks publishing until the owner approves it; then reader preview and guest media work. Red stays blocked. |
-| `09-board-editor.spec.ts` | Board editor through the canvas UI: create from an idea, rename, change template, add text blocks, reorder, save, reload, verify; moodboard from a multi-selection. |
-| `10-notes.spec.ts` | The per-asset notes card is editable, saves all four fields and survives a reload; the dictation card is only checked in its idle state. |
+| `09-board-editor.spec.ts` | Board editor through the canvas UI: create from an idea, rename, change template, add text blocks, reorder, save, reload, verify; unsaved changes ask before leaving; moodboard from a multi-selection. |
+| `10-notes.spec.ts` | The per-asset notes card is editable, saves all four fields and survives a reload; the back action asks before an unsaved note is dropped; the dictation card is only checked in its idle state. |
 | `99-no-gpu.spec.ts` | Chromium without GPU/rasterizer: the app degrades in German and a share draft can still be saved (else `fixme`, issue I15). |
 
 State flows inside a spec are serial; identities are unique per run

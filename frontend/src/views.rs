@@ -42,6 +42,42 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(message) = &state.banner {
         page = page.child(notice("banner", message, t.control_track, t.text));
     }
+    // Leaving questions sit above the scrolling page so they stay visible
+    // wherever the draft was edited.
+    if state.detail_leave_prompt {
+        page = page.child(leave_prompt(
+            "detail-leave",
+            "Ungespeicherte Tags oder Notizen.",
+            "Alles speichern",
+            true,
+            (
+                State::save_detail_drafts,
+                State::discard_detail_edits,
+                State::stay_on_detail,
+            ),
+            t,
+            dark,
+        ));
+    }
+    if state.board_leave_prompt {
+        page = page.child(leave_prompt(
+            "board-leave",
+            "Ungespeicherte Änderungen am Moodboard.",
+            if state.board_busy {
+                "Speichert …"
+            } else {
+                "Speichern"
+            },
+            !state.board_busy,
+            (
+                State::save_board_and_leave,
+                State::discard_board_and_leave,
+                State::stay_on_board,
+            ),
+            t,
+            dark,
+        ));
+    }
 
     let content = match &state.session {
         Session::Loading => centered_card("loading", "Anmeldung wird geprüft …", None, t, dark),
@@ -326,6 +362,68 @@ fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) ->
         } else {
             t.text_secondary
         }))
+}
+
+/// Save, discard and stay handlers of a leaving question.
+type LeaveHandlers = (fn(&mut State), fn(&mut State), fn(&mut State));
+
+/// The inline question before a route change drops unsaved drafts.
+fn leave_prompt(
+    key: &str,
+    message: &str,
+    save_label: &str,
+    save_enabled: bool,
+    handlers: LeaveHandlers,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let (save, discard, stay) = handlers;
+    col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.control_track)
+        .child(
+            text(message.to_owned())
+                .font(type_::LABEL)
+                .color(t.text)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    action(
+                        &format!("{key}-save"),
+                        save_label,
+                        save_enabled,
+                        true,
+                        t,
+                        dark,
+                    )
+                    .on_press(save),
+                )
+                .child(
+                    action(&format!("{key}-discard"), "Verwerfen", true, false, t, dark)
+                        .on_press(discard),
+                )
+                .child(
+                    action(
+                        &format!("{key}-stay"),
+                        "Weiter bearbeiten",
+                        true,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(stay),
+                ),
+        )
 }
 
 // --- session ---------------------------------------------------------------
@@ -2017,9 +2115,13 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         DictationPhase::Ready => {
             if state.dictation_accepted {
                 actions = actions.child(
-                    text("Übernommen.")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
+                    text(if state.dictation_asset_id.is_some() {
+                        "Übernommen – Audio bleibt bis zum Speichern der Notiz."
+                    } else {
+                        "Übernommen."
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
                 );
                 if state.dictation_asset_id.is_some() {
                     actions = actions.child(

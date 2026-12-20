@@ -69,6 +69,20 @@ test.describe.serial('Moodboard-Editor', () => {
       ]);
     });
 
+    await test.step('Zurück fragt bei ungespeicherten Änderungen', async () => {
+      const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
+      await title.fill(`${renamed} Entwurf`);
+      await page.getByRole('button', { name: 'Zurück', exact: true }).click();
+      await expect(mirror(page)).toContainText('Ungespeicherte Änderungen am Moodboard.');
+
+      await page.getByRole('button', { name: 'Weiter bearbeiten', exact: true }).click();
+      await expect(title).toHaveValue(`${renamed} Entwurf`);
+
+      await page.getByRole('button', { name: 'Zurück', exact: true }).click();
+      await page.getByRole('button', { name: 'Verwerfen', exact: true }).click();
+      await expect(page.getByRole('button', { name: renamed, exact: true })).toBeVisible();
+    });
+
     await test.step('nach dem Neuladen zeigt die Oberfläche den gespeicherten Stand', async () => {
       await page.reload();
       await expect(page.locator('canvas[data-rune-canvas]')).toBeVisible();
