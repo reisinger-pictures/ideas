@@ -20,6 +20,9 @@ type Idea struct {
 	UpdatedAt string   `json:"updated_at"`
 	// CoverAssetID is filled by the list endpoint for the inbox photo card.
 	CoverAssetID string `json:"cover_asset_id,omitempty"`
+	// ImageAssetIDs lists every visible image of the idea, oldest first, so
+	// the material picker can offer more than the cover.
+	ImageAssetIDs []string `json:"image_asset_ids,omitempty"`
 }
 
 const ideaCols = `id, owner_id, title, body, status, favorite, archived, created_at, updated_at`
@@ -224,25 +227,24 @@ func (s *Store) ListIdeas(ctx context.Context, f ListFilter) ([]Idea, error) {
 	return out, nil
 }
 
-// IdeaCovers maps every idea with a visible image to its first one, for the
-// photo cards of the inbox. Red images never become a cover.
-func (s *Store) IdeaCovers(ctx context.Context, ownerID string) (map[string]string, error) {
+// IdeaImages maps every idea with a visible image to its image ids, oldest
+// first. Red images never appear: they are blocked from previews and sharing.
+func (s *Store) IdeaImages(ctx context.Context, ownerID string) (map[string][]string, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT idea_id, id FROM (
-			SELECT idea_id, id, ROW_NUMBER() OVER (PARTITION BY idea_id ORDER BY created_at, id) AS rn
-			FROM assets WHERE owner_id = ? AND kind = 'image' AND red = 0
-		) WHERE rn = 1`, ownerID)
+		SELECT idea_id, id FROM assets
+		WHERE owner_id = ? AND kind = 'image' AND red = 0
+		ORDER BY idea_id, created_at, id`, ownerID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]string{}
+	out := map[string][]string{}
 	for rows.Next() {
 		var ideaID, assetID string
 		if err := rows.Scan(&ideaID, &assetID); err != nil {
 			return nil, err
 		}
-		out[ideaID] = assetID
+		out[ideaID] = append(out[ideaID], assetID)
 	}
 	return out, rows.Err()
 }

@@ -175,6 +175,8 @@ pub struct Idea {
     pub updated_at: String,
     /// First visible image, filled by the list endpoint for the photo card.
     pub cover_asset_id: String,
+    /// Every visible image of the idea, oldest first; the picker offers them.
+    pub image_asset_ids: Vec<String>,
 }
 
 impl Idea {
@@ -200,6 +202,7 @@ impl FromJson for Idea {
             created_at: string_field(value, "created_at"),
             updated_at: string_field(value, "updated_at"),
             cover_asset_id: string_field(value, "cover_asset_id"),
+            image_asset_ids: string_array(value, "image_asset_ids"),
         })
     }
 }
@@ -1100,6 +1103,9 @@ pub struct IdeaFilter {
     pub q: String,
 }
 
+/// One page of the idea list. The backend caps a page at 200.
+pub const INBOX_PAGE_SIZE: usize = 50;
+
 impl IdeaFilter {
     /// Whether any search or filter narrows the list.
     pub fn is_active(&self) -> bool {
@@ -1134,6 +1140,13 @@ impl IdeaFilter {
         } else {
             format!("?{}", parts.join("&"))
         }
+    }
+
+    /// The query string of one page, keeping the active filters.
+    pub fn page_query_string(&self, limit: usize, offset: usize) -> String {
+        let base = self.query_string();
+        let separator = if base.is_empty() { '?' } else { '&' };
+        format!("{base}{separator}limit={limit}&offset={offset}")
     }
 }
 
@@ -1240,6 +1253,14 @@ mod tests {
             filter.query_string(),
             "?status=inbox&archived=true&favorite=true&tag=Meer%20%26%20See&q=Meer%20%26%20See"
         );
+        assert_eq!(
+            IdeaFilter::default().page_query_string(50, 0),
+            "?limit=50&offset=0"
+        );
+        assert_eq!(
+            filter.page_query_string(50, 100),
+            "?status=inbox&archived=true&favorite=true&tag=Meer%20%26%20See&q=Meer%20%26%20See&limit=50&offset=100"
+        );
     }
 
     #[test]
@@ -1258,7 +1279,7 @@ mod tests {
 
     #[test]
     fn list_payload_parses_into_ideas() {
-        let raw = r#"{"ideas":[{"id":"idea_1","title":"Titel","body":"Zeile eins\nZeile zwei","status":"inbox","favorite":true,"archived":false,"tags":["meer"],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}"#;
+        let raw = r#"{"ideas":[{"id":"idea_1","title":"Titel","body":"Zeile eins\nZeile zwei","status":"inbox","favorite":true,"archived":false,"tags":["meer"],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","cover_asset_id":"asset_1","image_asset_ids":["asset_1","asset_2"]}]}"#;
         #[derive(Default)]
         struct Response {
             ideas: Vec<Idea>,
@@ -1278,6 +1299,8 @@ mod tests {
         assert_eq!(response.ideas.len(), 1);
         assert_eq!(response.ideas[0].summary(), "Zeile eins");
         assert!(response.ideas[0].favorite);
+        assert_eq!(response.ideas[0].cover_asset_id, "asset_1");
+        assert_eq!(response.ideas[0].image_asset_ids, ["asset_1", "asset_2"]);
     }
 
     #[test]
