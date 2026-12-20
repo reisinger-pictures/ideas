@@ -833,6 +833,9 @@ func TestRedBlockAfterPublish(t *testing.T) {
 	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("a later red mark must kill public media, got %d", resp.StatusCode)
 	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("a later red mark must kill the public pdf, got %d", resp.StatusCode)
+	}
 }
 
 func TestExpiredPublicationIsGone(t *testing.T) {

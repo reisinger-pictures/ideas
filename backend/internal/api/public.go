@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 )
 
 const pubCookieName = "ideas_pub_access"
@@ -44,7 +46,7 @@ func (s *Server) setUnlocked(w http.ResponseWriter, publicationID string) error 
 
 type pageView struct {
 	Title    string
-	Token    string
+	PDFURL   string
 	Sections []sectionView
 }
 
@@ -75,7 +77,17 @@ func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
 		s.render(w, s.unlockTmpl, http.StatusOK, unlockView{Token: token})
 		return
 	}
-	view := pageView{Title: snap.Title, Token: token}
+	escaped := url.PathEscape(token)
+	view := pageViewFor(snap,
+		func(assetID string) string { return "/p/" + escaped + "/media/" + url.PathEscape(assetID) },
+		"/p/"+escaped+"/pdf")
+	s.render(w, s.publicTmpl, http.StatusOK, view)
+}
+
+// pageViewFor maps a snapshot to the guest page model. The two URL callbacks
+// are the only difference between the public page and the owner preview.
+func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string, pdfURL string) pageView {
+	view := pageView{Title: snap.Title, PDFURL: pdfURL}
 	for _, sec := range snap.Sections {
 		sv := sectionView{Title: sec.Title}
 		for _, b := range sec.Blocks {
@@ -91,13 +103,13 @@ func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
 				sv.Blocks = append(sv.Blocks, blockView{
 					Kind:     "image",
 					Text:     b.Text,
-					ImageURL: "/p/" + url.PathEscape(token) + "/media/" + url.PathEscape(b.AssetID),
+					ImageURL: mediaURL(b.AssetID),
 				})
 			}
 		}
 		view.Sections = append(view.Sections, sv)
 	}
-	s.render(w, s.publicTmpl, http.StatusOK, view)
+	return view
 }
 
 // Password guessing against a guest link is bounded per publication and
