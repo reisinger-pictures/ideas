@@ -6,6 +6,8 @@ package linkimport
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -394,8 +396,68 @@ type JobPayload struct {
 	URL    string `json:"url"`
 }
 
-// Handler stores the source first, then fetches the link. Images become idea
-// assets; the content hash makes retries idempotent.
+// FetchMessage maps a fetch error to a short German hint. It deliberately
+// drops addresses and other internals: the owner only needs to know what to do.
+func FetchMessage(err error) string {
+	switch {
+	case errors.Is(err, ErrBlocked):
+		return "Der Link darf nicht abgerufen werden."
+	case errors.Is(err, ErrTooLarge):
+		return "Die Seite ist zu groß."
+	case errors.Is(err, context.DeadlineExceeded):
+		return "Der Abruf hat zu lange gedauert."
+	default:
+		return "Der Link konnte nicht abgerufen werden."
+	}
+}
+
+// isIcon filters favicons, logos and tracking pixels: an idea image is
+// neither tiny on one side nor tiny in area.
+func isIcon(width, height int) bool {
+	if width <= 0 || height <= 0 {
+		return true
+	}
+	return width < 96 || height < 96 || width*height < 20_000
+}
+
+// candidates turns fetched images into stored candidates: content-deduplicated,
+// icon-filtered, with a cleaned preview for the picker.
+func candidates(im *media.Importer, ownerID, ideaID, sourceID string, images []Image) []store.NewLinkCandidate {
+	out := []store.NewLinkCandidate{}
+	seen := map[string]bool{}
+	for _, img := range images {
+		preview, width, height, err := im.CleanPreview(img.Data)
+		if err != nil || isIcon(width, height) {
+			continue
+		}
+		sum := sha256.Sum256(img.Data)
+		key := hex.EncodeToString(sum[:])
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, store.NewLinkCandidate{
+			LinkCandidate: store.LinkCandidate{
+				ID:        store.NewID("lcan_"),
+				IdeaID:    ideaID,
+				SourceID:  sourceID,
+				URL:       img.URL,
+				Bytes:     int64(len(img.Data)),
+				Width:     width,
+				Height:    height,
+				CreatedAt: store.Now(),
+			},
+			OwnerID: ownerID,
+			Data:    img.Data,
+			Preview: preview,
+		})
+	}
+	return out
+}
+
+// Handler stores the source first, then fetches the link and stages its images
+// as candidates. The owner picks which candidates become assets; the source
+// stays even when the fetch fails, so the captured link is never lost.
 func Handler(f *Fetcher, st *store.Store, im *media.Importer) jobs.Handler {
 	if f == nil {
 		f = New()
@@ -415,8 +477,15 @@ func Handler(f *Fetcher, st *store.Store, im *media.Importer) jobs.Handler {
 		if err != nil {
 			return err
 		}
+		if err := st.SetSourceStatus(ctx, sourceID, "running", ""); err != nil {
+			return err
+		}
 		res, err := f.Fetch(ctx, p.URL)
 		if err != nil {
+			// Only the last attempt leaves a visible error; earlier ones retry.
+			if j.Attempts >= j.MaxAttempts {
+				_ = st.SetSourceStatus(ctx, sourceID, "error", FetchMessage(err))
+			}
 			return err
 		}
 		if res.Title != "" {
@@ -424,41 +493,15 @@ func Handler(f *Fetcher, st *store.Store, im *media.Importer) jobs.Handler {
 				return err
 			}
 		}
-		for _, img := range res.Images {
-			mres, err := im.Save(bytes.NewReader(img.Data), imageName(img.URL))
-			if err != nil {
-				continue
-			}
-			if _, err := st.AssetBySHA(ctx, j.OwnerID, p.IdeaID, mres.SHA256); err == nil {
-				continue
-			} else if !errors.Is(err, store.ErrNotFound) {
-				return err
-			}
-			a := store.Asset{
-				ID:           store.NewID("asset_"),
-				OwnerID:      j.OwnerID,
-				IdeaID:       p.IdeaID,
-				Kind:         mres.Kind,
-				OriginalName: mres.OriginalName,
-				StoredName:   mres.StoredName,
-				Mime:         mres.Mime,
-				Bytes:        mres.Bytes,
-				Width:        mres.Width,
-				Height:       mres.Height,
-				Sha256:       mres.SHA256,
-				Red:          mres.Red,
-				Yellow:       mres.Yellow,
-				CreatedAt:    store.Now(),
-			}
-			if _, _, err := st.CreateAsset(ctx, a); err != nil {
-				return err
-			}
+		if err := st.ReplaceLinkCandidates(ctx, sourceID, candidates(im, j.OwnerID, p.IdeaID, sourceID, res.Images)); err != nil {
+			return err
 		}
-		return nil
+		return st.SetSourceStatus(ctx, sourceID, "ready", "")
 	}
 }
 
-func imageName(raw string) string {
+// ImageName derives a safe file name from a candidate URL.
+func ImageName(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "linkbild"

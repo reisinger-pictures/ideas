@@ -365,18 +365,23 @@ func (s *Store) AddSource(ctx context.Context, ideaID, url, title string) error 
 }
 
 func (s *Store) Sources(ctx context.Context, ideaID string) ([]map[string]string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT url, title, COALESCE(fetched_at, '') FROM sources WHERE idea_id = ? ORDER BY rowid`, ideaID)
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT url, title, COALESCE(fetched_at, ''), status, error
+		FROM sources WHERE idea_id = ? ORDER BY rowid`, ideaID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []map[string]string{}
 	for rows.Next() {
-		var url, title, fetched string
-		if err := rows.Scan(&url, &title, &fetched); err != nil {
+		var url, title, fetched, status, message string
+		if err := rows.Scan(&url, &title, &fetched, &status, &message); err != nil {
 			return nil, err
 		}
-		out = append(out, map[string]string{"url": url, "title": title, "fetched_at": fetched})
+		out = append(out, map[string]string{
+			"url": url, "title": title, "fetched_at": fetched,
+			"status": status, "error": message,
+		})
 	}
 	return out, rows.Err()
 }

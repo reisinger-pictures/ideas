@@ -186,3 +186,25 @@ func TestExifOrientationBoundsChecked(t *testing.T) {
 		t.Fatalf("out of range IFD must return 0, got %d", got)
 	}
 }
+
+func TestCleanPreviewKeepsTheUprightSize(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	preview, width, height, err := im.CleanPreview(jpegWithOrientation(t, 6))
+	if err != nil {
+		t.Fatalf("clean preview: %v", err)
+	}
+	if len(preview) == 0 {
+		t.Fatal("empty preview")
+	}
+	// The 8×6 source is turned upright by the EXIF orientation.
+	if width != 6 || height != 8 {
+		t.Fatalf("size = %d×%d, want 6×8", width, height)
+	}
+	limited := newImporter(t, 100)
+	if _, _, _, err := limited.CleanPreview(makeJPEG(t, 200, 200)); !errors.Is(err, ErrTooManyPixels) {
+		t.Fatalf("expected ErrTooManyPixels, got %v", err)
+	}
+	if _, _, _, err := im.CleanPreview([]byte("kein bild")); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported, got %v", err)
+	}
+}
