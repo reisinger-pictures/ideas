@@ -1,0 +1,111 @@
+import { randomUUID } from 'node:crypto';
+import { expect, test } from '@playwright/test';
+import { createIdea, getBoard, listBoards, testLogin, uniqueUser } from './support/api';
+import { gotoApp, ideaCard, mirror, waitForTextbox } from './support/ui';
+
+// The app keeps its route in memory, so every view is reached by clicking the
+// mirrored canvas controls. A tall viewport keeps the whole editor on screen:
+// Rune scrolls inside the canvas and the DOM mirror does not scroll with it.
+test.use({ viewport: { width: 1440, height: 2600 } });
+
+test.describe.serial('Moodboard-Editor', () => {
+  test('bearbeitet ein Moodboard und erzeugt eines aus einer Mehrfachauswahl', async ({
+    page,
+  }) => {
+    const owner = uniqueUser('board-ui');
+    await testLogin(page.request, owner);
+
+    const suffix = randomUUID().slice(0, 8);
+    const firstTitle = `Erste Idee ${suffix}`;
+    const secondTitle = `Zweite Idee ${suffix}`;
+    await createIdea(page.request, { title: firstTitle, body: 'Synthetischer Text eins.' });
+    await createIdea(page.request, { title: secondTitle, body: 'Synthetischer Text zwei.' });
+
+    await gotoApp(page);
+
+    const renamed = `Umgebautes Moodboard ${suffix}`;
+    await test.step('Moodboard aus einer Idee anlegen und bearbeiten', async () => {
+      await ideaCard(page, firstTitle).click();
+      await waitForTextbox(page, 'Titel');
+      await page.getByRole('button', { name: 'Moodboard', exact: true }).click();
+      await expect(mirror(page)).toContainText('Moodboard bearbeiten');
+
+      const title = page.getByRole('textbox', { name: 'Titel', exact: true });
+      await expect(title).toHaveValue(firstTitle);
+      await title.fill(renamed);
+      await page.getByRole('button', { name: 'Bildpaare', exact: true }).click();
+
+      // Two text blocks in the first section, then reorder them.
+      await page
+        .getByRole('button', { name: 'Textblock zu Bereich 1 hinzufügen', exact: true })
+        .click();
+      await page
+        .getByRole('button', { name: 'Textblock zu Bereich 1 hinzufügen', exact: true })
+        .click();
+      const blockTexts = page.getByRole('textbox', { name: 'Text', exact: true });
+      await blockTexts.nth(0).fill('Erster Textblock');
+      await blockTexts.nth(1).fill('Zweiter Textblock');
+      await page.getByRole('button', { name: 'Block 2 nach oben', exact: true }).click();
+
+      const save = page.getByRole('button', { name: 'Speichern', exact: true });
+      await expect(save).not.toHaveAttribute('aria-disabled', 'true');
+      await save.click();
+      await expect(page.getByText(/Gespeichert\./).first()).toBeVisible();
+    });
+
+    await test.step('die API hat Titel, Vorlage und Reihenfolge übernommen', async () => {
+      const listed = (await listBoards(page.request)).find((board) => board.title === renamed);
+      expect(listed, 'the saved board is listed under its new title').toBeTruthy();
+      const saved = await getBoard(page.request, String(listed?.id));
+      expect(saved.template).toBe('pairs');
+      const blocks = ((saved.sections?.[0]?.blocks ?? []) as { text?: string }[]).map(
+        (block) => block.text,
+      );
+      expect(blocks, 'the moved block stays first').toEqual([
+        'Zweiter Textblock',
+        'Erster Textblock',
+      ]);
+    });
+
+    await test.step('nach dem Neuladen zeigt die Oberfläche den gespeicherten Stand', async () => {
+      await page.reload();
+      await expect(page.locator('canvas[data-rune-canvas]')).toBeVisible();
+      await page.getByRole('button', { name: 'Moodboards öffnen', exact: true }).click();
+      await page.getByRole('button', { name: renamed, exact: true }).click();
+      await expect(mirror(page)).toContainText('Moodboard bearbeiten');
+      await expect(page.getByRole('textbox', { name: 'Titel', exact: true })).toHaveValue(
+        renamed,
+      );
+      const blockTexts = page.getByRole('textbox', { name: 'Text', exact: true });
+      await expect(blockTexts.nth(0)).toHaveValue('Zweiter Textblock');
+      await expect(blockTexts.nth(1)).toHaveValue('Erster Textblock');
+    });
+
+    await test.step('Moodboard aus einer Mehrfachauswahl erzeugen', async () => {
+      await page.getByRole('button', { name: 'Zurück', exact: true }).click();
+      await page.getByRole('button', { name: 'Zurück', exact: true }).click();
+      await expect(ideaCard(page, firstTitle)).toBeVisible();
+      await page.getByRole('button', { name: 'Ideen auswählen', exact: true }).click();
+      await ideaCard(page, firstTitle).click();
+      await ideaCard(page, secondTitle).click();
+
+      const generated = `Auswahl ${suffix}`;
+      await page
+        .getByRole('textbox', { name: 'Titel (optional)', exact: true })
+        .fill(generated);
+      await page.getByRole('button', { name: 'Moodboard erzeugen', exact: true }).click();
+      await expect(mirror(page)).toContainText('Moodboard bearbeiten');
+      await expect(page.getByRole('textbox', { name: 'Titel', exact: true })).toHaveValue(
+        generated,
+      );
+
+      const listed = (await listBoards(page.request)).find((board) => board.title === generated);
+      expect(listed, 'the generated board exists').toBeTruthy();
+      const board = await getBoard(page.request, String(listed?.id));
+      const blocks = (board.sections?.[0]?.blocks ?? []) as { text?: string }[];
+      expect(blocks.length, 'both selected ideas became blocks').toBe(2);
+      expect(blocks.map((block) => block.text).join('\n')).toContain(firstTitle);
+      expect(blocks.map((block) => block.text).join('\n')).toContain(secondTitle);
+    });
+  });
+});

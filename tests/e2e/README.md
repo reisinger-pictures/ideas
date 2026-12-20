@@ -82,10 +82,40 @@ read text from the mirror, not pixels.
 | `04-share.spec.ts` | Publishing a board, guest URL `/p/{token}` without login, revoke → 404, password flow. |
 | `05-privacy.spec.ts` | A red image stays out of the published stand and public media; owner preview works. |
 | `06-pdf.spec.ts` | The publication PDF starts with `%PDF` and is not empty. |
+| `07-reader-grant.spec.ts` | An owner grants an idea to a second account: the reader gets a read-only detail and the preview, cannot edit, and loses both after the revocation. |
+| `08-yellow-approval.spec.ts` | A yellow image stays hidden from readers and blocks publishing until the owner approves it; then reader preview and guest media work. Red stays blocked. |
+| `09-board-editor.spec.ts` | Board editor through the canvas UI: create from an idea, rename, change template, add text blocks, reorder, save, reload, verify; moodboard from a multi-selection. |
+| `10-notes.spec.ts` | The per-asset notes card is editable, saves all four fields and survives a reload; the dictation card is only checked in its idle state. |
 | `99-no-gpu.spec.ts` | Chromium without GPU/rasterizer: the app degrades in German and a share draft can still be saved (else `fixme`, issue I15). |
 
 State flows inside a spec are serial; identities are unique per run
 (`crypto.randomUUID`) so retries never collide.
+
+## Flows without browser coverage
+
+Some delivered flows have no mirrored UI key yet. They are either covered at
+the HTTP level (the same contract the UI uses) or left out, never worked
+around by changing the app:
+
+- **Reader grants** (`07`): the owner-side grant management and the reader's
+  entry into a shared idea are not mirrored. `detail_editor` renders
+  "Geteilte Idee – nur lesbar", but the inbox only lists owned ideas, so the
+  spec drives the grant API and asserts detail, assets and preview links.
+- **Yellow approval** (`08`): there is no approval control and the frontend
+  asset model does not expose `yellow_approved`; the spec calls
+  `POST /api/assets/{id}/yellow-approval` directly and checks reader and guest
+  views.
+- **Link import**: no UI exists for candidate images, selecting one, importing
+  or retrying a failed import. Additionally the SSRF guard only dials public
+  addresses, so a local fixture page cannot be imported by the compose test
+  profile. Left out.
+- **AI variants**: the backend has only the background `ai-variant` handler --
+  no request route and no mirrored variants or not-configured state. Left out;
+  no real provider is called.
+- **Dictation**: recording needs a real microphone. The target is chosen
+  implicitly (`dictation_note_target`: first image, else the first non-audio
+  asset) and there are no target chips to switch between idea and asset. `10`
+  covers the notes card and the idle dictation card instead.
 
 ## Fixtures
 
