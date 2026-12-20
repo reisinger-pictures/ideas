@@ -563,6 +563,50 @@ fn tags_are_edited_and_saved_from_the_detail() {
 }
 
 #[test]
+fn leaving_with_unsaved_tags_asks_and_saves_them_on_choice() {
+    let mut state = detail_state();
+    state.detail_tags.replace_text("meer");
+    state.close_detail();
+    assert!(state.detail_leave_prompt);
+    assert_eq!(state.route, Route::Idea("idea_1".to_owned()));
+
+    state.stay_on_detail();
+    assert!(!state.detail_leave_prompt);
+    assert_eq!(state.detail_tags.text, "meer");
+
+    state.close_detail();
+    state.save_detail_drafts();
+    assert!(state.detail_tags_busy);
+    let seq = state.detail_tags_seq;
+    assert!(state.apply_tags_saved(seq, Ok(())));
+    assert_eq!(state.route, Route::Inbox);
+}
+
+#[test]
+fn leaving_with_an_unsaved_file_note_asks_and_discards_on_choice() {
+    let mut state = detail_state();
+    state.comment_draft_mut("asset_1").raw.replace_text("Neu");
+    state.note_comment_edit("asset_1");
+    assert!(state.detail_drafts_dirty());
+
+    state.close_detail();
+    assert!(state.detail_leave_prompt);
+    state.stay_on_detail();
+    assert_eq!(
+        state.comment_draft("asset_1").expect("draft").raw.text,
+        "Neu"
+    );
+
+    state.close_detail();
+    state.discard_detail_edits();
+    assert_eq!(state.route, Route::Inbox);
+    assert_eq!(
+        state.comment_draft("asset_1").expect("draft").raw.text,
+        "Notiz"
+    );
+}
+
+#[test]
 fn archiving_saves_the_flag_and_the_archived_filter_lists_it() {
     let mut rt = runtime(detail_state());
     rt.frame(0.0);
@@ -1114,6 +1158,78 @@ fn board_delete_arms_then_leaves_the_board() {
     assert_eq!(rt.state.route, Route::Boards);
     assert_eq!(rt.state.board, Load::Idle);
     assert!(rt.state.boards.is_loading());
+}
+
+#[test]
+fn leaving_a_dirty_board_asks_and_keeps_the_draft_on_stay() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    rt.state.board_title.replace_text("Entwurf");
+    rt.state.close_board();
+    assert!(rt.state.board_leave_prompt);
+    assert_eq!(rt.state.route, Route::Board("board_1".to_owned()));
+
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "board-leave-stay");
+    assert!(!rt.state.board_leave_prompt);
+    assert_eq!(rt.state.board_title.text, "Entwurf");
+    assert_eq!(rt.state.route, Route::Board("board_1".to_owned()));
+}
+
+#[test]
+fn saving_before_leaving_a_board_waits_for_the_answer() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    rt.state.board_title.replace_text("Entwurf");
+    rt.state.close_board();
+    rt.state.save_board_and_leave();
+    assert!(rt.state.board_busy);
+    assert_eq!(rt.state.route, Route::Board("board_1".to_owned()));
+
+    let seq = rt.state.board_seq;
+    let mut saved = rt.state.board.ready().expect("board").clone();
+    saved.title = "Entwurf".to_owned();
+    assert!(rt.state.apply_board_saved(seq, Ok(saved)));
+    assert_eq!(rt.state.route, Route::Boards);
+}
+
+#[test]
+fn discarding_a_board_draft_leaves_without_saving() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    rt.state.board_title.replace_text("Entwurf");
+    rt.state.add_section();
+    rt.state.close_board();
+    assert!(rt.state.board_leave_prompt);
+
+    rt.state.discard_board_and_leave();
+    assert_eq!(rt.state.route, Route::Boards);
+    assert!(!rt.state.board_leave_prompt);
+    assert!(!rt.state.board_busy);
+}
+
+#[test]
+fn creating_a_board_saves_unsaved_detail_drafts_first() {
+    let mut state = detail_state();
+    state.detail_tags.replace_text("meer");
+    state.create_board();
+    assert!(state.create_board_after_save);
+    assert!(state.detail_tags_busy);
+    assert!(!state.board_busy);
+
+    let seq = state.detail_tags_seq;
+    assert!(state.apply_tags_saved(seq, Ok(())));
+    assert!(!state.create_board_after_save);
+    assert!(state.board_busy);
+
+    let seq = state.board_seq;
+    let board = Board {
+        id: "board_9".to_owned(),
+        ..Board::default()
+    };
+    assert!(state.apply_board_created(seq, Ok(board)));
+    assert_eq!(state.route, Route::Board("board_9".to_owned()));
 }
 
 #[test]
@@ -1669,6 +1785,16 @@ fn accepting_a_transcript_appends_to_the_selected_asset_note() {
         Some("Der Strand war leer.")
     );
     assert!(state.dictation_accepted);
+    // The audio source stays until the note reached the server.
+    assert_eq!(state.dictation, DictationPhase::Ready);
+
+    let comment = state.comment_draft("asset_1").expect("draft").to_comment();
+    state.save_comment("asset_1");
+    assert!(state.apply_comment("asset_1", Err(ApiError::Network)));
+    assert_eq!(state.dictation, DictationPhase::Ready);
+
+    state.save_comment("asset_1");
+    assert!(state.apply_comment("asset_1", Ok(comment)));
     assert_eq!(state.dictation, DictationPhase::Deleting);
 
     let seq = state.dictation_seq;
@@ -1677,6 +1803,23 @@ fn accepting_a_transcript_appends_to_the_selected_asset_note() {
     assert_eq!(state.dictation, DictationPhase::Ready);
     // The note target is not the deleted audio asset, so it stays selected.
     assert_eq!(state.dictation_target_asset(), Some("asset_1"));
+}
+
+#[test]
+fn accepting_a_transcript_into_the_idea_note_keeps_the_audio_until_saved() {
+    let mut state = detail_state();
+    state.dictation = DictationPhase::Ready;
+    state.dictation_transcript = Some("Der Strand war leer.".to_owned());
+    state.dictation_asset_id = Some("asset_audio".to_owned());
+    state.accept_dictation();
+    assert_eq!(state.dictation, DictationPhase::Ready);
+
+    state.save_detail();
+    let seq = state.save_seq;
+    let mut saved = state.detail.ready().expect("detail").idea.clone();
+    saved.body = state.detail_body.text.clone();
+    assert!(state.apply_idea_saved(seq, Ok(saved)));
+    assert_eq!(state.dictation, DictationPhase::Deleting);
 }
 
 #[test]
@@ -1970,6 +2113,27 @@ fn an_applied_title_suggestion_can_be_undone() {
     assert_eq!(state.detail_title.text, "Neuer Titel");
     state.undo_ai_variant();
     assert_eq!(state.detail_title.text, "Titel der Idee");
+}
+
+#[test]
+fn an_applied_tag_suggestion_is_saved_on_its_own() {
+    let mut state = detail_state();
+    state.request_ai("tags");
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    let result = ai_result("tags", r#"{"tags":["meer","strand"]}"#);
+    assert!(state.apply_ai_result(seq, Ok(result)));
+    state.select_ai_variant(0);
+    state.apply_ai_variant();
+
+    assert!(state.detail_tags_busy);
+    assert_eq!(split_tags(&state.detail_tags.text), vec!["meer".to_owned()]);
+    let tags_seq = state.detail_tags_seq;
+    assert!(state.apply_tags_saved(tags_seq, Ok(())));
+    assert_eq!(
+        state.detail.ready().expect("detail").idea.tags,
+        vec!["meer".to_owned()]
+    );
 }
 
 #[test]

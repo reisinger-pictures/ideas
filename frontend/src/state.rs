@@ -321,6 +321,10 @@ pub struct State {
     pub save_state: SaveState,
     /// The back action waits for the running save instead of dropping the draft.
     pub leave_after_save: bool,
+    /// The back action asked first: tags or file notes are unsaved.
+    pub detail_leave_prompt: bool,
+    /// "Ins Moodboard" waits until the open detail drafts are saved.
+    pub create_board_after_save: bool,
     pub detail_tags: TextEdit,
     pub detail_tags_busy: bool,
     pub detail_tags_saved: bool,
@@ -352,6 +356,9 @@ pub struct State {
     pub dictation_asset_id: Option<String>,
     pub dictation_transcript: Option<String>,
     pub dictation_accepted: bool,
+    /// The note an accepted transcript went into, so its audio is only deleted
+    /// after that note reached the server.
+    pub dictation_accepted_target: Option<DictationTarget>,
     pub dictation_hint: Option<String>,
     pub dictation_error: Option<String>,
     /// Whether the transcribe request was already accepted for this asset.
@@ -388,6 +395,10 @@ pub struct State {
     /// The destructive board actions stay behind a "Mehr" toggle.
     pub board_more_open: bool,
     pub board_saved: bool,
+    /// The back action asked first: the board draft has unsaved changes.
+    pub board_leave_prompt: bool,
+    /// The back action waits for the running board save.
+    pub board_leave_after_save: bool,
     /// Section that receives blocks from the idea picker.
     pub board_target: usize,
     /// Inbox selection mode for generating a moodboard.
@@ -474,6 +485,8 @@ impl Default for State {
             autosave_deadline: None,
             save_state: SaveState::Idle,
             leave_after_save: false,
+            detail_leave_prompt: false,
+            create_board_after_save: false,
             detail_tags: TextEdit::new(""),
             detail_tags_busy: false,
             detail_tags_saved: false,
@@ -499,6 +512,7 @@ impl Default for State {
             dictation_asset_id: None,
             dictation_transcript: None,
             dictation_accepted: false,
+            dictation_accepted_target: None,
             dictation_hint: None,
             dictation_error: None,
             dictation_requested: false,
@@ -529,6 +543,8 @@ impl Default for State {
             board_delete_armed: false,
             board_more_open: false,
             board_saved: false,
+            board_leave_prompt: false,
+            board_leave_after_save: false,
             board_target: 0,
             selecting: false,
             selected_ideas: HashSet::new(),
@@ -705,6 +721,10 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_seq = self.grant_revoke_seq.wrapping_add(1);
         self.leave_after_save = false;
+        self.detail_leave_prompt = false;
+        self.create_board_after_save = false;
+        self.board_leave_prompt = false;
+        self.board_leave_after_save = false;
         self.autosave_deadline = None;
         self.save_state = SaveState::Idle;
         self.save_seq = Self::next(&mut self.save_seq);
@@ -1162,6 +1182,8 @@ impl State {
         self.publication = None;
         self.detail_busy = false;
         self.leave_after_save = false;
+        self.detail_leave_prompt = false;
+        self.create_board_after_save = false;
         self.autosave_deadline = None;
         self.save_state = SaveState::Idle;
         self.save_seq = Self::next(&mut self.save_seq);
@@ -1236,12 +1258,19 @@ impl State {
     }
 
     /// Leaves the detail once pending edits are saved. Dirty edits flush first;
-    /// on a failed save the page stays with the draft and a retry.
+    /// on a failed save the page stays with the draft and a retry. Unsaved tags
+    /// or file notes ask first instead of vanishing with the route.
     pub fn close_detail(&mut self) {
-        if self.dictation != DictationPhase::Idle {
+        // Going back wins over a pending "Ins Moodboard".
+        self.create_board_after_save = false;
+        if matches!(self.route, Route::Idea(_)) && self.detail_drafts_dirty() {
+            self.detail_leave_prompt = true;
+            return;
+        }
+        // An accepted transcript keeps its audio until the note is saved.
+        if self.dictation != DictationPhase::Idle && !self.dictation_accepted {
             self.discard_dictation();
         }
-        self.reset_link_import();
         if self.detail_dirty() || self.detail_busy {
             self.leave_after_save = true;
             if !self.detail_busy {
@@ -1253,7 +1282,10 @@ impl State {
     }
 
     fn leave_detail(&mut self) {
+        self.reset_link_import();
         self.leave_after_save = false;
+        self.detail_leave_prompt = false;
+        self.create_board_after_save = false;
         self.route = Route::Inbox;
         self.detail = Load::Idle;
         self.detail_seq = Self::next(&mut self.detail_seq);
@@ -1278,25 +1310,85 @@ impl State {
         }
     }
 
-    /// Drops the unsaved edits and returns to the inbox (the way out of a
-    /// repeated save error).
+    /// Drops every unsaved detail draft and returns to the inbox.
     pub fn discard_detail_edits(&mut self) {
-        if let Some(detail) = self.detail.ready() {
-            let (title, body, status, favorite, archived) = (
-                detail.idea.title.clone(),
-                detail.idea.body.clone(),
-                detail.idea.status.clone(),
-                detail.idea.favorite,
-                detail.idea.archived,
-            );
-            self.detail_title.replace_text(title);
-            self.detail_body.replace_text(body);
-            self.detail_status = status;
-            self.detail_favorite = favorite;
-            self.detail_archived = archived;
+        if let Some(detail) = self.detail.ready().cloned() {
+            self.detail_title.replace_text(detail.idea.title);
+            self.detail_body.replace_text(detail.idea.body);
+            self.detail_status = detail.idea.status;
+            self.detail_favorite = detail.idea.favorite;
+            self.detail_archived = detail.idea.archived;
+            self.detail_tags.replace_text(detail.idea.tags.join(", "));
+            self.comment_drafts = detail
+                .assets
+                .iter()
+                .map(|asset| {
+                    let comment = detail.comments.get(&asset.id).cloned().unwrap_or_default();
+                    (asset.id.clone(), CommentDraft::from_comment(&comment))
+                })
+                .collect();
+        }
+        self.detail_tags_busy = false;
+        self.detail_tags_saved = false;
+        self.detail_tags_error = None;
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        if self.dictation != DictationPhase::Idle {
+            self.discard_dictation();
         }
         self.save_state = SaveState::Idle;
         self.autosave_deadline = None;
+        self.leave_detail();
+    }
+
+    /// Saves every unsaved detail draft, then leaves when all answers are in.
+    pub fn save_detail_drafts(&mut self) {
+        self.detail_leave_prompt = false;
+        self.leave_after_save = true;
+        if self.detail_dirty() && !self.detail_busy {
+            self.save_detail();
+        }
+        if self.detail_tags_dirty() && !self.detail_tags_busy {
+            self.save_tags();
+        }
+        let dirty_assets: Vec<String> = self
+            .comment_drafts
+            .iter()
+            .filter(|(id, draft)| !draft.busy && self.comment_dirty(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in dirty_assets {
+            self.save_comment(&id);
+        }
+        self.maybe_leave_detail_after_save();
+    }
+
+    /// Keeps the page open after the leave prompt.
+    pub fn stay_on_detail(&mut self) {
+        self.detail_leave_prompt = false;
+        self.leave_after_save = false;
+        self.create_board_after_save = false;
+    }
+
+    /// Leaves once the requested saves are answered and nothing is dirty.
+    fn maybe_leave_detail_after_save(&mut self) {
+        if !self.leave_after_save {
+            return;
+        }
+        if self.detail_busy
+            || self.detail_tags_busy
+            || self.comment_drafts.iter().any(|(_, draft)| draft.busy)
+        {
+            return;
+        }
+        if self.detail_dirty() || self.detail_drafts_dirty() {
+            return;
+        }
+        if self.create_board_after_save {
+            self.create_board_after_save = false;
+            self.leave_after_save = false;
+            self.create_board();
+            return;
+        }
         self.leave_detail();
     }
 
@@ -1308,6 +1400,15 @@ impl State {
                 || detail.idea.favorite != self.detail_favorite
                 || detail.idea.archived != self.detail_archived
         })
+    }
+
+    /// Unsaved tag or file-note text that no autosave covers.
+    pub fn detail_drafts_dirty(&self) -> bool {
+        self.detail_tags_dirty()
+            || self
+                .comment_drafts
+                .iter()
+                .any(|(asset_id, _)| self.comment_dirty(asset_id))
     }
 
     /// Notes one edit of the detail editor: the debounce restarts.
@@ -1397,12 +1498,15 @@ impl State {
                 if visibility_changed {
                     self.load_ideas();
                 }
-                if self.leave_after_save && !self.detail_dirty() {
-                    self.leave_detail();
-                }
+                self.maybe_delete_accepted_dictation_audio();
+                self.maybe_leave_detail_after_save();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.save_state = SaveState::Failed(err.message()),
+            Err(err) => {
+                self.leave_after_save = false;
+                self.create_board_after_save = false;
+                self.save_state = SaveState::Failed(err.message());
+            }
         }
         true
     }
@@ -1454,17 +1558,23 @@ impl State {
                     detail.idea.tags = submitted.clone();
                 }
                 // The input follows the stored form unless it changed meanwhile.
-                if split_tags(&self.detail_tags.text) == submitted {
+                let unchanged = split_tags(&self.detail_tags.text) == submitted;
+                if unchanged {
                     self.detail_tags.replace_text(submitted.join(", "));
                 }
                 for tag in submitted.iter().rev() {
                     self.remember_tag(tag);
                 }
-                self.detail_tags_saved = true;
+                self.detail_tags_saved = unchanged;
                 self.load_ideas();
+                self.maybe_leave_detail_after_save();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.detail_tags_error = Some(err.message()),
+            Err(err) => {
+                self.leave_after_save = false;
+                self.create_board_after_save = false;
+                self.detail_tags_error = Some(err.message());
+            }
         }
         true
     }
@@ -1490,6 +1600,7 @@ impl State {
         match result {
             Ok(()) => {
                 self.leave_after_save = false;
+                self.create_board_after_save = false;
                 self.save_state = SaveState::Idle;
                 self.autosave_deadline = None;
                 self.save_seq = Self::next(&mut self.save_seq);
@@ -1601,6 +1712,8 @@ impl State {
                 if let Load::Ready(detail) = &mut self.detail {
                     detail.comments.insert(asset_id.to_owned(), comment);
                 }
+                self.maybe_delete_accepted_dictation_audio();
+                self.maybe_leave_detail_after_save();
                 return true;
             }
             Err(ApiError::Unauthorized) => {
@@ -1625,6 +1738,8 @@ impl State {
             draft.saved = false;
             draft.error = Some(message);
         }
+        self.leave_after_save = false;
+        self.create_board_after_save = false;
         true
     }
 
@@ -1874,6 +1989,7 @@ impl State {
         self.dictation_audio = None;
         self.dictation_transcript = None;
         self.dictation_accepted = false;
+        self.dictation_accepted_target = None;
         self.dictation_requested = false;
         self.dictation_error = None;
         self.dictation_hint = None;
@@ -2034,7 +2150,24 @@ impl State {
             }
         }
         self.dictation_accepted = true;
-        if self.dictation_asset_id.is_some() {
+        self.dictation_accepted_target = Some(self.dictation_target.clone());
+        self.maybe_delete_accepted_dictation_audio();
+    }
+
+    /// Deletes the audio of an accepted transcript only once its note is saved.
+    fn maybe_delete_accepted_dictation_audio(&mut self) {
+        if !self.dictation_accepted || self.dictation_asset_id.is_none() {
+            return;
+        }
+        if matches!(self.dictation, DictationPhase::Deleting) {
+            return;
+        }
+        let saved = match &self.dictation_accepted_target {
+            Some(DictationTarget::Idea) => !self.detail_dirty(),
+            Some(DictationTarget::Asset(id)) => !self.comment_dirty(id),
+            None => false,
+        };
+        if saved {
             self.dictation = DictationPhase::Deleting;
             api::delete_dictation_asset(self);
         }
@@ -2077,6 +2210,7 @@ impl State {
                     DictationPhase::Idle
                 };
                 self.dictation_audio = None;
+                self.dictation_accepted_target = None;
                 self.dictation_error = None;
             }
             Err(message) => {
@@ -2539,6 +2673,7 @@ impl State {
             body: self.detail_body.text.clone(),
             tags: self.detail_tags.text.clone(),
         };
+        let mut tags_applied = false;
         match self.ai.kind.as_str() {
             "title" => self.detail_title.replace_text(text),
             "tags" => {
@@ -2549,12 +2684,19 @@ impl State {
                     }
                 }
                 self.detail_tags.replace_text(tags.join(", "));
+                tags_applied = true;
             }
             _ => self.detail_body.replace_text(text),
         }
         self.ai.undo = Some(undo);
         self.ai.selected = None;
-        self.note_detail_edit();
+        if tags_applied {
+            // Tags have their own endpoint: the detail autosave does not cover
+            // them, so the applied suggestion is saved right away.
+            self.save_tags();
+        } else {
+            self.note_detail_edit();
+        }
     }
 
     /// Restores the editor values from before the applied suggestion.
@@ -2565,7 +2707,12 @@ impl State {
         self.detail_title.replace_text(undo.title);
         self.detail_body.replace_text(undo.body);
         self.detail_tags.replace_text(undo.tags);
-        self.note_detail_edit();
+        if self.detail_tags_dirty() {
+            self.save_tags();
+        }
+        if self.detail_dirty() {
+            self.note_detail_edit();
+        }
     }
 
     /// Closes the AI panel; an applied suggestion stays in the editor.
@@ -2649,6 +2796,8 @@ impl State {
         self.board = Load::Loading;
         self.board_error = None;
         self.board_saved = false;
+        self.board_leave_prompt = false;
+        self.board_leave_after_save = false;
         self.publication = None;
         self.publication_more_open = false;
         self.link_copied = false;
@@ -2677,7 +2826,18 @@ impl State {
         true
     }
 
+    /// Leaves the board editor; unsaved drafts ask first.
     pub fn close_board(&mut self) {
+        if self.board_dirty() {
+            self.board_leave_prompt = true;
+            return;
+        }
+        self.leave_board();
+    }
+
+    fn leave_board(&mut self) {
+        self.board_leave_prompt = false;
+        self.board_leave_after_save = false;
         self.route = Route::Boards;
         self.board = Load::Idle;
         self.board_seq = Self::next(&mut self.board_seq);
@@ -2685,6 +2845,33 @@ impl State {
         if matches!(self.boards, Load::Idle) {
             self.load_boards();
         }
+    }
+
+    /// Saves the draft and leaves the editor once the server answered.
+    pub fn save_board_and_leave(&mut self) {
+        if self.board_busy {
+            return;
+        }
+        self.board_leave_prompt = false;
+        if !self.board_dirty() {
+            self.leave_board();
+            return;
+        }
+        self.board_leave_after_save = true;
+        self.save_board();
+    }
+
+    /// Throws the board draft away and returns to the list.
+    pub fn discard_board_and_leave(&mut self) {
+        self.board_leave_prompt = false;
+        self.board_leave_after_save = false;
+        self.leave_board();
+    }
+
+    /// Keeps the editor open after the leave prompt.
+    pub fn stay_on_board(&mut self) {
+        self.board_leave_prompt = false;
+        self.board_leave_after_save = false;
     }
 
     /// Copies the loaded board into the editable draft.
@@ -2809,9 +2996,15 @@ impl State {
                 self.board_saved = true;
                 // The list shows the old title until it is fetched again.
                 self.boards = Load::Idle;
+                if self.board_leave_after_save {
+                    self.leave_board();
+                }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.board_error = Some(err.message()),
+            Err(err) => {
+                self.board_leave_after_save = false;
+                self.board_error = Some(err.message());
+            }
         }
         true
     }
@@ -2843,6 +3036,8 @@ impl State {
             Ok(()) => {
                 self.route = Route::Boards;
                 self.board = Load::Idle;
+                self.board_leave_prompt = false;
+                self.board_leave_after_save = false;
                 self.reset_board_drafts();
                 self.load_boards();
             }
@@ -3080,6 +3275,8 @@ impl State {
                 self.route = Route::Board(board.id.clone());
                 self.board = Load::Ready(board);
                 self.reset_board_drafts();
+                self.board_leave_prompt = false;
+                self.board_leave_after_save = false;
                 self.boards = Load::Idle;
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -3093,6 +3290,13 @@ impl State {
             return;
         };
         if self.board_busy {
+            return;
+        }
+        // The route changes to the board: unsaved drafts are saved first, never
+        // dropped on the way.
+        if self.detail_dirty() || self.detail_drafts_dirty() {
+            self.create_board_after_save = true;
+            self.save_detail_drafts();
             return;
         }
         self.board_busy = true;
@@ -3110,6 +3314,8 @@ impl State {
                 let id = board.id.clone();
                 self.board = Load::Ready(board);
                 self.reset_board_drafts();
+                self.board_leave_prompt = false;
+                self.board_leave_after_save = false;
                 self.route = Route::Board(id);
                 self.boards = Load::Idle;
                 if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
