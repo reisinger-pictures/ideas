@@ -3475,6 +3475,10 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
 
 fn publication_card(state: &State, t: Theme, dark: bool) -> El {
     let published = state.publication.as_ref();
+    let settings = state.share_settings();
+    // Preview and publish work on the saved board: unsaved edits would show a
+    // stand the guest never gets.
+    let dirty = state.board_dirty();
     let mut card = col()
         .key("publication-card")
         .w_full()
@@ -3635,14 +3639,20 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(caption("Passwort (leer = offen für alle mit Link)", t))
                     .child(
                         field(
-                            &state.board_password,
+                            &settings.password,
                             "board-password",
                             "Passwort (leer = offen für alle mit Link)",
                             "Leer lassen für ein offenes Moodboard",
                             true,
                             t,
                         )
-                        .on_edit(|s: &mut State| &mut s.board_password),
+                        .secure()
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .share_settings_mut()
+                                .expect("share settings live on the board route")
+                                .password
+                        }),
                     ),
             )
             .child(
@@ -3652,14 +3662,19 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(caption("Gültig in Tagen (0 = unbegrenzt)", t))
                     .child(
                         field(
-                            &state.board_expires,
+                            &settings.expires,
                             "board-expires",
                             "Gültig in Tagen (0 = unbegrenzt)",
                             "0",
                             true,
                             t,
                         )
-                        .on_edit(|s: &mut State| &mut s.board_expires),
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .share_settings_mut()
+                                .expect("share settings live on the board route")
+                                .expires
+                        }),
                     ),
             )
             .child(
@@ -3669,14 +3684,19 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(caption("Einleitung für deine Gäste (optional)", t))
                     .child(
                         field(
-                            &state.board_intro,
+                            &settings.intro,
                             "board-intro",
                             "Einleitung für deine Gäste (optional)",
                             "Ein paar persönliche Worte zum Anfang",
                             false,
                             t,
                         )
-                        .on_edit(|s: &mut State| &mut s.board_intro),
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .share_settings_mut()
+                                .expect("share settings live on the board route")
+                                .intro
+                        }),
                     ),
             )
             .child(
@@ -3686,14 +3706,19 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(caption("Schlussnotiz (optional)", t))
                     .child(
                         field(
-                            &state.board_outro,
+                            &settings.outro,
                             "board-outro",
                             "Schlussnotiz (optional)",
                             "Ein Wort zum Schluss",
                             false,
                             t,
                         )
-                        .on_edit(|s: &mut State| &mut s.board_outro),
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .share_settings_mut()
+                                .expect("share settings live on the board route")
+                                .outro
+                        }),
                     ),
             )
             .child(
@@ -3705,7 +3730,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                         action(
                             "guest-preview",
                             "So sehen es deine Gäste",
-                            true,
+                            !dirty && !state.board_busy,
                             false,
                             t,
                             dark,
@@ -3714,11 +3739,12 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                             let Route::Board(id) = &s.route else {
                                 return;
                             };
+                            let settings = s.share_settings();
                             let url = format!(
                                 "/api/boards/{}/publication-preview?intro={}&outro={}",
                                 id,
-                                percent_encode(s.board_intro.text.trim()),
-                                percent_encode(s.board_outro.text.trim()),
+                                percent_encode(settings.intro.text.trim()),
+                                percent_encode(settings.outro.text.trim()),
                             );
                             let _ = tx.open_url(&url);
                         }),
@@ -3733,7 +3759,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                             } else {
                                 "Veröffentlichen"
                             },
-                            !state.board_busy,
+                            !state.board_busy && !dirty,
                             true,
                             t,
                             dark,
@@ -3741,6 +3767,32 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                         .on_press(|s: &mut State| s.publish_board()),
                     ),
             );
+        if dirty {
+            // Lead through saving first: the preview and the publication read
+            // the saved board, so unsaved edits would silently be missing.
+            card = card.child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("Ungespeicherte Änderungen am Moodboard. Vorschau und Veröffentlichen zeigen erst nach dem Speichern den aktuellen Stand.")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        action(
+                            "share-save-first",
+                            "Änderungen speichern",
+                            !state.board_busy,
+                            true,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State| s.save_board()),
+                    ),
+            );
+        }
         if published.is_some() {
             card = card
                 .child(

@@ -1003,6 +1003,93 @@ fn board_publish_shows_links_and_revoke_hides_them() {
 }
 
 #[test]
+fn share_settings_stay_with_their_board() {
+    let mut state = ready_state();
+    state.route = Route::Board("board_a".to_owned());
+    {
+        let settings = state.share_settings_mut().expect("board settings");
+        settings.password.replace_text("geheim-a");
+        settings.expires.replace_text("30");
+        settings.intro.replace_text("Hallo A");
+        settings.outro.replace_text("Tschüss A");
+    }
+
+    // Another board starts with its own empty settings, not board A's.
+    state.open_board("board_b");
+    let settings = state.share_settings();
+    assert!(settings.password.text.is_empty());
+    assert_eq!(settings.expires.text, "0");
+    assert!(settings.intro.text.is_empty());
+    assert!(settings.outro.text.is_empty());
+    state
+        .share_settings_mut()
+        .expect("board settings")
+        .password
+        .replace_text("geheim-b");
+
+    // Coming back brings board A's own settings back.
+    state.open_board("board_a");
+    let settings = state.share_settings();
+    assert_eq!(settings.password.text, "geheim-a");
+    assert_eq!(settings.expires.text, "30");
+    assert_eq!(settings.intro.text, "Hallo A");
+    assert_eq!(settings.outro.text, "Tschüss A");
+}
+
+#[test]
+fn the_share_password_is_masked() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    rt.state
+        .share_settings_mut()
+        .expect("board settings")
+        .password
+        .replace_text("hunter2");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let elements = rt.elements();
+    let password = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("board-password"))
+        .expect("password field");
+    assert!(password.label.is_none(), "a secure field exposes no label");
+    assert!(password.text.is_none(), "a secure field exposes no text");
+    let intro = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("board-intro"))
+        .expect("intro field");
+    assert!(intro.label.is_some(), "an ordinary field keeps its label");
+}
+
+#[test]
+fn publish_waits_for_unsaved_board_changes() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    rt.state.board_title.replace_text("Neuer Titel");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // Unsaved board edits: publish is off and the card leads through saving.
+    press(&mut rt, "publish");
+    assert!(!rt.state.board_busy);
+    assert!(rt.find("share-save-first").is_some());
+    press(&mut rt, "share-save-first");
+    assert!(rt.state.board_busy);
+
+    let seq = rt.state.board_seq;
+    let mut saved = rt.state.board.ready().expect("board").clone();
+    saved.title = "Neuer Titel".to_owned();
+    assert!(rt.state.apply_board_saved(seq, Ok(saved)));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // The saved stand may be published.
+    press(&mut rt, "publish");
+    assert!(rt.state.board_busy);
+}
+
+#[test]
 fn board_drafts_start_clean_and_track_every_edit() {
     let mut rt = runtime(board_state());
     rt.frame(0.0);

@@ -5,7 +5,7 @@
 //! and they are plain Rust without a browser, which is what the headless tests
 //! drive. The transport lives in `api`, the browser-only parts in `bridge`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rune::{AppHandle, ImageCache, TextEdit, Tx};
 
@@ -66,6 +66,28 @@ pub struct SectionDraft {
     pub title: TextEdit,
     pub kind: String,
     pub blocks: Vec<BlockDraft>,
+}
+
+/// What the share form of one board holds: password, validity and the
+/// personal words on the guest page. Kept per board, so a switch never
+/// carries a password or a note into another board.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareSettings {
+    pub password: TextEdit,
+    pub expires: TextEdit,
+    pub intro: TextEdit,
+    pub outro: TextEdit,
+}
+
+impl Default for ShareSettings {
+    fn default() -> Self {
+        Self {
+            password: TextEdit::new(""),
+            expires: TextEdit::new("0"),
+            intro: TextEdit::new(""),
+            outro: TextEdit::new(""),
+        }
+    }
 }
 
 /// The four edit fields of one asset comment.
@@ -373,11 +395,9 @@ pub struct State {
     pub boards_seq: u64,
     pub board: Load<Board>,
     pub board_seq: u64,
-    pub board_password: TextEdit,
-    pub board_expires: TextEdit,
-    /// Optional personal words on the guest page.
-    pub board_intro: TextEdit,
-    pub board_outro: TextEdit,
+    /// Share settings per board id: each board keeps its own password,
+    /// validity and guest notes.
+    pub share_settings: HashMap<String, ShareSettings>,
     pub board_busy: bool,
     pub board_error: Option<String>,
     /// The editable copy of the open board.
@@ -517,10 +537,7 @@ impl Default for State {
             boards_seq: 0,
             board: Load::Idle,
             board_seq: 0,
-            board_password: TextEdit::new(""),
-            board_expires: TextEdit::new("0"),
-            board_intro: TextEdit::new(""),
-            board_outro: TextEdit::new(""),
+            share_settings: HashMap::new(),
             board_busy: false,
             board_error: None,
             board_title: TextEdit::new(""),
@@ -688,6 +705,8 @@ impl State {
         self.detail = Load::Idle;
         self.board = Load::Idle;
         self.boards = Load::Idle;
+        // Share settings may hold a password: they never outlive the session.
+        self.share_settings.clear();
         self.favorite_busy = None;
         self.favorite_seq = self.favorite_seq.wrapping_add(1);
         self.favorite_error = None;
@@ -2841,6 +2860,9 @@ impl State {
         self.board_busy = false;
         match result {
             Ok(()) => {
+                if let Route::Board(id) = &self.route {
+                    self.share_settings.remove(id);
+                }
                 self.route = Route::Boards;
                 self.board = Load::Idle;
                 self.reset_board_drafts();
@@ -3122,6 +3144,24 @@ impl State {
         true
     }
 
+    /// The share settings of the open board; defaults for a board that has
+    /// none yet.
+    pub fn share_settings(&self) -> ShareSettings {
+        let Route::Board(id) = &self.route else {
+            return ShareSettings::default();
+        };
+        self.share_settings.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The share settings of the open board for editing, created on first use.
+    pub fn share_settings_mut(&mut self) -> Option<&mut ShareSettings> {
+        let Route::Board(id) = &self.route else {
+            return None;
+        };
+        let id = id.clone();
+        Some(self.share_settings.entry(id).or_default())
+    }
+
     pub fn publish_board(&mut self) {
         if self.board_busy {
             return;
@@ -3129,7 +3169,8 @@ impl State {
         let Route::Board(id) = self.route.clone() else {
             return;
         };
-        let expires = match self.board_expires.text.trim().parse::<i32>() {
+        let settings = self.share_settings();
+        let expires = match settings.expires.text.trim().parse::<i32>() {
             Ok(days) if (0..=3650).contains(&days) => days,
             _ => {
                 self.board_error =
@@ -3139,9 +3180,9 @@ impl State {
         };
         self.board_busy = true;
         self.board_error = None;
-        let password = self.board_password.text.clone();
-        let intro = self.board_intro.text.trim().to_owned();
-        let outro = self.board_outro.text.trim().to_owned();
+        let password = settings.password.text.clone();
+        let intro = settings.intro.text.trim().to_owned();
+        let outro = settings.outro.text.trim().to_owned();
         api::publish_board(self, &id, password, expires, intro, outro);
     }
 
