@@ -217,6 +217,8 @@ pub struct Asset {
     pub height: i32,
     pub red: bool,
     pub yellow: bool,
+    /// The owner confirmed the anonymized preview of a yellow mark.
+    pub yellow_approved: bool,
     pub created_at: String,
 }
 
@@ -243,6 +245,25 @@ impl Asset {
             None
         }
     }
+
+    /// Name for lists and dictation target labels.
+    pub fn display_name(&self) -> &str {
+        if self.original_name.is_empty() {
+            "Datei"
+        } else {
+            &self.original_name
+        }
+    }
+
+    /// German noun of the file kind.
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "image" => "Bild",
+            "audio" => "Audio",
+            "video" => "Video",
+            _ => "Datei",
+        }
+    }
 }
 
 impl FromJson for Asset {
@@ -258,7 +279,48 @@ impl FromJson for Asset {
             height: i32_field(value, "height"),
             red: bool_field(value, "red"),
             yellow: bool_field(value, "yellow"),
+            yellow_approved: bool_field(value, "yellow_approved"),
             created_at: string_field(value, "created_at"),
+        })
+    }
+}
+
+/// One read grant of an idea (`grants` of the detail answer).
+///
+/// Revoked grants stay in the list as an audit entry, so the owner sees them
+/// as withdrawn instead of them silently disappearing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grant {
+    pub user_id: String,
+    pub email: String,
+    /// Only some answers carry a display name; empty otherwise.
+    pub display_name: String,
+    pub revoked_at: String,
+}
+
+impl Grant {
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_empty()
+    }
+
+    /// The name shown in the grant list: display name with email, else email.
+    pub fn label(&self) -> String {
+        let display = self.display_name.trim();
+        if display.is_empty() || display == self.email {
+            self.email.clone()
+        } else {
+            format!("{display} ({})", self.email)
+        }
+    }
+}
+
+impl FromJson for Grant {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            user_id: string_field(value, "user_id"),
+            email: string_field(value, "email"),
+            display_name: string_field(value, "display_name"),
+            revoked_at: string_field(value, "revoked_at"),
         })
     }
 }
@@ -269,6 +331,35 @@ pub struct Source {
     pub url: String,
     pub title: String,
     pub fetched_at: String,
+    /// Visible state of the link fetch: empty, "pending", "running", "ready" or "error".
+    pub status: String,
+    /// Short German hint when the fetch failed.
+    pub error: String,
+}
+
+impl Source {
+    /// The link is stored but the page has not been fetched yet.
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "running")
+            || (self.status.is_empty() && self.fetched_at.is_empty())
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.status == "ready"
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.status == "error"
+    }
+
+    /// Title for the source row, falling back to the URL.
+    pub fn label(&self) -> &str {
+        if self.title.is_empty() {
+            &self.url
+        } else {
+            &self.title
+        }
+    }
 }
 
 impl FromJson for Source {
@@ -277,6 +368,94 @@ impl FromJson for Source {
             url: string_field(value, "url"),
             title: string_field(value, "title"),
             fetched_at: string_field(value, "fetched_at"),
+            status: string_field(value, "status"),
+            error: string_field(value, "error"),
+        })
+    }
+}
+
+/// One fetched image of a captured link, waiting for the owner's selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkCandidate {
+    pub id: String,
+    pub source_id: String,
+    pub url: String,
+    pub bytes: i64,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl LinkCandidate {
+    /// Size in a short human form.
+    pub fn size_label(&self) -> String {
+        let bytes = self.bytes.max(0) as f64;
+        if bytes >= 1_048_576.0 {
+            format!("{:.1} MB", bytes / 1_048_576.0)
+        } else if bytes >= 1024.0 {
+            format!("{:.0} KB", bytes / 1024.0)
+        } else {
+            format!("{} B", self.bytes.max(0))
+        }
+    }
+
+    /// Pixel size, empty when the server did not report one.
+    pub fn dimensions(&self) -> String {
+        if self.width > 0 && self.height > 0 {
+            format!("{}×{}", self.width, self.height)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Host of the image URL, for the candidate row.
+    pub fn host(&self) -> &str {
+        let rest = self
+            .url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&self.url);
+        rest.split('/').next().unwrap_or(rest)
+    }
+
+    /// Same-origin preview path the image cache loads.
+    pub fn preview_path(&self) -> String {
+        format!("/api/link-candidates/{}/preview", self.id)
+    }
+}
+
+impl FromJson for LinkCandidate {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            source_id: string_field(value, "source_id"),
+            url: string_field(value, "url"),
+            bytes: i64_field(value, "bytes"),
+            width: i32_field(value, "width"),
+            height: i32_field(value, "height"),
+        })
+    }
+}
+
+/// `GET /api/ideas/{id}/link-import`: source states and pending candidates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub sources: Vec<Source>,
+    pub candidates: Vec<LinkCandidate>,
+}
+
+impl FromJson for LinkStatus {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            sources: value
+                .get("sources")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            candidates: value
+                .get("candidates")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -345,18 +524,66 @@ impl FromJson for AIResult {
 
 impl AIResult {
     /// German label of the result kind.
-    pub fn kind_label(&self) -> &'static str {
+    pub fn kind_label(&self) -> String {
         match self.kind.as_str() {
-            "title" => "Titel",
-            "tags" => "Tags",
-            "summary" => "Zusammenfassung",
-            "presentation" => "Präsentationstext",
-            "variants" => "Varianten",
-            TRANSCRIPT_KIND => "Transkript",
-            _ => "KI-Ergebnis",
+            "summary" => "Zusammenfassung".to_owned(),
+            "title" => "Titelvorschlag".to_owned(),
+            "tags" => "Schlagwörter".to_owned(),
+            "presentation" => "Präsentationstext".to_owned(),
+            "variants" => "Bildvarianten".to_owned(),
+            TRANSCRIPT_KIND => "Transkript".to_owned(),
+            "" => "KI-Ergebnis".to_owned(),
+            other => format!("KI-Ergebnis ({other})"),
         }
     }
 
+    /// The stored answer as readable text: JSON answers are unwrapped to their
+    /// strings, a transcript stays as it was dictated.
+    pub fn display_text(&self) -> String {
+        if self.kind == TRANSCRIPT_KIND {
+            return self.content.clone();
+        }
+        let Ok(value) = rune_json::parse_owned(&self.content) else {
+            return self.content.clone();
+        };
+        let mut parts = Vec::new();
+        collect_strings(&value, &mut parts);
+        if parts.is_empty() {
+            self.content.clone()
+        } else {
+            parts.join("\n")
+        }
+    }
+
+    /// Short day of the creation timestamp (`YYYY-MM-DD`), empty when unknown.
+    pub fn date_label(&self) -> &str {
+        self.created_at.get(..10).unwrap_or(&self.created_at)
+    }
+}
+
+/// Collects every string inside a JSON answer in document order.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Value::Object(entries) => {
+            for (_, item) in entries {
+                collect_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl AIResult {
     /// The suggestion texts of this result, parsed from its JSON content.
     /// Invalid or empty content yields no suggestions instead of an error.
     pub fn suggestions(&self) -> Vec<String> {
@@ -393,8 +620,11 @@ pub struct IdeaDetail {
     pub role: String,
     pub assets: Vec<Asset>,
     pub sources: Vec<Source>,
+    pub link_candidates: Vec<LinkCandidate>,
     pub comments: HashMap<String, AssetComment>,
     pub ai_results: Vec<AIResult>,
+    /// Read grants; only the owner receives them.
+    pub grants: Vec<Grant>,
 }
 
 impl IdeaDetail {
@@ -456,9 +686,19 @@ impl FromJson for IdeaDetail {
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
+            link_candidates: value
+                .get("link_candidates")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
             comments,
             ai_results: value
                 .get("ai_results")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            grants: value
+                .get("grants")
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
@@ -1030,6 +1270,39 @@ mod tests {
     }
 
     #[test]
+    fn assets_parse_the_yellow_approval() {
+        let asset: Asset =
+            parse_json(r#"{"id":"asset_1","yellow":true,"yellow_approved":true,"red":false}"#)
+                .expect("asset");
+        assert!(asset.yellow);
+        assert!(asset.yellow_approved);
+        assert!(!asset.red);
+
+        // The shared asset view has no approval field: it stays unapproved.
+        let shared: Asset = parse_json(r#"{"id":"asset_2","yellow":true}"#).expect("asset");
+        assert!(shared.yellow);
+        assert!(!shared.yellow_approved);
+    }
+
+    #[test]
+    fn detail_parses_grants_with_their_state() {
+        let raw = r#"{"idea":{"id":"idea_1"},"grants":[
+            {"user_id":"user_2","email":"leser@example.test","revoked_at":""},
+            {"user_id":"user_3","email":"alt@example.test","revoked_at":"2026-01-01T00:00:00Z"}
+        ]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert_eq!(detail.grants.len(), 2);
+        assert!(detail.grants[0].is_active());
+        assert_eq!(detail.grants[0].label(), "leser@example.test");
+        assert!(!detail.grants[1].is_active());
+
+        let named: Grant =
+            parse_json(r#"{"user_id":"user_4","email":"anna@example.test","display_name":"Anna"}"#)
+                .expect("grant");
+        assert_eq!(named.label(), "Anna (anna@example.test)");
+    }
+
+    #[test]
     fn comment_serializes_with_all_four_fields() {
         let comment = AssetComment {
             raw: "a".to_owned(),
@@ -1063,6 +1336,42 @@ mod tests {
     }
 
     #[test]
+    fn ai_results_have_german_labels_and_readable_text() {
+        let summary = AIResult {
+            kind: "summary".to_owned(),
+            content: r#"{"summary":"Zwei Bilder am Strand."}"#.to_owned(),
+            created_at: "2026-01-02T03:04:05Z".to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(summary.kind_label(), "Zusammenfassung");
+        assert_eq!(summary.display_text(), "Zwei Bilder am Strand.");
+        assert_eq!(summary.date_label(), "2026-01-02");
+
+        let variants = AIResult {
+            kind: "variants".to_owned(),
+            content: r#"{"variants":["Meer","Hafen"]}"#.to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(variants.display_text(), "Meer\nHafen");
+
+        let transcript = AIResult {
+            kind: TRANSCRIPT_KIND.to_owned(),
+            content: "Hallo Welt.".to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(transcript.kind_label(), "Transkript");
+        assert_eq!(transcript.display_text(), "Hallo Welt.");
+
+        let unknown = AIResult {
+            kind: "caption".to_owned(),
+            content: "Alt".to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(unknown.kind_label(), "KI-Ergebnis (caption)");
+        assert_eq!(unknown.display_text(), "Alt");
+    }
+
+    #[test]
     fn ai_results_parse_their_suggestion_texts() {
         let variants = AIResult {
             kind: "variants".to_owned(),
@@ -1073,7 +1382,7 @@ mod tests {
             variants.suggestions(),
             vec!["Meer bei Nacht", "Hafen im Nebel"]
         );
-        assert_eq!(variants.kind_label(), "Varianten");
+        assert_eq!(variants.kind_label(), "Bildvarianten");
 
         let title = AIResult {
             kind: "title".to_owned(),

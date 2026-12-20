@@ -46,6 +46,30 @@ func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 	return s.Job(ctx, ownerID, id)
 }
 
+// RequeueJob restarts a finished job with the same dedupe key (for example a
+// failed link import) and returns the running one otherwise, so a retry never
+// stacks two jobs for the same work.
+func (s *Store) RequeueJob(ctx context.Context, ownerID, kind, dedupeKey string, payload any) (Job, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return Job{}, err
+	}
+	now := Now()
+	_, err = s.DB.ExecContext(ctx, `
+		INSERT INTO jobs (id, owner_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
+		ON CONFLICT (dedupe_key) WHERE dedupe_key <> '' DO UPDATE SET
+			status = 'pending', attempts = 0, run_after = excluded.run_after,
+			lease_until = NULL, last_error = '', payload = excluded.payload,
+			updated_at = excluded.updated_at
+		WHERE jobs.status IN ('done', 'failed')`,
+		NewID("job_"), ownerID, kind, dedupeKey, string(raw), now, now, now)
+	if err != nil {
+		return Job{}, err
+	}
+	return s.jobByDedupe(ctx, ownerID, dedupeKey)
+}
+
 func (s *Store) jobByDedupe(ctx context.Context, ownerID, key string) (Job, error) {
 	return scanJob(s.DB.QueryRowContext(ctx, `
 		SELECT id, owner_id, kind, payload, status, attempts, max_attempts, run_after,
