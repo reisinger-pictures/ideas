@@ -417,13 +417,22 @@ func (s *Store) Grant(ctx context.Context, ownerID, ideaID, granteeID string) er
 	return nil
 }
 
+// RevokeGrant withdraws an active read grant. A missing or already revoked
+// grant is reported as ErrNotFound so the API does not claim a revocation that
+// never happened.
 func (s *Store) RevokeGrant(ctx context.Context, ownerID, ideaID, granteeID string) error {
-	_, err := s.DB.ExecContext(ctx, `
+	res, err := s.DB.ExecContext(ctx, `
 		UPDATE idea_grants SET revoked_at = ?
-		WHERE idea_id = ? AND grantee_user_id = ?
+		WHERE idea_id = ? AND grantee_user_id = ? AND revoked_at IS NULL
 		  AND idea_id IN (SELECT id FROM ideas WHERE owner_id = ?)`,
 		Now(), ideaID, granteeID, ownerID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) Grants(ctx context.Context, ownerID, ideaID string) ([]map[string]string, error) {
@@ -461,12 +470,15 @@ type SharedAsset struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// SharedAssets lists assets visible to a reader: only images that are not
-// red and belong to the granted idea.
+// SharedAssets lists assets visible to a reader: only images of the granted
+// idea that are not red and whose yellow mark was approved by the owner.
 func (s *Store) SharedAssets(ctx context.Context, ideaID string) ([]SharedAsset, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id, kind, mime, width, height, yellow, created_at
-		FROM assets WHERE idea_id = ? AND kind = 'image' AND red = 0 ORDER BY created_at`, ideaID)
+		FROM assets
+		WHERE idea_id = ? AND kind = 'image' AND red = 0
+		  AND (yellow = 0 OR yellow_approved = 1)
+		ORDER BY created_at`, ideaID)
 	if err != nil {
 		return nil, err
 	}

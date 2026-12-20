@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -181,10 +182,17 @@ func (a *testApp) createIdea(u *testUser, title string) map[string]any {
 
 func testJPEG(t *testing.T) []byte {
 	t.Helper()
+	return testJPEGVariant(t, 0)
+}
+
+// testJPEGVariant keeps the same shape but shifts the colors, so two uploads
+// into one idea do not collide on the content hash.
+func testJPEGVariant(t *testing.T, shift uint8) []byte {
+	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 32, 24))
 	for y := 0; y < 24; y++ {
 		for x := 0; x < 32; x++ {
-			img.Set(x, y, color.RGBA{R: uint8(x * 5), G: uint8(y * 8), B: 120, A: 255})
+			img.Set(x, y, color.RGBA{R: uint8(x*5) + shift, G: uint8(y*8) + shift, B: 120, A: 255})
 		}
 	}
 	var buf bytes.Buffer
@@ -192,6 +200,25 @@ func testJPEG(t *testing.T) []byte {
 		t.Fatalf("encode jpeg: %v", err)
 	}
 	return buf.Bytes()
+}
+
+// testJPEGWithXMPLabel embeds an XMP xmp:Label segment directly after SOI so
+// the importer sees the marker before it strips the metadata.
+func testJPEGWithXMPLabel(t *testing.T, label string) []byte {
+	t.Helper()
+	data := testJPEG(t)
+	xmp := []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmp:Label="` + label + `"/></rdf:RDF></x:xmpmeta>`)
+	payload := append([]byte("http://ns.adobe.com/xap/1.0/\x00"), xmp...)
+	seg := []byte{0xff, 0xe1}
+	var length [2]byte
+	binary.BigEndian.PutUint16(length[:], uint16(len(payload)+2))
+	seg = append(seg, length[:]...)
+	seg = append(seg, payload...)
+	out := make([]byte, 0, len(data)+len(seg))
+	out = append(out, data[:2]...)
+	out = append(out, seg...)
+	out = append(out, data[2:]...)
+	return out
 }
 
 func (a *testApp) upload(u *testUser, ideaID, name string, data []byte) *http.Response {
@@ -518,6 +545,310 @@ func TestCrossAccountDenial(t *testing.T) {
 	}
 }
 
+func (a *testApp) grants(t *testing.T, u *testUser, ideaID string) []any {
+	t.Helper()
+	resp := a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID+"/grants", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list grants = %d", resp.StatusCode)
+	}
+	grants, ok := decode(t, resp)["grants"].([]any)
+	if !ok {
+		t.Fatalf("no grants array in the response")
+	}
+	return grants
+}
+
+func TestGrantListingAndRevocation(t *testing.T) {
+	a := newTestApp(t)
+	owner := a.login("owner@example.test")
+	reader := a.login("reader@example.test")
+	stranger := a.login("stranger@example.test")
+	ideaID := a.createIdea(owner, "Geteilte Idee")["id"].(string)
+
+	if grants := a.grants(t, owner, ideaID); len(grants) != 0 {
+		t.Fatalf("fresh idea has grants: %+v", grants)
+	}
+
+	// The owner grants by email; the response names the resolved account.
+	resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": reader.email})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant = %d", resp.StatusCode)
+	}
+	granted := decode(t, resp)
+	if granted["email"] != reader.email || granted["user_id"] != reader.id {
+		t.Fatalf("grant response = %+v", granted)
+	}
+	if grants := a.grants(t, owner, ideaID); len(grants) != 1 {
+		t.Fatalf("grant not listed: %+v", grants)
+	} else if g := grants[0].(map[string]any); g["email"] != reader.email || g["revoked_at"] != "" {
+		t.Fatalf("listed grant = %+v", g)
+	}
+
+	// Grant management stays with the owner: readers and strangers see the
+	// same 404 as for the idea itself.
+	for _, other := range []*testUser{reader, stranger} {
+		if resp := a.jsonRequest(other, http.MethodGet, "/api/ideas/"+ideaID+"/grants", nil); resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("foreign grant list = %d", resp.StatusCode)
+		} else {
+			resp.Body.Close()
+		}
+		if resp := a.jsonRequest(other, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/"+reader.id, nil); resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("foreign grant revoke = %d", resp.StatusCode)
+		} else {
+			resp.Body.Close()
+		}
+	}
+	if resp := a.jsonRequest(owner, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/user_missing", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown grant revoke = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Revocation is recorded and closes the idea immediately.
+	if resp := a.jsonRequest(owner, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/"+reader.id, nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if grants := a.grants(t, owner, ideaID); len(grants) != 1 {
+		t.Fatalf("revoked grant disappeared from the audit list: %+v", grants)
+	} else if g := grants[0].(map[string]any); g["revoked_at"] == "" {
+		t.Fatalf("revoked grant has no timestamp: %+v", g)
+	}
+	if resp := a.jsonRequest(reader, http.MethodGet, "/api/ideas/"+ideaID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked reader still reads the idea: %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	// Revoking again must not pretend to have revoked something.
+	if resp := a.jsonRequest(owner, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/"+reader.id, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("second revoke = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// A new grant revives the same row.
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": reader.email}); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("regrant = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.jsonRequest(reader, http.MethodGet, "/api/ideas/"+ideaID, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("regranted reader = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+}
+
+func TestGrantAccessMatrix(t *testing.T) {
+	a := newTestApp(t)
+	owner := a.login("owner@example.test")
+	granted := a.login("granted@example.test")
+	revoked := a.login("revoked@example.test")
+	unrelated := a.login("unrelated@example.test")
+
+	ideaID := a.createIdea(owner, "Matrix")["id"].(string)
+	upload := func(name string, data []byte) string {
+		t.Helper()
+		resp := a.upload(owner, ideaID, name, data)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload %s = %d", name, resp.StatusCode)
+		}
+		return decode(t, resp)["asset"].(map[string]any)["id"].(string)
+	}
+	sharedID := upload("freigabe.jpg", testJPEG(t))
+	redID := upload("gesperrt-Rot.jpg", testJPEGVariant(t, 20))
+	yellowID := upload("gelb.jpg", testJPEGWithXMPLabel(t, "Gelb"))
+
+	// The owner's private data around the shared assets.
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/assets/"+sharedID+"/comment",
+		map[string]string{"raw": "intern", "take": "mehr Licht"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner comment = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/assets/"+redID+"/comment",
+		map[string]string{"raw": "rot intern"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner red comment = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/person-links", map[string]string{"note": "könnte passen"}); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("person link = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if _, err := a.store.EnsureSource(context.Background(), ideaID, "https://example.test/quoted"); err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	if _, err := a.store.DB.Exec(`INSERT INTO ai_results (id, idea_id, revision, kind, content, created_at)
+		VALUES ('ai_matrix', ?, 1, 'transcript', 'internes Transkript', ?)`, ideaID, store.Now()); err != nil {
+		t.Fatalf("ai result: %v", err)
+	}
+
+	// One active grant, one revoked grant, one unrelated account.
+	for _, u := range []*testUser{granted, revoked} {
+		if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": u.email}); resp.StatusCode != http.StatusCreated {
+			t.Fatalf("grant %s = %d", u.email, resp.StatusCode)
+		} else {
+			resp.Body.Close()
+		}
+	}
+	if resp := a.jsonRequest(owner, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/"+revoked.id, nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Idea detail: owner sees everything, the active reader a minimal
+	// read-only view, revoked and unrelated accounts nothing.
+	for _, tc := range []struct {
+		name string
+		user *testUser
+		want int
+	}{
+		{"owner", owner, http.StatusOK},
+		{"granted", granted, http.StatusOK},
+		{"revoked", revoked, http.StatusNotFound},
+		{"unrelated", unrelated, http.StatusNotFound},
+	} {
+		resp := a.jsonRequest(tc.user, http.MethodGet, "/api/ideas/"+ideaID, nil)
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s idea detail = %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+		if tc.want != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
+		detail := decode(t, resp)
+		if tc.name == "owner" {
+			if detail["role"] != "owner" {
+				t.Fatalf("owner role = %v", detail["role"])
+			}
+			if assets := detail["assets"].([]any); len(assets) != 3 {
+				t.Fatalf("owner assets = %d", len(assets))
+			}
+			if comments := detail["comments"].(map[string]any); len(comments) != 3 {
+				t.Fatalf("owner comments = %+v", comments)
+			} else if c := comments[sharedID].(map[string]any); c["take"] != "mehr Licht" {
+				t.Fatalf("owner shared comment = %+v", c)
+			}
+			if links := detail["person_links"].([]any); len(links) != 1 {
+				t.Fatalf("owner person links = %+v", detail["person_links"])
+			}
+			if sources := detail["sources"].([]any); len(sources) != 1 {
+				t.Fatalf("owner sources = %+v", detail["sources"])
+			}
+			if results := detail["ai_results"].([]any); len(results) != 1 {
+				t.Fatalf("owner ai results = %+v", detail["ai_results"])
+			}
+			continue
+		}
+		if detail["role"] != "reader" {
+			t.Fatalf("reader role = %v", detail["role"])
+		}
+		assets := detail["assets"].([]any)
+		if len(assets) != 1 || assets[0].(map[string]any)["id"] != sharedID {
+			t.Fatalf("reader assets = %+v", assets)
+		}
+		// Comments, grants, person links, sources and AI results are
+		// owner-only; the reader matrix proves each one is absent.
+		for _, forbidden := range []string{"comments", "grants", "person_links", "sources", "ai_results"} {
+			if _, ok := detail[forbidden]; ok {
+				t.Fatalf("reader must not see %q: %+v", forbidden, detail)
+			}
+		}
+	}
+
+	// Preview: the grant covers shared images only, never red or yellow.
+	for _, tc := range []struct {
+		name    string
+		user    *testUser
+		assetID string
+		want    int
+	}{
+		{"owner shared", owner, sharedID, http.StatusOK},
+		{"owner red", owner, redID, http.StatusOK},
+		{"owner yellow", owner, yellowID, http.StatusOK},
+		{"granted shared", granted, sharedID, http.StatusOK},
+		{"granted red", granted, redID, http.StatusNotFound},
+		{"granted yellow", granted, yellowID, http.StatusNotFound},
+		{"revoked shared", revoked, sharedID, http.StatusNotFound},
+		{"unrelated shared", unrelated, sharedID, http.StatusNotFound},
+	} {
+		resp := a.do(tc.user.client, http.MethodGet, "/api/assets/"+tc.assetID+"/preview", nil, nil, "")
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s preview = %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+		if tc.want == http.StatusOK && resp.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("%s preview cache = %q", tc.name, resp.Header.Get("Cache-Control"))
+		}
+		resp.Body.Close()
+	}
+
+	// Writes stay with the owner: comment, upload, delete, tags, edit,
+	// delete, grant and board actions.
+	writes := []struct {
+		name    string
+		method  string
+		path    string
+		payload any
+	}{
+		{"comment", http.MethodPost, "/api/ideas/" + ideaID + "/assets/" + sharedID + "/comment", map[string]string{"raw": "x"}},
+		{"tags", http.MethodPost, "/api/ideas/" + ideaID + "/tags", map[string]any{"tags": []string{"x"}}},
+		{"edit", http.MethodPatch, "/api/ideas/" + ideaID, map[string]string{"title": "x"}},
+		{"delete idea", http.MethodDelete, "/api/ideas/" + ideaID, nil},
+		{"grant", http.MethodPost, "/api/ideas/" + ideaID + "/grants", map[string]string{"email": unrelated.email}},
+		{"revoke", http.MethodDelete, "/api/ideas/" + ideaID + "/grants/" + unrelated.id, nil},
+		{"delete asset", http.MethodDelete, "/api/assets/" + sharedID, nil},
+	}
+	for _, tc := range writes {
+		resp := a.jsonRequest(granted, tc.method, tc.path, tc.payload)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("reader %s = %d", tc.name, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	if resp := a.upload(granted, ideaID, "fremd.jpg", testJPEGVariant(t, 60)); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader upload = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Boards linked to the idea stay with the owner, including publishing.
+	resp := a.jsonRequest(owner, http.MethodPost, "/api/boards", map[string]string{"title": "Board", "idea_id": ideaID})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+	if resp := a.jsonRequest(granted, http.MethodPost, "/api/boards", map[string]string{"title": "Fremd", "idea_id": ideaID}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader board link = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.jsonRequest(granted, http.MethodGet, "/api/boards/"+boardID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader board read = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.jsonRequest(granted, http.MethodPut, "/api/boards/"+boardID, map[string]any{"sections": []any{}}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader board write = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.jsonRequest(granted, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader publish = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Search and inbox never list a shared idea under the reader.
+	list := decode(t, a.jsonRequest(granted, http.MethodGet, "/api/ideas?q=Matrix", nil))
+	if ideas := list["ideas"].([]any); len(ideas) != 0 {
+		t.Fatalf("shared idea leaked into the reader inbox: %+v", ideas)
+	}
+}
+
 func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) map[string]any {
 	a.t.Helper()
 	resp := a.jsonRequest(u, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})
@@ -546,6 +877,51 @@ func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) ma
 		a.t.Fatalf("publish = %d", resp.StatusCode)
 	}
 	return decode(a.t, resp)
+}
+
+func TestPutBoardRenamesAndChangesTemplate(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Alt", "template": "hero"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+
+	content := map[string]any{
+		"title":    "Sommer am See",
+		"template": "pairs",
+		"sections": []map[string]any{{
+			"title": "Kapitel",
+			"kind":  "gallery",
+			"blocks": []map[string]any{
+				{"kind": "text", "text": "Vorher"},
+				{"kind": "text", "text": "Nachher"},
+			},
+		}},
+	}
+	resp = a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	board := decode(t, resp)["board"].(map[string]any)
+	if board["title"] != "Sommer am See" || board["template"] != "pairs" {
+		t.Fatalf("metadata not updated: %+v", board)
+	}
+
+	// Sections keep the sent order and the title update is owner-only.
+	if resp := a.jsonRequest(bob, http.MethodPut, "/api/boards/"+boardID, content); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign put = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(alice, http.MethodGet, "/api/boards/"+boardID, nil)
+	board = decode(t, resp)["board"].(map[string]any)
+	sections := board["sections"].([]any)
+	blocks := sections[0].(map[string]any)["blocks"].([]any)
+	if len(blocks) != 2 || blocks[0].(map[string]any)["text"] != "Vorher" {
+		t.Fatalf("block order changed: %+v", blocks)
+	}
 }
 
 func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
@@ -578,6 +954,156 @@ func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
 	resp.Body.Close()
 	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("reader red preview = %d", resp.StatusCode)
+	}
+}
+
+func TestYellowApprovalControlsThirdPartyAccess(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+
+	ideaID := a.createIdea(alice, "Gelbe Aufnahme")["id"].(string)
+	up := a.upload(alice, ideaID, "gelb.jpg", testJPEGWithXMPLabel(t, "Gelb"))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("upload = %d", up.StatusCode)
+	}
+	asset := decode(t, up)["asset"].(map[string]any)
+	assetID := asset["id"].(string)
+	if asset["yellow"] != true || asset["yellow_approved"] != false {
+		t.Fatalf("yellow asset must start unapproved: %+v", asset)
+	}
+
+	// The owner always sees their own preview.
+	if resp := a.do(alice.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner yellow preview = %d", resp.StatusCode)
+	}
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": bob.email})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Unapproved yellow is hidden from readers and their previews.
+	detail := decode(t, a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if shared := detail["assets"].([]any); len(shared) != 0 {
+		t.Fatalf("unapproved yellow leaked to a reader: %+v", shared)
+	}
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("reader unapproved yellow preview = %d", resp.StatusCode)
+	}
+
+	// Only the owner may approve, and only a yellow asset needs it.
+	if resp := a.jsonRequest(bob, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign approval = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approval = %d", resp.StatusCode)
+	}
+	approved := decode(t, resp)["asset"].(map[string]any)
+	if approved["yellow_approved"] != true {
+		t.Fatalf("approval not stored: %+v", approved)
+	}
+	// Repeating the confirmation is harmless.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("repeated approval = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// After approval the reader sees it and may load the preview.
+	detail = decode(t, a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if shared := detail["assets"].([]any); len(shared) != 1 {
+		t.Fatalf("approved yellow missing for the reader: %+v", shared)
+	}
+	if resp := a.do(bob.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("reader approved yellow preview = %d", resp.StatusCode)
+	}
+
+	// A plain image needs no approval.
+	up = a.upload(alice, ideaID, "normal.jpg", testJPEG(t))
+	normalID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+normalID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("approval of a non-yellow asset = %d", resp.StatusCode)
+	}
+	if errCode := decode(t, resp)["error"]; errCode != "not_yellow" {
+		t.Fatalf("non-yellow approval error = %v", errCode)
+	}
+}
+
+func TestUnapprovedYellowBlocksPublication(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Gelbes Board")["id"].(string)
+	up := a.upload(alice, ideaID, "gelb.jpg", testJPEGWithXMPLabel(t, "Gelb"))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+	content := map[string]any{
+		"sections": []map[string]any{{
+			"title": "Kapitel", "kind": "gallery",
+			"blocks": []map[string]any{{"kind": "image", "asset_id": assetID, "text": "Gelbbild"}},
+		}},
+	}
+	resp = a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Publishing an unapproved yellow asset is a clear conflict.
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("publish unapproved yellow = %d, want 409", resp.StatusCode)
+	}
+	if errCode := decode(t, resp)["error"]; errCode != "yellow_unapproved" {
+		t.Fatalf("publish error = %v", errCode)
+	}
+
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/assets/"+assetID+"/yellow-approval", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approval = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("publish approved yellow = %d", resp.StatusCode)
+	}
+	published := decode(t, resp)
+	token := published["token"].(string)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+
+	guest := a.newClient()
+	if resp := a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public page = %d", resp.StatusCode)
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public media = %d", resp.StatusCode)
+	}
+	if resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("public pdf = %d", resp.StatusCode)
+	}
+	if resp := a.do(alice.client, http.MethodGet, "/api/publications/"+pubID+"/pdf", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner pdf = %d", resp.StatusCode)
+	}
+
+	// Losing the approval blocks the frozen stand everywhere, like a red mark.
+	if _, err := a.store.DB.Exec(`UPDATE assets SET yellow_approved = 0 WHERE id = ?`, assetID); err != nil {
+		t.Fatalf("reset approval: %v", err)
+	}
+	for _, path := range []string{"/p/" + token, "/p/" + token + "/media/" + assetID, "/p/" + token + "/pdf"} {
+		if resp := a.do(guest, http.MethodGet, path, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s after lost approval = %d, want 404", path, resp.StatusCode)
+		}
+	}
+	// The owner still reaches the asset itself.
+	if resp := a.do(alice.client, http.MethodGet, "/api/assets/"+assetID+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner preview after lost approval = %d", resp.StatusCode)
 	}
 }
 

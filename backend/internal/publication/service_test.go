@@ -98,7 +98,7 @@ func raceFixture(t *testing.T) (*Service, *store.Store, string, string, string) 
 	if err != nil {
 		t.Fatalf("board: %v", err)
 	}
-	if err := st.ReplaceBoardContent(ctx, u.ID, board.ID, []store.Section{{
+	if err := st.ReplaceBoardContent(ctx, u.ID, board.ID, nil, nil, []store.Section{{
 		Title: "Kapitel", Kind: "gallery",
 		Blocks: []store.Block{{Kind: "image", AssetID: asset.ID, Text: "Strandbild"}},
 	}}); err != nil {
@@ -150,8 +150,10 @@ func TestPublishRaceRedMark(t *testing.T) {
 			END;`); err != nil {
 			t.Fatalf("trigger: %v", err)
 		}
-		if _, err := svc.Publish(ctx, ownerID, boardID, "", time.Time{}); !errors.Is(err, ErrRedAsset) {
-			t.Fatalf("publish with a racing red mark = %v, want ErrRedAsset", err)
+		// The post-commit race check is generic: red and unapproved yellow
+		// both block, so it reports the generic blocked error.
+		if _, err := svc.Publish(ctx, ownerID, boardID, "", time.Time{}); !errors.Is(err, ErrBlockedAsset) {
+			t.Fatalf("publish with a racing red mark = %v, want ErrBlockedAsset", err)
 		}
 		var revoked, links int
 		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM publications WHERE revoked_at IS NOT NULL`).Scan(&revoked); err != nil {

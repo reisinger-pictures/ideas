@@ -422,6 +422,90 @@ func TestJobDedupeAndLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestGrantRevokeRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "owner@example.test")
+	reader := testUser(t, st, "reader@example.test")
+	stranger := testUser(t, st, "stranger@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Geteilt", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+
+	if _, _, err := st.GetIdeaReadable(ctx, reader.ID, idea.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ungranted read = %v", err)
+	}
+	// Only the owner can hand out or withdraw a grant.
+	if err := st.Grant(ctx, stranger.ID, idea.ID, reader.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign grant = %v", err)
+	}
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID); err != nil {
+		t.Fatalf("grant: %v", err)
+	}
+	got, isOwner, err := st.GetIdeaReadable(ctx, reader.ID, idea.ID)
+	if err != nil || isOwner || got.ID != idea.ID {
+		t.Fatalf("granted read = %+v owner=%v err=%v", got, isOwner, err)
+	}
+	grants, err := st.Grants(ctx, owner.ID, idea.ID)
+	if err != nil || len(grants) != 1 || grants[0]["revoked_at"] != "" {
+		t.Fatalf("grants = %+v err=%v", grants, err)
+	}
+	if grants, err := st.Grants(ctx, stranger.ID, idea.ID); err != nil || len(grants) != 0 {
+		t.Fatalf("foreign grant list = %+v err=%v", grants, err)
+	}
+
+	if err := st.RevokeGrant(ctx, stranger.ID, idea.ID, reader.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign revoke = %v", err)
+	}
+	if err := st.RevokeGrant(ctx, owner.ID, idea.ID, reader.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, _, err := st.GetIdeaReadable(ctx, reader.ID, idea.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked read = %v", err)
+	}
+	if err := st.RevokeGrant(ctx, owner.ID, idea.ID, reader.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second revoke = %v", err)
+	}
+	if grants, _ := st.Grants(ctx, owner.ID, idea.ID); len(grants) != 1 || grants[0]["revoked_at"] == "" {
+		t.Fatalf("revoked grant not kept for the owner: %+v", grants)
+	}
+
+	// Granting again reuses the row and clears the revocation.
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID); err != nil {
+		t.Fatalf("regrant: %v", err)
+	}
+	if _, _, err := st.GetIdeaReadable(ctx, reader.ID, idea.ID); err != nil {
+		t.Fatalf("regranted read = %v", err)
+	}
+}
+
+func TestReaderSharedAssetsHideRedAndYellow(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "owner@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Marker", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	for _, asset := range []Asset{
+		{ID: "asset_open", OwnerID: owner.ID, IdeaID: idea.ID, Kind: "image", OriginalName: "offen.jpg", StoredName: "open.jpg", Mime: "image/jpeg", Sha256: "sha-open", CreatedAt: Now()},
+		{ID: "asset_red", OwnerID: owner.ID, IdeaID: idea.ID, Kind: "image", OriginalName: "rot.jpg", StoredName: "red.jpg", Mime: "image/jpeg", Sha256: "sha-red", Red: true, CreatedAt: Now()},
+		{ID: "asset_yellow", OwnerID: owner.ID, IdeaID: idea.ID, Kind: "image", OriginalName: "gelb.jpg", StoredName: "yellow.jpg", Mime: "image/jpeg", Sha256: "sha-yellow", Yellow: true, CreatedAt: Now()},
+	} {
+		if _, _, err := st.CreateAsset(ctx, asset); err != nil {
+			t.Fatalf("asset %s: %v", asset.ID, err)
+		}
+	}
+	shared, err := st.SharedAssets(ctx, idea.ID)
+	if err != nil {
+		t.Fatalf("shared assets: %v", err)
+	}
+	if len(shared) != 1 || shared[0].ID != "asset_open" {
+		t.Fatalf("shared assets = %+v", shared)
+	}
+}
+
 func TestSessionCleanup(t *testing.T) {
 	ctx := context.Background()
 	st := openTest(t)

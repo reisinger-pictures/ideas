@@ -61,6 +61,10 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 }
 
 type putBoardRequest struct {
+	// Title and template are optional: an old client that only sends sections
+	// keeps the board's name and template.
+	Title    *string         `json:"title"`
+	Template *string         `json:"template"`
 	Sections []store.Section `json:"sections"`
 }
 
@@ -69,6 +73,17 @@ func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req putBoardRequest
 	if !s.decode(w, r, &req) {
+		return
+	}
+	if req.Title != nil {
+		*req.Title = strings.TrimSpace(*req.Title)
+		if len([]rune(*req.Title)) > 200 {
+			s.fail(w, r, http.StatusBadRequest, "invalid_input", "title is too long")
+			return
+		}
+	}
+	if req.Template != nil && len(*req.Template) > 50 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "template is too long")
 		return
 	}
 	if len(req.Sections) > 50 {
@@ -97,7 +112,7 @@ func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusBadRequest, "invalid_input", "too many blocks")
 		return
 	}
-	if err := s.store.ReplaceBoardContent(r.Context(), user.ID, id, req.Sections); err != nil {
+	if err := s.store.ReplaceBoardContent(r.Context(), user.ID, id, req.Title, req.Template, req.Sections); err != nil {
 		s.failStore(w, r, err)
 		return
 	}
@@ -142,6 +157,10 @@ func (s *Server) publishBoard(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, publication.ErrRedAsset):
 			s.fail(w, r, http.StatusConflict, "red_asset", "a red marked image cannot be published")
+		case errors.Is(err, publication.ErrYellowUnapproved):
+			s.fail(w, r, http.StatusConflict, "yellow_unapproved", "a yellow marked image needs the owner's approval before it can be published")
+		case errors.Is(err, publication.ErrBlockedAsset):
+			s.fail(w, r, http.StatusConflict, "asset_blocked", "a blocked image cannot be published")
 		case errors.Is(err, publication.ErrPasswordTooLong):
 			s.fail(w, r, http.StatusBadRequest, "invalid_input", "password is too long")
 		default:

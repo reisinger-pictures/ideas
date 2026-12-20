@@ -139,6 +139,48 @@ func TestRedAndYellowViaXMP(t *testing.T) {
 	}
 }
 
+// TestMarkerMatrix pins the full marker decision: a red name or red XMP label
+// always wins, yellow only applies without red, unknown labels are ignored.
+func TestMarkerMatrix(t *testing.T) {
+	cases := []struct {
+		name       string
+		fileName   string
+		label      string
+		wantRed    bool
+		wantYellow bool
+	}{
+		{name: "plain", fileName: "strand.jpg"},
+		{name: "red name", fileName: "strand-Rot.jpg", wantRed: true},
+		{name: "red name lowercase", fileName: "strand-rot.jpg", wantRed: true},
+		{name: "yellow xmp", fileName: "strand.jpg", label: "Gelb", wantYellow: true},
+		{name: "yellow xmp english", fileName: "strand.jpg", label: "Yellow", wantYellow: true},
+		{name: "red xmp neutral name", fileName: "strand.jpg", label: "Rot", wantRed: true},
+		{name: "red name wins over yellow xmp", fileName: "strand-Rot.jpg", label: "Gelb", wantRed: true},
+		{name: "unknown label", fileName: "strand.jpg", label: "Blau"},
+		{name: "unknown label with red name", fileName: "strand-Rot.jpg", label: "Blau", wantRed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			im := newImporter(t, 1_000_000)
+			res, err := im.Save(bytes.NewReader(jpegWithXMPLabel(t, tc.label)), tc.fileName)
+			if err != nil {
+				t.Fatalf("save: %v", err)
+			}
+			if res.Red != tc.wantRed || res.Yellow != tc.wantYellow {
+				t.Fatalf("red/yellow = %v/%v, want %v/%v", res.Red, res.Yellow, tc.wantRed, tc.wantYellow)
+			}
+		})
+	}
+
+	t.Run("broken file", func(t *testing.T) {
+		im := newImporter(t, 1_000_000)
+		data := append([]byte{0xff, 0xd8, 0xff, 0xe0}, bytes.Repeat([]byte{0x41}, 32)...)
+		if _, err := im.Save(bytes.NewReader(data), "kaputt-Rot.jpg"); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("expected ErrUnsupported, got %v", err)
+		}
+	})
+}
+
 func TestEXIFOrientationIsApplied(t *testing.T) {
 	im := newImporter(t, 1_000_000)
 	res, err := im.Save(bytes.NewReader(jpegWithOrientation(t, 6)), "gedreht.jpg")

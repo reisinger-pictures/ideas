@@ -5,15 +5,15 @@
 
 use std::collections::HashMap;
 
-use rune::{Env, NetworkStatus, Runtime, TextEdit};
+use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 
 use crate::api::{ApiError, CaptureOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    Asset, AssetComment, Board, Idea, IdeaDetail, LinkCandidate, LinkStatus, Load, Me,
-    PendingShare, Publication, Published, Route, Session, Source, User,
+    Asset, AssetComment, Block, Board, Idea, IdeaDetail, LinkCandidate, LinkStatus, Load, Me,
+    PendingShare, Publication, Published, Route, Section, Session, Source, User,
 };
-use crate::state::{DictationPhase, LinkPhase, State};
+use crate::state::{DictationPhase, LinkPhase, SaveState, State};
 use crate::views::view;
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -46,6 +46,57 @@ fn idea(id: &str, title: &str) -> Idea {
     }
 }
 
+fn covered_idea(id: &str, title: &str, cover: &str) -> Idea {
+    Idea {
+        cover_asset_id: cover.to_owned(),
+        ..idea(id, title)
+    }
+}
+
+fn board_state() -> State {
+    let mut state = ready_state();
+    state.route = Route::Board("board_1".to_owned());
+    state.board_seq = 1;
+    let board = Board {
+        id: "board_1".to_owned(),
+        title: "Sommer".to_owned(),
+        template: "hero".to_owned(),
+        sections: vec![
+            Section {
+                id: "sec_1".to_owned(),
+                title: "Erster".to_owned(),
+                kind: "gallery".to_owned(),
+                blocks: vec![
+                    Block {
+                        kind: "text".to_owned(),
+                        text: "Hallo".to_owned(),
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: "image".to_owned(),
+                        asset_id: "asset_1".to_owned(),
+                        text: "Bild".to_owned(),
+                        ..Block::default()
+                    },
+                ],
+            },
+            Section {
+                id: "sec_2".to_owned(),
+                title: "Zweiter".to_owned(),
+                kind: "gallery".to_owned(),
+                blocks: Vec::new(),
+            },
+        ],
+        ..Board::default()
+    };
+    assert!(state.apply_board(1, Ok(board)));
+    state.inbox = Load::Ready(vec![
+        covered_idea("idea_1", "Strand", "asset_1"),
+        idea("idea_2", "Hafen"),
+    ]);
+    state
+}
+
 fn asset(id: &str) -> Asset {
     Asset {
         id: id.to_owned(),
@@ -63,6 +114,17 @@ fn runtime(state: State) -> Runtime<State> {
 }
 
 fn press(rt: &mut Runtime<State>, key: &str) {
+    // The detail is a scroll view: bring a target below the viewport into
+    // sight before clicking it, like a user would.
+    if let Some((_, y)) = rt.find(key)
+        && y >= SIZE.1
+    {
+        rt.pointer_move(SIZE.0 / 2.0, SIZE.1 / 2.0);
+        rt.wheel(SIZE.0 / 2.0, SIZE.1 / 2.0, -(y - SIZE.1 + 80.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -234,25 +296,228 @@ fn detail_edits_are_saved_and_deleted_through_the_state() {
     press(&mut rt, "status-planned");
     assert_eq!(rt.state.detail_status, "planned");
     assert!(rt.state.detail_dirty());
+    assert_eq!(rt.state.save_state, SaveState::Pending);
 
     press(&mut rt, "detail-save");
     assert!(rt.state.detail_busy);
-    let seq = rt.state.detail_seq;
+    assert_eq!(rt.state.save_state, SaveState::Saving);
+    let seq = rt.state.save_seq;
     let mut updated = idea("idea_1", "Titel der Idee");
     updated.status = "planned".to_owned();
     updated.favorite = true;
     assert!(rt.state.apply_idea_saved(seq, Ok(updated)));
     assert!(!rt.state.detail_busy);
+    assert_eq!(rt.state.save_state, SaveState::Saved);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("banner").is_some());
+    assert!(rt.find("detail-save-state").is_some());
 
     press(&mut rt, "detail-delete");
     assert!(rt.state.delete_armed);
     press(&mut rt, "detail-delete");
     assert!(rt.state.detail_busy);
+    let seq = rt.state.detail_seq;
     assert!(rt.state.apply_idea_deleted(seq, Ok(())));
     assert_eq!(rt.state.route, Route::Inbox);
+}
+
+#[test]
+fn autosave_debounces_and_never_sends_twice() {
+    let mut state = detail_state();
+    state.detail_title.replace_text("Neuer Titel");
+    state.note_detail_edit();
+    assert_eq!(state.save_state, SaveState::Pending);
+    let mut tx = Tx::default();
+
+    // The first poll only arms the timer.
+    assert!(!state.poll_autosave(1.0, &mut tx));
+    assert!(state.autosave_deadline.is_some());
+    let requests = state.save_seq;
+    assert!(!state.poll_autosave(1.5, &mut tx));
+    assert_eq!(state.save_seq, requests);
+    assert!(!state.detail_busy);
+
+    // After the debounce exactly one request starts.
+    assert!(state.poll_autosave(2.0, &mut tx));
+    assert!(state.detail_busy);
+    assert_eq!(state.save_seq, requests + 1);
+    assert_eq!(state.save_state, SaveState::Saving);
+
+    // While it runs no second request is sent.
+    assert!(!state.poll_autosave(5.0, &mut tx));
+    assert_eq!(state.save_seq, requests + 1);
+
+    let seq = state.save_seq;
+    let mut saved = state.detail.ready().expect("detail").idea.clone();
+    saved.title = "Neuer Titel".to_owned();
+    assert!(state.apply_idea_saved(seq, Ok(saved)));
+    assert_eq!(state.save_state, SaveState::Saved);
+    assert!(!state.detail_busy);
+
+    // A clean state never saves again.
+    assert!(!state.poll_autosave(10.0, &mut tx));
+    assert_eq!(state.save_seq, requests + 1);
+}
+
+#[test]
+fn the_frame_poll_drives_the_autosave() {
+    let mut rt = runtime(detail_state());
+    rt.poll = Some(crate::poll);
+    rt.frame(0.0);
+    rt.state.detail_title.replace_text("Per Poll");
+    rt.state.note_detail_edit();
+
+    // The debounce has not elapsed yet.
+    rt.frame(0.1);
+    assert!(!rt.state.detail_busy);
+
+    // 0.8 s after the edit the poll starts the save.
+    rt.frame(0.8);
+    assert!(rt.state.detail_busy);
+    assert_eq!(rt.state.save_state, SaveState::Saving);
+}
+
+#[test]
+fn an_edit_during_a_save_starts_a_second_save() {
+    let mut state = detail_state();
+    state.detail_title.replace_text("Eins");
+    state.note_detail_edit();
+    let mut tx = Tx::default();
+    state.poll_autosave(1.0, &mut tx);
+    state.poll_autosave(2.0, &mut tx);
+    assert!(state.detail_busy);
+    let first = state.save_seq;
+
+    state.detail_title.replace_text("Zwei");
+    state.note_detail_edit();
+    assert_eq!(state.save_state, SaveState::Saving);
+
+    let mut answer = state.detail.ready().expect("detail").idea.clone();
+    answer.title = "Eins".to_owned();
+    assert!(state.apply_idea_saved(first, Ok(answer)));
+    assert_eq!(state.save_state, SaveState::Pending);
+
+    state.poll_autosave(3.0, &mut tx);
+    state.poll_autosave(4.0, &mut tx);
+    assert!(state.detail_busy);
+    assert_eq!(state.save_seq, first + 1);
+}
+
+#[test]
+fn a_failed_autosave_keeps_the_draft_and_offers_a_retry() {
+    let mut state = detail_state();
+    state.detail_title.replace_text("Entwurf");
+    state.note_detail_edit();
+    let mut tx = Tx::default();
+    state.poll_autosave(1.0, &mut tx);
+    state.poll_autosave(2.0, &mut tx);
+    let seq = state.save_seq;
+
+    assert!(state.apply_idea_saved(seq, Err(ApiError::Network)));
+    assert!(!state.detail_busy);
+    assert_eq!(state.detail_title.text, "Entwurf");
+    assert!(matches!(state.save_state, SaveState::Failed(_)));
+
+    // A failure is not retried automatically; it waits for the user.
+    assert!(!state.poll_autosave(3.0, &mut tx));
+    assert!(!state.detail_busy);
+    assert_eq!(state.save_seq, seq);
+
+    // The retry sends the kept draft again.
+    state.save_detail();
+    assert!(state.detail_busy);
+    assert_eq!(state.save_seq, seq + 1);
+    assert_eq!(state.save_state, SaveState::Saving);
+
+    // Discarding restores the stored idea and leaves the page.
+    state.discard_detail_edits();
+    assert_eq!(state.route, Route::Inbox);
+    assert_eq!(state.save_state, SaveState::Idle);
+}
+
+#[test]
+fn a_save_before_leaving_finishes_before_the_route_changes() {
+    let mut state = detail_state();
+    state.detail_title.replace_text("Entwurf");
+    state.note_detail_edit();
+    let mut tx = Tx::default();
+    state.poll_autosave(1.0, &mut tx);
+    state.poll_autosave(2.0, &mut tx);
+    let seq = state.save_seq;
+
+    state.close_detail();
+    assert_eq!(state.route, Route::Idea("idea_1".to_owned()));
+
+    let mut saved = state.detail.ready().expect("detail").idea.clone();
+    saved.title = "Entwurf".to_owned();
+    assert!(state.apply_idea_saved(seq, Ok(saved)));
+    assert_eq!(state.route, Route::Inbox);
+}
+
+#[test]
+fn tags_are_edited_and_saved_from_the_detail() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("detail-tags").is_some());
+
+    rt.state.detail_tags.replace_text("meer, strand, meer");
+    assert!(rt.state.detail_tags_dirty());
+    rt.state.save_tags();
+    assert!(rt.state.detail_tags_busy);
+    let seq = rt.state.detail_tags_seq;
+    assert!(rt.state.apply_tags_saved(seq, Ok(())));
+    assert!(!rt.state.detail_tags_busy);
+    assert!(rt.state.detail_tags_saved);
+    assert_eq!(
+        rt.state.detail.ready().expect("detail").idea.tags,
+        vec!["meer".to_owned(), "strand".to_owned()]
+    );
+    assert_eq!(rt.state.detail_tags.text, "meer, strand");
+}
+
+#[test]
+fn archiving_saves_the_flag_and_the_archived_filter_lists_it() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    press(&mut rt, "detail-archive");
+    assert!(rt.state.detail_archived);
+    assert!(rt.state.detail_busy);
+    let seq = rt.state.save_seq;
+    let mut archived = rt.state.detail.ready().expect("detail").idea.clone();
+    archived.archived = true;
+    assert!(rt.state.apply_idea_saved(seq, Ok(archived)));
+    assert!(!rt.state.detail_busy);
+    assert_eq!(rt.state.save_state, SaveState::Saved);
+
+    rt.state.close_detail();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "filter-archived");
+    assert!(rt.state.filter.archived);
+}
+
+#[test]
+fn inbox_tag_chips_filter_by_tag() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![Idea {
+        tags: vec!["meer".to_owned(), "strand".to_owned()],
+        ..idea("idea_1", "Erster")
+    }]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "filter-tag-meer");
+    assert_eq!(rt.state.filter.tag.as_deref(), Some("meer"));
+    // The active tag stays offered while the reload runs.
+    assert!(rt.find("filter-tag-meer").is_some());
+
+    press(&mut rt, "filter-reset");
+    assert!(rt.state.filter.tag.is_none());
+    assert!(!rt.state.filter.is_active());
+
+    press(&mut rt, "filter-favorite");
+    assert!(rt.state.filter.favorite);
+    assert!(rt.state.filter.is_active());
 }
 
 #[test]
@@ -339,6 +604,131 @@ fn board_publish_shows_links_and_revoke_hides_them() {
     assert!(rt.state.apply_revoked(1, Ok(())));
     assert!(rt.state.publication.is_none());
     assert!(rt.state.publication_revoked);
+}
+
+#[test]
+fn board_drafts_start_clean_and_track_every_edit() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    assert!(!rt.state.board_dirty());
+
+    rt.state.board_title.replace_text("Neuer Titel");
+    assert!(rt.state.board_dirty());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    press(&mut rt, "board-save");
+    assert!(rt.state.board_busy);
+    let seq = rt.state.board_seq;
+    let mut saved = rt.state.board.ready().expect("board").clone();
+    saved.title = "Neuer Titel".to_owned();
+    assert!(rt.state.apply_board_saved(seq, Ok(saved)));
+    assert!(!rt.state.board_busy);
+    assert!(!rt.state.board_dirty());
+    assert!(rt.state.board_saved);
+
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "template-pairs");
+    assert_eq!(rt.state.board_template, "pairs");
+    assert!(rt.state.board_dirty());
+}
+
+#[test]
+fn board_sections_and_blocks_can_be_reordered_and_edited() {
+    let mut state = board_state();
+
+    state.move_section(0, 1);
+    assert_eq!(state.board_sections[0].title.text, "Zweiter");
+    state.move_section(1, -1);
+    assert_eq!(state.board_sections[0].title.text, "Erster");
+
+    state.move_block(0, 0, 1);
+    assert_eq!(state.board_sections[0].blocks[0].text.text, "Bild");
+    assert_eq!(state.board_sections[0].blocks[1].text.text, "Hallo");
+
+    state.add_text_block(0);
+    assert_eq!(state.board_sections[0].blocks.len(), 3);
+    state.remove_block(0, 2);
+    assert_eq!(state.board_sections[0].blocks.len(), 2);
+
+    state.add_section();
+    assert_eq!(state.board_sections.len(), 3);
+    state.remove_section(1);
+    assert_eq!(state.board_sections.len(), 2);
+
+    // An idea from the inbox lands in the target section, as image or text.
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_idea_block("idea_2", false);
+    let blocks = &state.board_sections[1].blocks;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].kind, "image");
+    assert_eq!(blocks[0].asset_id, "asset_1");
+    assert_eq!(blocks[0].idea_id, "idea_1");
+    assert_eq!(blocks[1].kind, "text");
+    assert!(blocks[1].text.text.contains("Hafen"));
+
+    state.toggle_block_pinned(1, 0);
+    assert!(state.board_sections[1].blocks[0].pinned);
+    assert!(state.board_dirty());
+}
+
+#[test]
+fn board_delete_arms_then_leaves_the_board() {
+    let mut rt = runtime(board_state());
+    rt.frame(0.0);
+    press(&mut rt, "board-delete");
+    assert!(rt.state.board_delete_armed);
+    press(&mut rt, "board-delete");
+    assert!(rt.state.board_busy);
+    let seq = rt.state.board_seq;
+    assert!(rt.state.apply_board_deleted(seq, Ok(())));
+    assert_eq!(rt.state.route, Route::Boards);
+    assert_eq!(rt.state.board, Load::Idle);
+    assert!(rt.state.boards.is_loading());
+}
+
+#[test]
+fn selection_mode_collects_ideas_for_a_moodboard() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![
+        covered_idea("idea_1", "Strand", "asset_1"),
+        idea("idea_2", "Hafen"),
+    ]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "select-mode");
+    assert!(rt.state.selecting);
+    press(&mut rt, "idea-idea_1");
+    assert!(rt.state.selected_ideas.contains("idea_1"));
+    // Selecting never opens the idea.
+    assert_eq!(rt.state.route, Route::Inbox);
+    press(&mut rt, "idea-idea_2");
+    assert_eq!(rt.state.selected_ideas.len(), 2);
+
+    rt.invalidate();
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+    }
+    press(&mut rt, "moodboard-create");
+    assert!(rt.state.moodboard_busy);
+    let seq = rt.state.moodboard_seq;
+    assert!(
+        !rt.state
+            .apply_moodboard(seq.saturating_sub(1), Ok(Board::default()))
+    );
+    let board = Board {
+        id: "board_9".to_owned(),
+        title: "Moodboard (2 Ideen)".to_owned(),
+        ..Board::default()
+    };
+    assert!(rt.state.apply_moodboard(seq, Ok(board)));
+    assert!(!rt.state.moodboard_busy);
+    assert!(!rt.state.selecting);
+    assert!(rt.state.selected_ideas.is_empty());
+    assert_eq!(rt.state.route, Route::Board("board_9".to_owned()));
 }
 
 #[test]

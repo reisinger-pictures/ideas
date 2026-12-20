@@ -151,9 +151,10 @@ func (s *Store) Boards(ctx context.Context, ownerID string) ([]Board, error) {
 	return out, nil
 }
 
-// ReplaceBoardContent writes sections and blocks in one transaction. Every
-// referenced asset must belong to the owner.
-func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string, sections []Section) error {
+// ReplaceBoardContent writes sections and blocks in one transaction; optional
+// title and template update the board itself. Every referenced asset and idea
+// must belong to the owner.
+func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string, title, template *string, sections []Section) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -212,6 +213,16 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 	if _, err := tx.ExecContext(ctx, `UPDATE boards SET updated_at = ? WHERE id = ?`, Now(), boardID); err != nil {
 		return err
 	}
+	if title != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE boards SET title = ? WHERE id = ?`, *title, boardID); err != nil {
+			return err
+		}
+	}
+	if template != nil && *template != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE boards SET template = ? WHERE id = ?`, *template, boardID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -250,12 +261,17 @@ func (s *Store) CreatePublication(ctx context.Context, id, ownerID, boardID, sna
 		return Publication{}, err
 	}
 	for assetID, derivative := range assets {
-		var red int
-		if err := tx.QueryRowContext(ctx, `SELECT red FROM assets WHERE id = ? AND owner_id = ?`, assetID, ownerID).Scan(&red); err != nil {
+		var red, yellow, approved int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT red, yellow, yellow_approved FROM assets WHERE id = ? AND owner_id = ?`,
+			assetID, ownerID).Scan(&red, &yellow, &approved); err != nil {
 			return Publication{}, ErrNotFound
 		}
 		if red == 1 {
 			return Publication{}, ErrRedAsset
+		}
+		if yellow == 1 && approved == 0 {
+			return Publication{}, ErrAssetBlocked
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO publication_assets (publication_id, asset_id, derivative_name) VALUES (?, ?, ?)`,
@@ -298,7 +314,8 @@ func (s *Store) RevokePublication(ctx context.Context, ownerID, id string) error
 
 // PublicationByToken resolves a public share token. It returns ErrNotFound
 // when the link is unknown, revoked or expired, or when any asset of the
-// stand is now blocked (red) - a later block must kill old stands too.
+// stand is now blocked (red, or yellow without approval) - a later block must
+// kill old stands too.
 func (s *Store) PublicationByToken(ctx context.Context, tokenHash string) (Publication, error) {
 	var p Publication
 	var expires, revoked sql.NullString

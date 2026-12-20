@@ -86,6 +86,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/assets/{assetID}/transcribe", s.require(s.transcribeAsset))
 	mux.HandleFunc("POST /api/ideas/{id}/tags", s.require(s.setTags))
 	mux.HandleFunc("POST /api/ideas/{id}/grants", s.require(s.createGrant))
+	mux.HandleFunc("GET /api/ideas/{id}/grants", s.require(s.listGrants))
 	mux.HandleFunc("DELETE /api/ideas/{id}/grants/{userID}", s.require(s.revokeGrant))
 	mux.HandleFunc("POST /api/ideas/{id}/person-links", s.require(s.addPersonLink))
 	mux.HandleFunc("GET /api/ideas/{id}/link-import", s.require(s.getLinkImport))
@@ -94,6 +95,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/link-candidates/dismiss", s.require(s.dismissLinkCandidates))
 	mux.HandleFunc("GET /api/link-candidates/{id}/preview", s.require(s.previewLinkCandidate))
 	mux.HandleFunc("GET /api/assets/{id}/preview", s.require(s.assetPreview))
+	mux.HandleFunc("POST /api/assets/{id}/yellow-approval", s.require(s.approveYellow))
 	mux.HandleFunc("DELETE /api/assets/{id}", s.require(s.deleteAsset))
 	mux.HandleFunc("GET /api/tags", s.require(s.listTags))
 

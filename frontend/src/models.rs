@@ -15,6 +15,10 @@ pub trait FromJson: Sized {
 
 impl<T: FromJson> FromJson for Vec<T> {
     fn from_json(value: &Value) -> Result<Self, String> {
+        // Go marshals a nil slice as null; an absent list is an empty list.
+        if matches!(value, Value::Null) {
+            return Ok(Vec::new());
+        }
         let items = value.as_array().ok_or_else(unexpected)?;
         items.iter().map(T::from_json).collect()
     }
@@ -495,7 +499,7 @@ impl FromJson for IdeaDetail {
 }
 
 /// A moodboard section.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Section {
     pub id: String,
     pub title: String,
@@ -518,13 +522,28 @@ impl FromJson for Section {
     }
 }
 
+impl Section {
+    /// One section inside `PUT /api/boards/{id}`; the backend assigns fresh ids.
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("title", Value::String(self.title.clone())),
+            entry("kind", Value::String(self.kind.clone())),
+            entry(
+                "blocks",
+                Value::Array(self.blocks.iter().map(Block::to_value).collect()),
+            ),
+        ])
+    }
+}
+
 /// One block of a moodboard section.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Block {
     pub kind: String,
     pub asset_id: String,
     pub idea_id: String,
     pub text: String,
+    pub pinned: bool,
 }
 
 impl FromJson for Block {
@@ -534,12 +553,26 @@ impl FromJson for Block {
             asset_id: string_field(value, "asset_id"),
             idea_id: string_field(value, "idea_id"),
             text: string_field(value, "text"),
+            pinned: bool_field(value, "pinned"),
         })
     }
 }
 
+impl Block {
+    /// One block inside `PUT /api/boards/{id}`.
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("kind", Value::String(self.kind.clone())),
+            entry("asset_id", Value::String(self.asset_id.clone())),
+            entry("idea_id", Value::String(self.idea_id.clone())),
+            entry("text", Value::String(self.text.clone())),
+            entry("pinned", Value::Bool(self.pinned)),
+        ])
+    }
+}
+
 /// A moodboard.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Board {
     pub id: String,
     pub idea_id: String,
@@ -561,6 +594,135 @@ impl FromJson for Board {
                 .transpose()?
                 .unwrap_or_default(),
         })
+    }
+}
+
+/// The body of `PUT /api/boards/{id}`: the complete edited board.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardContent {
+    pub title: String,
+    pub template: String,
+    pub sections: Vec<Section>,
+}
+
+impl BoardContent {
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("title", Value::String(self.title.clone())),
+            entry("template", Value::String(self.template.clone())),
+            entry(
+                "sections",
+                Value::Array(self.sections.iter().map(Section::to_value).collect()),
+            ),
+        ])
+    }
+}
+
+/// The German label of a board template.
+pub fn template_label(template: &str) -> &str {
+    match template {
+        "" | "hero" => "Leitbild",
+        "pairs" => "Bildpaare",
+        "quiet" => "Ruhige Serie",
+        other => other,
+    }
+}
+
+/// The template choices of the board editor.
+pub const BOARD_TEMPLATES: [(&str, &str); 3] = [
+    ("hero", "Leitbild"),
+    ("pairs", "Bildpaare"),
+    ("quiet", "Ruhige Serie"),
+];
+
+/// A generated moodboard, ready for the create and save requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoodboardPlan {
+    /// The first selected idea the board is attached to.
+    pub idea_id: String,
+    pub content: BoardContent,
+}
+
+impl MoodboardPlan {
+    /// Plans a board from selected ideas; `None` for an empty selection.
+    pub fn from_ideas(title: &str, ideas: &[Idea]) -> Option<Self> {
+        let first = ideas.first()?;
+        Some(Self {
+            idea_id: first.id.clone(),
+            content: BoardContent {
+                title: moodboard_title(title, ideas),
+                template: "hero".to_owned(),
+                sections: moodboard_sections(ideas),
+            },
+        })
+    }
+}
+
+/// The board title: the typed one, else the single idea's title, else a count.
+pub fn moodboard_title(title: &str, ideas: &[Idea]) -> String {
+    let typed = title.trim();
+    let title = if !typed.is_empty() {
+        typed.to_owned()
+    } else if let [only] = ideas {
+        only.title.clone()
+    } else {
+        format!("Moodboard ({} Ideen)", ideas.len())
+    };
+    title.chars().take(200).collect()
+}
+
+/// Groups ideas by status into chapters. An idea with a cover becomes an image
+/// block (the cover, captioned with the title); without one it becomes a text
+/// block with title and summary. The order inside a group is the inbox order.
+pub fn moodboard_sections(ideas: &[Idea]) -> Vec<Section> {
+    let mut sections = Vec::new();
+    for (status, label) in STATUS_EDIT {
+        let matching: Vec<&Idea> = ideas.iter().filter(|idea| idea.status == status).collect();
+        if matching.is_empty() {
+            continue;
+        }
+        sections.push(Section {
+            id: String::new(),
+            title: label.to_owned(),
+            kind: "gallery".to_owned(),
+            blocks: matching.into_iter().map(moodboard_block).collect(),
+        });
+    }
+    let rest: Vec<&Idea> = ideas
+        .iter()
+        .filter(|idea| !STATUS_EDIT.iter().any(|(status, _)| *status == idea.status))
+        .collect();
+    if !rest.is_empty() {
+        sections.push(Section {
+            id: String::new(),
+            title: "Weitere".to_owned(),
+            kind: "gallery".to_owned(),
+            blocks: rest.into_iter().map(moodboard_block).collect(),
+        });
+    }
+    sections
+}
+
+fn moodboard_block(idea: &Idea) -> Block {
+    if !idea.cover_asset_id.is_empty() {
+        return Block {
+            kind: "image".to_owned(),
+            asset_id: idea.cover_asset_id.clone(),
+            idea_id: idea.id.clone(),
+            text: idea.title.clone(),
+            pinned: false,
+        };
+    }
+    let mut text = idea.title.clone();
+    if !idea.summary().is_empty() {
+        text.push('\n');
+        text.push_str(idea.summary());
+    }
+    Block {
+        kind: "text".to_owned(),
+        idea_id: idea.id.clone(),
+        text,
+        ..Block::default()
     }
 }
 
@@ -698,10 +860,21 @@ pub enum Route {
 pub struct IdeaFilter {
     pub status: Option<String>,
     pub archived: bool,
+    pub favorite: bool,
+    pub tag: Option<String>,
     pub q: String,
 }
 
 impl IdeaFilter {
+    /// Whether any search or filter narrows the list.
+    pub fn is_active(&self) -> bool {
+        self.status.is_some()
+            || self.archived
+            || self.favorite
+            || self.tag.is_some()
+            || !self.q.trim().is_empty()
+    }
+
     /// The query string, with a leading `?` when non-empty.
     pub fn query_string(&self) -> String {
         let mut parts = Vec::new();
@@ -710,6 +883,12 @@ impl IdeaFilter {
         }
         if self.archived {
             parts.push("archived=true".to_owned());
+        }
+        if self.favorite {
+            parts.push("favorite=true".to_owned());
+        }
+        if let Some(tag) = &self.tag {
+            parts.push(format!("tag={}", percent_encode(tag)));
         }
         let q = self.q.trim();
         if !q.is_empty() {
@@ -721,6 +900,30 @@ impl IdeaFilter {
             format!("?{}", parts.join("&"))
         }
     }
+}
+
+/// Splits the comma-separated tag input into trimmed, unique tag names.
+///
+/// Empty entries are dropped and the order of first appearance is kept. The
+/// backend accepts at most 20 tags of 50 characters each, so the result is
+/// capped the same way.
+pub fn split_tags(input: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for name in input.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let name: String = name.chars().take(50).collect();
+        if tags.contains(&name) {
+            continue;
+        }
+        tags.push(name);
+        if tags.len() == 20 {
+            break;
+        }
+    }
+    tags
 }
 
 /// Percent-encodes one query value (RFC 3986 unreserved characters stay).
@@ -789,15 +992,33 @@ mod tests {
     #[test]
     fn filter_builds_an_encoded_query() {
         assert_eq!(IdeaFilter::default().query_string(), "");
+        assert!(!IdeaFilter::default().is_active());
         let filter = IdeaFilter {
             status: Some("inbox".to_owned()),
             archived: true,
+            favorite: true,
+            tag: Some("Meer & See".to_owned()),
             q: "Meer & See".to_owned(),
         };
+        assert!(filter.is_active());
         assert_eq!(
             filter.query_string(),
-            "?status=inbox&archived=true&q=Meer%20%26%20See"
+            "?status=inbox&archived=true&favorite=true&tag=Meer%20%26%20See&q=Meer%20%26%20See"
         );
+    }
+
+    #[test]
+    fn tag_input_splits_trims_and_dedupes() {
+        assert_eq!(split_tags(""), Vec::<String>::new());
+        assert_eq!(
+            split_tags(" Meer , strand,, Meer ,golden hour "),
+            vec!["Meer", "strand", "golden hour"]
+        );
+        let many = (0..30)
+            .map(|index| format!("tag{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(split_tags(&many).len(), 20);
     }
 
     #[test]
@@ -865,5 +1086,93 @@ mod tests {
         let raw = r#"{"idea":{},"ai_results":[{"id":"ai_1","kind":"transcript","content":"  "}]}"#;
         let detail: IdeaDetail = parse_json(raw).expect("detail");
         assert!(detail.transcript().is_none());
+    }
+
+    fn moodboard_idea(id: &str, title: &str, status: &str, cover: &str) -> Idea {
+        Idea {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            body: "Eine Notiz".to_owned(),
+            status: status.to_owned(),
+            cover_asset_id: cover.to_owned(),
+            ..Idea::default()
+        }
+    }
+
+    #[test]
+    fn moodboard_plan_groups_by_status_and_prefers_covers() {
+        let ideas = vec![
+            moodboard_idea("idea_1", "Strand", "inbox", "asset_1"),
+            moodboard_idea("idea_2", "Hafen", "inbox", ""),
+            moodboard_idea("idea_3", "Berg", "planned", "asset_3"),
+        ];
+        let plan = MoodboardPlan::from_ideas("", &ideas).expect("plan");
+        assert_eq!(plan.idea_id, "idea_1");
+        assert_eq!(plan.content.title, "Moodboard (3 Ideen)");
+        assert_eq!(plan.content.template, "hero");
+        assert_eq!(plan.content.sections.len(), 2);
+        assert_eq!(plan.content.sections[0].title, "Neu");
+        assert_eq!(plan.content.sections[1].title, "Geplant");
+        let blocks = &plan.content.sections[0].blocks;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, "image");
+        assert_eq!(blocks[0].asset_id, "asset_1");
+        assert_eq!(blocks[0].idea_id, "idea_1");
+        assert_eq!(blocks[0].text, "Strand");
+        assert_eq!(blocks[1].kind, "text");
+        assert!(blocks[1].text.contains("Hafen"));
+    }
+
+    #[test]
+    fn moodboard_title_uses_the_only_idea_or_the_typed_title() {
+        let one = [moodboard_idea("idea_1", "Leuchtturm", "inbox", "")];
+        assert_eq!(moodboard_title("", &one), "Leuchtturm");
+        assert_eq!(moodboard_title("  Meine Auswahl ", &one), "Meine Auswahl");
+        let long = "x".repeat(300);
+        assert_eq!(moodboard_title(&long, &[]).chars().count(), 200);
+    }
+
+    #[test]
+    fn board_content_serializes_metadata_and_block_order() {
+        let content = BoardContent {
+            title: "Sommer".to_owned(),
+            template: "pairs".to_owned(),
+            sections: vec![Section {
+                id: "ignored".to_owned(),
+                title: "Kapitel".to_owned(),
+                kind: "gallery".to_owned(),
+                blocks: vec![
+                    Block {
+                        kind: "text".to_owned(),
+                        text: "Vorher".to_owned(),
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: "image".to_owned(),
+                        asset_id: "asset_1".to_owned(),
+                        idea_id: "idea_1".to_owned(),
+                        text: "Bild".to_owned(),
+                        pinned: true,
+                    },
+                ],
+            }],
+        };
+        let json = to_json(&content.to_value()).expect("json");
+        assert!(json.contains("\"title\":\"Sommer\""));
+        assert!(json.contains("\"template\":\"pairs\""));
+        assert!(json.contains("\"kind\":\"image\""));
+        assert!(json.contains("\"pinned\":true"));
+        assert!(!json.contains("ignored"));
+        let before = json.find("Vorher").expect("text block");
+        let after = json.find("\"kind\":\"image\"").expect("image block");
+        assert!(before < after, "block order must survive: {json}");
+    }
+
+    #[test]
+    fn template_labels_are_german() {
+        assert_eq!(template_label("hero"), "Leitbild");
+        assert_eq!(template_label("pairs"), "Bildpaare");
+        assert_eq!(template_label("quiet"), "Ruhige Serie");
+        assert_eq!(template_label("custom"), "custom");
     }
 }

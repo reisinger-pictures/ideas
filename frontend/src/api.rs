@@ -169,6 +169,7 @@ pub struct IdeaPatch {
     pub body: String,
     pub status: String,
     pub favorite: bool,
+    pub archived: bool,
 }
 
 impl IdeaPatch {
@@ -179,8 +180,17 @@ impl IdeaPatch {
             entry("body", Value::String(self.body.clone())),
             entry("status", Value::String(self.status.clone())),
             entry("favorite", Value::Bool(self.favorite)),
+            entry("archived", Value::Bool(self.archived)),
         ])
     }
+}
+
+/// The JSON body of `POST /api/ideas/{id}/tags`.
+pub fn tags_value(tags: &[String]) -> Value {
+    object([entry(
+        "tags",
+        Value::Array(tags.iter().cloned().map(Value::String).collect()),
+    )])
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -191,12 +201,12 @@ mod web {
 
     use super::{
         ApiError, CaptureOutcome, CaptureSubmission, IdeaPatch, ShareOutcome, State, classify,
-        parse,
+        parse, tags_value,
     };
     use crate::bridge;
     use crate::models::{
-        Asset, AssetComment, Board, FromJson, Idea, IdeaDetail, LinkStatus, Me, PendingShare,
-        Published, TRANSCRIPT_KIND, entry, object, to_json,
+        Asset, AssetComment, Board, BoardContent, FromJson, Idea, IdeaDetail, LinkStatus, Me,
+        MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -482,12 +492,13 @@ mod web {
         let Some(csrf) = state.csrf() else {
             return;
         };
-        let seq = state.detail_seq;
+        let seq = state.save_seq;
         let patch = IdeaPatch {
             title: state.detail_title.text.clone(),
             body: state.detail_body.text.clone(),
             status: state.detail_status.clone(),
             favorite: state.detail_favorite,
+            archived: state.detail_archived,
         };
         let Ok(body) = to_json(&patch.to_value()) else {
             return;
@@ -500,6 +511,27 @@ mod web {
                     Err(err) => Err(err),
                 };
             handle.update_if(move |s, _| s.apply_idea_saved(seq, result));
+        });
+    }
+
+    pub fn save_tags(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.detail_tags_seq;
+        let tags = state.detail_tags_submitted.clone();
+        let Ok(body) = to_json(&tags_value(&tags)) else {
+            return;
+        };
+        let path = format!("/api/ideas/{id}/tags");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("POST", &path, Some(&csrf), Some(body), None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_tags_saved(seq, result));
         });
     }
 
@@ -593,6 +625,76 @@ mod web {
                 };
             handle.update_if(move |s, _| s.apply_board_created(seq, result));
         });
+    }
+
+    /// Saves the complete edited board content.
+    pub fn save_board(state: &mut State, id: &str, content: BoardContent) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let Ok(body) = to_json(&content.to_value()) else {
+            return;
+        };
+        let path = format!("/api/boards/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Board, ApiError> =
+                match send("PUT", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<BoardEnvelope>(&raw).map(|answer| answer.board),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_board_saved(seq, result));
+        });
+    }
+
+    pub fn delete_board(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let path = format!("/api/boards/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_board_deleted(seq, result));
+        });
+    }
+
+    /// Creates a board from a selection and fills it with the planned sections.
+    pub fn create_moodboard(state: &mut State, plan: MoodboardPlan) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.moodboard_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = create_moodboard_task(&csrf, plan).await;
+            handle.update_if(move |s, _| s.apply_moodboard(seq, result));
+        });
+    }
+
+    async fn create_moodboard_task(csrf: &str, plan: MoodboardPlan) -> Result<Board, ApiError> {
+        let body = object([
+            entry("title", Value::String(plan.content.title.clone())),
+            entry("idea_id", Value::String(plan.idea_id.clone())),
+            entry("template", Value::String(plan.content.template.clone())),
+        ]);
+        let body = to_json(&body).map_err(|_| ApiError::Parse)?;
+        let raw = send("POST", "/api/boards", Some(csrf), Some(body), None).await?;
+        let board = parse::<BoardEnvelope>(&raw)?.board;
+        let body = to_json(&plan.content.to_value()).map_err(|_| ApiError::Parse)?;
+        let path = format!("/api/boards/{}", board.id);
+        let raw = send("PUT", &path, Some(csrf), Some(body), None).await?;
+        Ok(parse::<BoardEnvelope>(&raw)?.board)
     }
 
     pub fn publish_board(state: &mut State, id: &str, password: String, expires: i32) {
@@ -977,26 +1079,31 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, create_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_idea,
-    load_ideas, load_me, poll_link_status_now, publish_board, revoke_publication, save_capture,
-    save_comment, save_idea, start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
+    delete_idea, dismiss_link_candidates, forget_asset, forget_share, import_link_candidates,
+    load_board, load_boards, load_idea, load_ideas, load_me, poll_link_status_now, publish_board,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{CaptureSubmission, State};
-    use crate::models::{AssetComment, PendingShare};
+    use crate::models::{AssetComment, BoardContent, MoodboardPlan, PendingShare};
 
     pub fn load_me(_: &mut State, _: u64) {}
     pub fn load_ideas(_: &mut State, _: u64) {}
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
     pub fn save_idea(_: &mut State, _: &str) {}
+    pub fn save_tags(_: &mut State, _: &str) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
     pub fn create_board(_: &mut State, _: &str, _: &str) {}
+    pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
+    pub fn delete_board(_: &mut State, _: &str) {}
+    pub fn create_moodboard(_: &mut State, _: MoodboardPlan) {}
     pub fn publish_board(_: &mut State, _: &str, _: String, _: i32) {}
     pub fn revoke_publication(_: &mut State, _: &str) {}
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
@@ -1013,10 +1120,11 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, create_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_idea,
-    load_ideas, load_me, poll_link_status_now, publish_board, revoke_publication, save_capture,
-    save_comment, save_idea, start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
+    delete_idea, dismiss_link_candidates, forget_asset, forget_share, import_link_candidates,
+    load_board, load_boards, load_idea, load_ideas, load_me, poll_link_status_now, publish_board,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]
@@ -1046,5 +1154,22 @@ mod tests {
             message: "unknown status".to_owned(),
         };
         assert_eq!(err.message(), "unknown status");
+    }
+
+    #[test]
+    fn idea_patch_carries_the_archived_flag() {
+        let patch = IdeaPatch {
+            archived: true,
+            ..IdeaPatch::default()
+        };
+        let json = crate::models::to_json(&patch.to_value()).expect("json");
+        assert!(json.contains("\"archived\":true"));
+    }
+
+    #[test]
+    fn tags_value_lists_every_tag() {
+        let tags = vec!["meer".to_owned(), "strand".to_owned()];
+        let json = crate::models::to_json(&tags_value(&tags)).expect("json");
+        assert_eq!(json, "{\"tags\":[\"meer\",\"strand\"]}");
     }
 }

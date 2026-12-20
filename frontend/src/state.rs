@@ -7,14 +7,48 @@
 
 use std::collections::HashSet;
 
-use rune::{AppHandle, ImageCache, TextEdit};
+use rune::{AppHandle, ImageCache, TextEdit, Tx};
 
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    Asset, AssetComment, Board, Idea, IdeaDetail, IdeaFilter, LinkCandidate, LinkStatus, Load, Me,
-    PendingShare, Published, Route, Session, Source, User, status_label,
+    Asset, AssetComment, Block, Board, BoardContent, Idea, IdeaDetail, IdeaFilter, LinkCandidate,
+    LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route, Section, Session, Source,
+    User, split_tags, status_label,
 };
+
+/// How long the idea detail waits after the last edit before it saves.
+pub const AUTOSAVE_DEBOUNCE_MS: u64 = 800;
+
+/// One editable block of the board draft.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockDraft {
+    pub kind: String,
+    pub asset_id: String,
+    pub idea_id: String,
+    pub text: TextEdit,
+    pub pinned: bool,
+}
+
+impl BlockDraft {
+    fn from_block(block: &Block) -> Self {
+        Self {
+            kind: block.kind.clone(),
+            asset_id: block.asset_id.clone(),
+            idea_id: block.idea_id.clone(),
+            text: TextEdit::new(block.text.clone()),
+            pinned: block.pinned,
+        }
+    }
+}
+
+/// One editable section of the board draft.
+#[derive(Clone, Debug, Default)]
+pub struct SectionDraft {
+    pub title: TextEdit,
+    pub kind: String,
+    pub blocks: Vec<BlockDraft>,
+}
 
 /// The four edit fields of one asset comment.
 #[derive(Default)]
@@ -67,6 +101,22 @@ impl CommentDraft {
             _ => &mut self.raw,
         }
     }
+}
+
+/// The autosave indicator of the idea detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SaveState {
+    /// Nothing was edited since the last load.
+    #[default]
+    Idle,
+    /// Edits wait for the debounce to elapse.
+    Pending,
+    /// One save request is in flight.
+    Saving,
+    /// The last save succeeded and nothing newer is pending.
+    Saved,
+    /// The last save failed; the draft is kept and can be retried.
+    Failed(String),
 }
 
 /// The dictation flow of the idea detail.
@@ -136,9 +186,24 @@ pub struct State {
     pub detail_body: TextEdit,
     pub detail_status: String,
     pub detail_favorite: bool,
+    pub detail_archived: bool,
     pub detail_busy: bool,
     pub delete_armed: bool,
     pub detail_error: Option<String>,
+    /// Sequence of the save request; a late answer of an older save is dropped.
+    pub save_seq: u64,
+    /// The debounce deadline in frame-clock seconds; `None` re-arms on the next poll.
+    pub autosave_deadline: Option<f64>,
+    pub save_state: SaveState,
+    /// The back action waits for the running save instead of dropping the draft.
+    pub leave_after_save: bool,
+    pub detail_tags: TextEdit,
+    pub detail_tags_busy: bool,
+    pub detail_tags_saved: bool,
+    pub detail_tags_error: Option<String>,
+    pub detail_tags_seq: u64,
+    /// The tags sent with the running request, applied to the detail on success.
+    pub detail_tags_submitted: Vec<String>,
     pub comment_drafts: Vec<(String, CommentDraft)>,
     pub comment_busy: HashSet<String>,
     pub dictation: DictationPhase,
@@ -169,6 +234,21 @@ pub struct State {
     pub board_expires: TextEdit,
     pub board_busy: bool,
     pub board_error: Option<String>,
+    /// The editable copy of the open board.
+    pub board_title: TextEdit,
+    pub board_template: String,
+    pub board_sections: Vec<SectionDraft>,
+    pub board_delete_armed: bool,
+    pub board_saved: bool,
+    /// Section that receives blocks from the idea picker.
+    pub board_target: usize,
+    /// Inbox selection mode for generating a moodboard.
+    pub selecting: bool,
+    pub selected_ideas: HashSet<String>,
+    pub moodboard_title: TextEdit,
+    pub moodboard_busy: bool,
+    pub moodboard_seq: u64,
+    pub moodboard_error: Option<String>,
     pub publication: Option<Published>,
     pub publication_revoked: bool,
     pub pending_shares: Vec<PendingShare>,
@@ -206,9 +286,20 @@ impl Default for State {
             detail_body: TextEdit::new(""),
             detail_status: "inbox".to_owned(),
             detail_favorite: false,
+            detail_archived: false,
             detail_busy: false,
             delete_armed: false,
             detail_error: None,
+            save_seq: 0,
+            autosave_deadline: None,
+            save_state: SaveState::Idle,
+            leave_after_save: false,
+            detail_tags: TextEdit::new(""),
+            detail_tags_busy: false,
+            detail_tags_saved: false,
+            detail_tags_error: None,
+            detail_tags_seq: 0,
+            detail_tags_submitted: Vec::new(),
             comment_drafts: Vec::new(),
             comment_busy: HashSet::new(),
             dictation: DictationPhase::Idle,
@@ -237,6 +328,18 @@ impl Default for State {
             board_expires: TextEdit::new("0"),
             board_busy: false,
             board_error: None,
+            board_title: TextEdit::new(""),
+            board_template: "hero".to_owned(),
+            board_sections: Vec::new(),
+            board_delete_armed: false,
+            board_saved: false,
+            board_target: 0,
+            selecting: false,
+            selected_ideas: HashSet::new(),
+            moodboard_title: TextEdit::new(""),
+            moodboard_busy: false,
+            moodboard_seq: 0,
+            moodboard_error: None,
             publication: None,
             publication_revoked: false,
             pending_shares: Vec::new(),
@@ -353,6 +456,16 @@ impl State {
         self.detail = Load::Idle;
         self.board = Load::Idle;
         self.boards = Load::Idle;
+        self.detail_busy = false;
+        self.detail_tags_busy = false;
+        self.leave_after_save = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Idle;
+        self.save_seq = Self::next(&mut self.save_seq);
+        self.selecting = false;
+        self.selected_ideas.clear();
+        self.moodboard_busy = false;
+        self.reset_board_drafts();
     }
 
     // --- inbox ------------------------------------------------------------
@@ -368,7 +481,12 @@ impl State {
             return false;
         }
         match result {
-            Ok(ideas) => self.inbox = Load::Ready(ideas),
+            Ok(ideas) => {
+                // The selection only ever points at ideas of the visible list.
+                self.selected_ideas
+                    .retain(|id| ideas.iter().any(|idea| &idea.id == id));
+                self.inbox = Load::Ready(ideas);
+            }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.inbox = Load::Failed(err.message()),
         }
@@ -385,9 +503,41 @@ impl State {
         self.load_ideas();
     }
 
+    pub fn toggle_favorite_filter(&mut self) {
+        self.filter.favorite = !self.filter.favorite;
+        self.load_ideas();
+    }
+
     pub fn submit_search(&mut self) {
         self.filter.q = self.search.text.trim().to_owned();
         self.load_ideas();
+    }
+
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        self.filter.tag = tag;
+        self.load_ideas();
+    }
+
+    /// Drops search text, status, tag, favorite and archive filter, then reloads.
+    pub fn reset_filters(&mut self) {
+        self.filter = IdeaFilter::default();
+        self.search.clear();
+        self.load_ideas();
+    }
+
+    /// The tags of the shown ideas, for the filter row (the active one stays).
+    pub fn inbox_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .inbox
+            .ready()
+            .map(|ideas| ideas.iter().flat_map(|idea| idea.tags.clone()).collect())
+            .unwrap_or_default();
+        if let Some(active) = &self.filter.tag {
+            tags.push(active.clone());
+        }
+        tags.sort();
+        tags.dedup();
+        tags
     }
 
     // --- capture ----------------------------------------------------------
@@ -499,6 +649,13 @@ impl State {
         self.detail_error = None;
         self.delete_armed = false;
         self.publication = None;
+        self.detail_busy = false;
+        self.leave_after_save = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Idle;
+        self.save_seq = Self::next(&mut self.save_seq);
+        self.detail_tags_busy = false;
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
     }
@@ -518,6 +675,15 @@ impl State {
                 if was_idle && self.link_phase == LinkPhase::Importing {
                     self.poll_link_import();
                 }
+                self.detail_archived = detail.idea.archived;
+                self.detail_tags.replace_text(detail.idea.tags.join(", "));
+                self.detail_tags_busy = false;
+                self.detail_tags_saved = false;
+                self.detail_tags_error = None;
+                self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+                self.detail_busy = false;
+                self.autosave_deadline = None;
+                self.save_state = SaveState::Idle;
                 self.comment_drafts = detail
                     .assets
                     .iter()
@@ -534,17 +700,59 @@ impl State {
         true
     }
 
+    /// Leaves the detail once pending edits are saved. Dirty edits flush first;
+    /// on a failed save the page stays with the draft and a retry.
     pub fn close_detail(&mut self) {
         if self.dictation != DictationPhase::Idle {
             self.discard_dictation();
         }
         self.reset_link_import();
+        if self.detail_dirty() || self.detail_busy {
+            self.leave_after_save = true;
+            if !self.detail_busy {
+                self.save_detail();
+            }
+            return;
+        }
+        self.leave_detail();
+    }
+
+    fn leave_detail(&mut self) {
+        self.leave_after_save = false;
         self.route = Route::Inbox;
         self.detail = Load::Idle;
         self.detail_seq = Self::next(&mut self.detail_seq);
+        self.save_seq = Self::next(&mut self.save_seq);
+        self.detail_busy = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Idle;
+        self.detail_tags_busy = false;
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
         }
+    }
+
+    /// Drops the unsaved edits and returns to the inbox (the way out of a
+    /// repeated save error).
+    pub fn discard_detail_edits(&mut self) {
+        if let Some(detail) = self.detail.ready() {
+            let (title, body, status, favorite, archived) = (
+                detail.idea.title.clone(),
+                detail.idea.body.clone(),
+                detail.idea.status.clone(),
+                detail.idea.favorite,
+                detail.idea.archived,
+            );
+            self.detail_title.replace_text(title);
+            self.detail_body.replace_text(body);
+            self.detail_status = status;
+            self.detail_favorite = favorite;
+            self.detail_archived = archived;
+        }
+        self.save_state = SaveState::Idle;
+        self.autosave_deadline = None;
+        self.leave_detail();
     }
 
     pub fn detail_dirty(&self) -> bool {
@@ -553,7 +761,56 @@ impl State {
                 || detail.idea.body != self.detail_body.text
                 || detail.idea.status != self.detail_status
                 || detail.idea.favorite != self.detail_favorite
+                || detail.idea.archived != self.detail_archived
         })
+    }
+
+    /// Notes one edit of the detail editor: the debounce restarts.
+    pub fn note_detail_edit(&mut self) {
+        if !matches!(self.route, Route::Idea(_)) {
+            return;
+        }
+        self.autosave_deadline = None;
+        if !self.detail_busy {
+            self.save_state = SaveState::Pending;
+        }
+    }
+
+    /// The per-frame autosave tick: arms the debounce once, then saves when it
+    /// elapsed. At most one save request runs at a time.
+    pub fn poll_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !matches!(self.route, Route::Idea(_)) || self.detail.ready().is_none() {
+            return false;
+        }
+        if self.detail_busy {
+            return false;
+        }
+        if !self.detail_dirty() {
+            self.autosave_deadline = None;
+            if matches!(self.save_state, SaveState::Pending | SaveState::Failed(_)) {
+                self.save_state = SaveState::Idle;
+                return true;
+            }
+            return false;
+        }
+        // A failed save waits for the retry button or the next edit.
+        if matches!(self.save_state, SaveState::Failed(_)) {
+            return false;
+        }
+        match self.autosave_deadline {
+            None => {
+                let due = now + AUTOSAVE_DEBOUNCE_MS as f64 / 1000.0;
+                self.autosave_deadline = Some(due);
+                tx.wake_at(due);
+                false
+            }
+            Some(due) if now >= due => {
+                self.autosave_deadline = None;
+                self.save_detail();
+                true
+            }
+            Some(_) => false,
+        }
     }
 
     pub fn save_detail(&mut self) {
@@ -566,23 +823,100 @@ impl State {
         self.detail_busy = true;
         self.detail_error = None;
         self.delete_armed = false;
+        self.autosave_deadline = None;
+        self.save_state = SaveState::Saving;
+        self.save_seq = Self::next(&mut self.save_seq);
         api::save_idea(self, &id);
     }
 
     pub fn apply_idea_saved(&mut self, seq: u64, result: Result<Idea, ApiError>) -> bool {
-        if seq != self.detail_seq {
+        if seq != self.save_seq {
             return false;
         }
         self.detail_busy = false;
         match result {
             Ok(idea) => {
+                let visibility_changed = self
+                    .inbox
+                    .ready()
+                    .and_then(|ideas| ideas.iter().find(|cached| cached.id == idea.id))
+                    .is_some_and(|cached| cached.archived != idea.archived);
                 if let Load::Ready(detail) = &mut self.detail {
                     detail.idea = idea;
                 }
-                self.banner = Some("Gespeichert.".to_owned());
+                self.save_state = if self.detail_dirty() {
+                    SaveState::Pending
+                } else {
+                    SaveState::Saved
+                };
+                if visibility_changed {
+                    self.load_ideas();
+                }
+                if self.leave_after_save && !self.detail_dirty() {
+                    self.leave_detail();
+                }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.detail_error = Some(err.message()),
+            Err(err) => self.save_state = SaveState::Failed(err.message()),
+        }
+        true
+    }
+
+    /// Flips the archive flag and saves it right away.
+    pub fn toggle_archive(&mut self) {
+        if self.detail_busy {
+            return;
+        }
+        self.detail_archived = !self.detail_archived;
+        self.note_detail_edit();
+        self.save_detail();
+    }
+
+    // --- idea tags --------------------------------------------------------
+
+    /// The parsed tag input differs from the tags of the loaded idea.
+    pub fn detail_tags_dirty(&self) -> bool {
+        self.detail
+            .ready()
+            .is_some_and(|detail| split_tags(&self.detail_tags.text) != detail.idea.tags)
+    }
+
+    pub fn save_tags(&mut self) {
+        if self.detail_tags_busy {
+            return;
+        }
+        let Some(id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let tags = split_tags(&self.detail_tags.text);
+        self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        self.detail_tags_busy = true;
+        self.detail_tags_saved = false;
+        self.detail_tags_error = None;
+        self.detail_tags_submitted = tags;
+        api::save_tags(self, &id);
+    }
+
+    pub fn apply_tags_saved(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+        if seq != self.detail_tags_seq {
+            return false;
+        }
+        self.detail_tags_busy = false;
+        match result {
+            Ok(()) => {
+                let submitted = self.detail_tags_submitted.clone();
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.idea.tags = submitted.clone();
+                }
+                // The input follows the stored form unless it changed meanwhile.
+                if split_tags(&self.detail_tags.text) == submitted {
+                    self.detail_tags.replace_text(submitted.join(", "));
+                }
+                self.detail_tags_saved = true;
+                self.load_ideas();
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.detail_tags_error = Some(err.message()),
         }
         true
     }
@@ -607,8 +941,13 @@ impl State {
         self.detail_busy = false;
         match result {
             Ok(()) => {
+                self.leave_after_save = false;
+                self.save_state = SaveState::Idle;
+                self.autosave_deadline = None;
+                self.save_seq = Self::next(&mut self.save_seq);
                 self.route = Route::Inbox;
                 self.detail = Load::Idle;
+                self.detail_seq = Self::next(&mut self.detail_seq);
                 self.load_ideas();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -1292,6 +1631,9 @@ impl State {
     // --- boards -----------------------------------------------------------
 
     pub fn open_boards(&mut self) {
+        if self.selecting {
+            self.cancel_selection();
+        }
         self.route = Route::Boards;
         if matches!(self.boards, Load::Idle) {
             self.load_boards();
@@ -1320,8 +1662,13 @@ impl State {
         self.route = Route::Board(id.to_owned());
         self.board = Load::Loading;
         self.board_error = None;
+        self.board_saved = false;
         self.publication = None;
         self.publication_revoked = false;
+        // The idea picker of the board editor needs the inbox list.
+        if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
+            self.load_ideas();
+        }
         let seq = Self::next(&mut self.board_seq);
         api::load_board(self, id, seq);
     }
@@ -1331,7 +1678,10 @@ impl State {
             return false;
         }
         match result {
-            Ok(board) => self.board = Load::Ready(board),
+            Ok(board) => {
+                self.board = Load::Ready(board);
+                self.reset_board_drafts();
+            }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.board = Load::Failed(err.message()),
         }
@@ -1342,6 +1692,383 @@ impl State {
         self.route = Route::Boards;
         self.board = Load::Idle;
         self.board_seq = Self::next(&mut self.board_seq);
+        self.reset_board_drafts();
+        if matches!(self.boards, Load::Idle) {
+            self.load_boards();
+        }
+    }
+
+    /// Copies the loaded board into the editable draft.
+    pub fn reset_board_drafts(&mut self) {
+        let board = match &self.board {
+            Load::Ready(board) => board.clone(),
+            _ => Board::default(),
+        };
+        self.board_title = TextEdit::new(board.title);
+        self.board_template = if board.template.is_empty() {
+            "hero".to_owned()
+        } else {
+            board.template
+        };
+        self.board_sections = board
+            .sections
+            .iter()
+            .map(|section| SectionDraft {
+                title: TextEdit::new(section.title.clone()),
+                kind: if section.kind.is_empty() {
+                    "gallery".to_owned()
+                } else {
+                    section.kind.clone()
+                },
+                blocks: section.blocks.iter().map(BlockDraft::from_block).collect(),
+            })
+            .collect();
+        self.board_delete_armed = false;
+        self.board_saved = false;
+        if self.board_target >= self.board_sections.len() {
+            self.board_target = 0;
+        }
+    }
+
+    /// Whether the draft differs from the loaded board.
+    pub fn board_dirty(&self) -> bool {
+        let Some(board) = self.board.ready() else {
+            return false;
+        };
+        if board.title != self.board_title.text || board.template != self.board_template {
+            return true;
+        }
+        if board.sections.len() != self.board_sections.len() {
+            return true;
+        }
+        board
+            .sections
+            .iter()
+            .zip(&self.board_sections)
+            .any(|(section, draft)| {
+                section.title != draft.title.text
+                    || section.kind != draft.kind
+                    || section.blocks.len() != draft.blocks.len()
+                    || section
+                        .blocks
+                        .iter()
+                        .zip(&draft.blocks)
+                        .any(|(block, draft)| {
+                            block.kind != draft.kind
+                                || block.asset_id != draft.asset_id
+                                || block.idea_id != draft.idea_id
+                                || block.text != draft.text.text
+                                || block.pinned != draft.pinned
+                        })
+            })
+    }
+
+    /// The draft as the body of `PUT /api/boards/{id}`.
+    pub fn board_content(&self) -> BoardContent {
+        BoardContent {
+            title: self.board_title.text.trim().to_owned(),
+            template: self.board_template.clone(),
+            sections: self
+                .board_sections
+                .iter()
+                .map(|section| Section {
+                    id: String::new(),
+                    title: section.title.text.trim().to_owned(),
+                    kind: section.kind.clone(),
+                    blocks: section
+                        .blocks
+                        .iter()
+                        .map(|block| Block {
+                            kind: block.kind.clone(),
+                            asset_id: block.asset_id.clone(),
+                            idea_id: block.idea_id.clone(),
+                            text: block.text.text.clone(),
+                            pinned: block.pinned,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn save_board(&mut self) {
+        if self.board_busy || !self.board_dirty() {
+            return;
+        }
+        let Route::Board(id) = self.route.clone() else {
+            return;
+        };
+        self.board_busy = true;
+        self.board_error = None;
+        self.board_saved = false;
+        self.board_delete_armed = false;
+        let content = self.board_content();
+        api::save_board(self, &id, content);
+    }
+
+    pub fn apply_board_saved(&mut self, seq: u64, result: Result<Board, ApiError>) -> bool {
+        if seq != self.board_seq {
+            return false;
+        }
+        self.board_busy = false;
+        match result {
+            Ok(board) => {
+                self.board = Load::Ready(board);
+                self.reset_board_drafts();
+                self.board_saved = true;
+                // The list shows the old title until it is fetched again.
+                self.boards = Load::Idle;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.board_error = Some(err.message()),
+        }
+        true
+    }
+
+    pub fn delete_board(&mut self) {
+        if self.board_busy {
+            return;
+        }
+        if !self.board_delete_armed {
+            self.board_delete_armed = true;
+            return;
+        }
+        let Route::Board(id) = self.route.clone() else {
+            return;
+        };
+        self.board_delete_armed = false;
+        self.board_busy = true;
+        self.board_error = None;
+        api::delete_board(self, &id);
+    }
+
+    pub fn apply_board_deleted(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+        if seq != self.board_seq {
+            return false;
+        }
+        self.board_busy = false;
+        match result {
+            Ok(()) => {
+                self.route = Route::Boards;
+                self.board = Load::Idle;
+                self.reset_board_drafts();
+                self.load_boards();
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.board_error = Some(err.message()),
+        }
+        true
+    }
+
+    pub fn set_board_template(&mut self, template: &str) {
+        if self.board_template != template {
+            self.board_template = template.to_owned();
+            self.board_saved = false;
+        }
+    }
+
+    /// Moves one section by `delta` places; the draft keeps its text.
+    pub fn move_section(&mut self, index: usize, delta: isize) {
+        let target = index as isize + delta;
+        if index >= self.board_sections.len()
+            || target < 0
+            || target as usize >= self.board_sections.len()
+        {
+            return;
+        }
+        self.board_sections.swap(index, target as usize);
+        self.board_saved = false;
+    }
+
+    pub fn add_section(&mut self) {
+        self.board_sections.push(SectionDraft {
+            title: TextEdit::new("Neuer Bereich"),
+            kind: "gallery".to_owned(),
+            blocks: Vec::new(),
+        });
+        self.board_saved = false;
+    }
+
+    pub fn remove_section(&mut self, index: usize) {
+        if index >= self.board_sections.len() {
+            return;
+        }
+        self.board_sections.remove(index);
+        if self.board_target >= self.board_sections.len() {
+            self.board_target = self.board_sections.len().saturating_sub(1);
+        }
+        self.board_saved = false;
+    }
+
+    /// Moves one block inside its section by `delta` places.
+    pub fn move_block(&mut self, section: usize, block: usize, delta: isize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        let target = block as isize + delta;
+        if block >= section.blocks.len() || target < 0 || target as usize >= section.blocks.len() {
+            return;
+        }
+        section.blocks.swap(block, target as usize);
+        self.board_saved = false;
+    }
+
+    pub fn remove_block(&mut self, section: usize, block: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        if block < section.blocks.len() {
+            section.blocks.remove(block);
+            self.board_saved = false;
+        }
+    }
+
+    pub fn add_text_block(&mut self, section: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        section.blocks.push(BlockDraft {
+            kind: "text".to_owned(),
+            ..BlockDraft::default()
+        });
+        self.board_saved = false;
+    }
+
+    /// Adds the idea as an image block (its cover) or a text block.
+    pub fn add_idea_block(&mut self, idea_id: &str, as_image: bool) {
+        let Some(idea) = self.inbox_idea(idea_id) else {
+            return;
+        };
+        let Some(section) = self.board_sections.get_mut(self.board_target) else {
+            return;
+        };
+        if as_image && !idea.cover_asset_id.is_empty() {
+            section.blocks.push(BlockDraft {
+                kind: "image".to_owned(),
+                asset_id: idea.cover_asset_id,
+                idea_id: idea.id,
+                text: TextEdit::new(idea.title),
+                pinned: false,
+            });
+        } else {
+            let mut text = idea.title.clone();
+            if !idea.summary().is_empty() {
+                text.push('\n');
+                text.push_str(idea.summary());
+            }
+            section.blocks.push(BlockDraft {
+                kind: "text".to_owned(),
+                idea_id: idea.id,
+                text: TextEdit::new(text),
+                ..BlockDraft::default()
+            });
+        }
+        self.board_saved = false;
+    }
+
+    pub fn toggle_block_pinned(&mut self, section: usize, block: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        let Some(block) = section.blocks.get_mut(block) else {
+            return;
+        };
+        block.pinned = !block.pinned;
+        self.board_saved = false;
+    }
+
+    pub fn set_board_target(&mut self, section: usize) {
+        if section < self.board_sections.len() {
+            self.board_target = section;
+        }
+    }
+
+    fn inbox_idea(&self, id: &str) -> Option<Idea> {
+        self.inbox
+            .ready()?
+            .iter()
+            .find(|idea| idea.id == id)
+            .cloned()
+    }
+
+    // --- moodboard from a selection ---------------------------------------
+
+    pub fn start_selection(&mut self) {
+        self.selecting = true;
+        self.selected_ideas.clear();
+        self.moodboard_error = None;
+    }
+
+    pub fn cancel_selection(&mut self) {
+        self.selecting = false;
+        self.selected_ideas.clear();
+        self.moodboard_title = TextEdit::new("");
+        self.moodboard_error = None;
+    }
+
+    pub fn toggle_idea_selected(&mut self, id: &str) {
+        if !self.selected_ideas.remove(id) {
+            self.selected_ideas.insert(id.to_owned());
+        }
+    }
+
+    pub fn select_all_ideas(&mut self) {
+        if let Load::Ready(ideas) = &self.inbox {
+            self.selected_ideas = ideas.iter().map(|idea| idea.id.clone()).collect();
+        }
+    }
+
+    pub fn clear_selected_ideas(&mut self) {
+        self.selected_ideas.clear();
+    }
+
+    /// The selected ideas in inbox order.
+    pub fn selected_ideas(&self) -> Vec<Idea> {
+        match &self.inbox {
+            Load::Ready(ideas) => ideas
+                .iter()
+                .filter(|idea| self.selected_ideas.contains(&idea.id))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Creates a board from the selected ideas in one go.
+    pub fn generate_moodboard(&mut self) {
+        if self.moodboard_busy {
+            return;
+        }
+        let ideas = self.selected_ideas();
+        let Some(plan) = MoodboardPlan::from_ideas(&self.moodboard_title.text, &ideas) else {
+            return;
+        };
+        self.moodboard_seq = Self::next(&mut self.moodboard_seq);
+        self.moodboard_busy = true;
+        self.moodboard_error = None;
+        api::create_moodboard(self, plan);
+    }
+
+    pub fn apply_moodboard(&mut self, seq: u64, result: Result<Board, ApiError>) -> bool {
+        if seq != self.moodboard_seq {
+            return false;
+        }
+        self.moodboard_busy = false;
+        match result {
+            Ok(board) => {
+                self.selecting = false;
+                self.selected_ideas.clear();
+                self.moodboard_title = TextEdit::new("");
+                self.board_seq = Self::next(&mut self.board_seq);
+                self.route = Route::Board(board.id.clone());
+                self.board = Load::Ready(board);
+                self.reset_board_drafts();
+                self.boards = Load::Idle;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.moodboard_error = Some(err.message()),
+        }
+        true
     }
 
     pub fn create_board(&mut self) {
@@ -1365,7 +2092,12 @@ impl State {
             Ok(board) => {
                 let id = board.id.clone();
                 self.board = Load::Ready(board);
+                self.reset_board_drafts();
                 self.route = Route::Board(id);
+                self.boards = Load::Idle;
+                if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
+                    self.load_ideas();
+                }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.board_error = Some(err.message()),
