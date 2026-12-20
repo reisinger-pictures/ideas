@@ -13,10 +13,12 @@ use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
     AIResult, Asset, AssetComment, Block, Board, Grant, Idea, IdeaDetail, LinkCandidate,
     LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section, Session, Source,
-    User,
+    User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
-use crate::state::{AiPhase, DictationPhase, DictationTarget, LinkPhase, SaveState, State};
+use crate::state::{
+    AiPhase, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState, State,
+};
 use crate::views::{date_only, short_account, view};
 
 const SIZE: (f32, f32) = (390.0, 760.0);
@@ -213,6 +215,47 @@ fn capture_keeps_the_draft_until_the_answer_arrives() {
     ));
     assert!(rt.state.draft_title.text.is_empty());
     assert!(rt.state.capture_client_id.is_none());
+}
+
+#[test]
+fn a_saved_capture_confirms_and_briefly_highlights_the_card() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_9", "Neu")]);
+    state.draft_title = TextEdit::new("Neu");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "capture-save");
+    let seq = rt.state.capture_seq;
+    assert!(rt.state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert_eq!(
+        rt.state.capture_notice.as_deref(),
+        Some("Idee festgehalten.")
+    );
+    assert_eq!(rt.state.highlighted_idea.as_deref(), Some("idea_9"));
+
+    // The reloaded list brings the card back; the notice sits in the form.
+    let seq = rt.state.inbox_seq;
+    assert!(rt.state.apply_ideas(seq, Ok(vec![idea("idea_9", "Neu")])));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("capture-notice").is_some());
+    assert!(rt.find("idea-card-idea_9").is_some());
+
+    // The highlight ends with its deadline, not with a user action.
+    let mut tx = Tx::default();
+    assert!(!rt.state.poll_feedback(1.0, &mut tx));
+    assert!(
+        rt.state
+            .poll_feedback(1.0 + HIGHLIGHT_SECONDS + 0.1, &mut tx)
+    );
+    assert!(rt.state.highlighted_idea.is_none());
+    assert!(rt.state.capture_notice.is_none());
 }
 
 #[test]
@@ -514,6 +557,9 @@ fn tags_are_edited_and_saved_from_the_detail() {
         vec!["meer".to_owned(), "strand".to_owned()]
     );
     assert_eq!(rt.state.detail_tags.text, "meer, strand");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tags-saved").is_some());
 }
 
 #[test]
@@ -560,6 +606,93 @@ fn inbox_tag_chips_filter_by_tag() {
     press(&mut rt, "filter-favorite");
     assert!(rt.state.filter.favorite);
     assert!(rt.state.filter.is_active());
+}
+
+#[test]
+fn card_tags_filter_and_the_favorite_toggles_in_place() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![Idea {
+        tags: vec!["meer".to_owned()],
+        ..idea("idea_1", "Erster")
+    }]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("idea-card-idea_1").is_some());
+
+    // The star on the card flips right away and the answer confirms it.
+    press(&mut rt, "idea-favorite-idea_1");
+    assert_eq!(rt.state.favorite_busy.as_deref(), Some("idea_1"));
+    assert!(rt.state.inbox.ready().expect("inbox")[0].favorite);
+    let seq = rt.state.favorite_seq;
+    let mut saved = rt.state.inbox.ready().expect("inbox")[0].clone();
+    saved.favorite = true;
+    assert!(rt.state.apply_idea_favorite(seq, Ok(saved)));
+    assert!(rt.state.favorite_busy.is_none());
+    assert!(rt.state.favorite_error.is_none());
+
+    // A failed answer puts the optimistic flip back and says why.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "idea-favorite-idea_1");
+    assert!(!rt.state.inbox.ready().expect("inbox")[0].favorite);
+    let seq = rt.state.favorite_seq;
+    assert!(rt.state.apply_idea_favorite(seq, Err(ApiError::Network)));
+    assert!(rt.state.inbox.ready().expect("inbox")[0].favorite);
+    assert!(rt.state.favorite_error.is_some());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("favorite-error").is_some());
+
+    // A tag on the card is a filter, not a trip into the detail.
+    rt.state.favorite_error = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "idea-tag-idea_1-meer");
+    assert_eq!(rt.state.filter.tag.as_deref(), Some("meer"));
+    assert!(rt.state.inbox.is_loading());
+    assert_eq!(rt.state.route, Route::Inbox);
+}
+
+#[test]
+fn recently_used_tags_are_offered_and_added_in_the_editor() {
+    let mut state = detail_state();
+    state.inbox = Load::Ready(vec![Idea {
+        tags: vec!["meer".to_owned(), "strand".to_owned()],
+        ..idea("idea_2", "Andere")
+    }]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("recent-tag-meer").is_some());
+
+    press(&mut rt, "recent-tag-meer");
+    assert_eq!(
+        split_tags(&rt.state.detail_tags.text),
+        vec!["meer".to_owned()]
+    );
+    assert!(rt.state.detail_tags_dirty());
+}
+
+#[test]
+fn discover_opens_an_older_idea() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![
+        idea("idea_new", "Neueste"),
+        idea("idea_old", "Älter"),
+        idea("idea_older", "Am ältesten"),
+    ]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "discover");
+    let Route::Idea(id) = &rt.state.route else {
+        panic!("the discovered idea opens as detail");
+    };
+    assert_ne!(
+        id.as_str(),
+        "idea_new",
+        "the newest idea is not a discovery"
+    );
+    assert!(matches!(id.as_str(), "idea_old" | "idea_older"));
 }
 
 #[test]

@@ -20,9 +20,12 @@ fn setup(state: &mut State, waker: Waker) {
     state.images = Some(ImageCache::new(waker));
 }
 
-/// Per-frame hook: arms and fires the autosave debounce of the detail editor.
+/// Per-frame hook: arms and fires the autosave debounce of the detail editor
+/// and clears the short-lived feedback (saved-card highlight, copy note).
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
-    state.poll_autosave(now, tx)
+    let autosave = state.poll_autosave(now, tx);
+    let feedback = state.poll_feedback(now, tx);
+    autosave || feedback
 }
 
 /// Entrypoint of the browser build.
