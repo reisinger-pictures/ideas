@@ -450,7 +450,7 @@ func Handler(f *Fetcher, st *store.Store, im *media.Importer) jobs.Handler {
 				Yellow:       mres.Yellow,
 				CreatedAt:    store.Now(),
 			}
-			if err := st.CreateAsset(ctx, a); err != nil {
+			if _, _, err := st.CreateAsset(ctx, a); err != nil {
 				return err
 			}
 		}

@@ -35,19 +35,57 @@ func scanAsset(row scanner) (Asset, error) {
 	return a, err
 }
 
-func (s *Store) CreateAsset(ctx context.Context, a Asset) error {
-	_, err := s.DB.ExecContext(ctx, `
+// CreateAsset stores an asset and its idea link in one transaction. The
+// unique (owner_id, idea_id, sha256) index makes a retried upload idempotent:
+// an identical upload returns the existing row with created=false. Red and
+// yellow marks are only ever raised, so a later marked copy of the same image
+// cannot lose its block.
+func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, bool, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Asset{}, false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO assets (`+assetCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (owner_id, idea_id, sha256) DO NOTHING`,
 		a.ID, a.OwnerID, a.IdeaID, a.Kind, a.OriginalName, a.StoredName, a.Mime, a.Bytes,
 		a.Width, a.Height, a.Sha256, a.Red, a.Yellow, a.CreatedAt)
 	if err != nil {
-		return err
+		return Asset{}, false, err
 	}
-	_, err = s.DB.ExecContext(ctx, `
-		INSERT INTO idea_assets (idea_id, asset_id, created_at)
-		SELECT idea_id, id, ? FROM assets WHERE id = ?`, Now(), a.ID)
-	return err
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Asset{}, false, err
+	}
+	created := affected > 0
+	stored := a
+	if !created {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE assets SET red = MAX(red, ?), yellow = MAX(yellow, ?)
+			WHERE owner_id = ? AND idea_id = ? AND sha256 = ?`,
+			a.Red, a.Yellow, a.OwnerID, a.IdeaID, a.Sha256); err != nil {
+			return Asset{}, false, err
+		}
+		stored, err = scanAsset(tx.QueryRowContext(ctx, `
+			SELECT `+assetCols+` FROM assets
+			WHERE owner_id = ? AND idea_id = ? AND sha256 = ?`,
+			a.OwnerID, a.IdeaID, a.Sha256))
+		if err != nil {
+			return Asset{}, false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO idea_assets (idea_id, asset_id, created_at) VALUES (?, ?, ?)
+		ON CONFLICT (idea_id, asset_id) DO NOTHING`, stored.IdeaID, stored.ID, Now()); err != nil {
+		return Asset{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Asset{}, false, err
+	}
+	return stored, created, nil
 }
 
 func (s *Store) Assets(ctx context.Context, ownerID, ideaID string) ([]Asset, error) {

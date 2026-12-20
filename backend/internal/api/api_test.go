@@ -305,6 +305,65 @@ func TestTranscribeAssetDisabled(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestUploadSameAssetIsIdempotent(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Doppelt")["id"].(string)
+	data := testJPEG(t)
+
+	first := a.upload(alice, ideaID, "strand.jpg", data)
+	if first.StatusCode != http.StatusCreated {
+		t.Fatalf("first upload = %d", first.StatusCode)
+	}
+	firstID := decode(t, first)["asset"].(map[string]any)["id"].(string)
+
+	second := a.upload(alice, ideaID, "strand.jpg", data)
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("repeated upload = %d, want 200", second.StatusCode)
+	}
+	secondID := decode(t, second)["asset"].(map[string]any)["id"].(string)
+	if secondID != firstID {
+		t.Fatalf("repeated upload created a second asset: %s != %s", secondID, firstID)
+	}
+
+	detail := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	if assets := detail["assets"].([]any); len(assets) != 1 {
+		t.Fatalf("idea lists %d assets after a repeated upload", len(assets))
+	}
+}
+
+func TestPrivateDataDirNotServedAndPreviewRequiresSession(t *testing.T) {
+	a := newTestApp(t)
+	// An original next to the database: the web server must never reach it.
+	secret := "ORIGINAL-SECRET"
+	origDir := filepath.Join(a.store.DataDir, "media", "orig")
+	if err := os.MkdirAll(origDir, 0o700); err != nil {
+		t.Fatalf("media dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(origDir, "geheim.jpg"), []byte(secret), 0o600); err != nil {
+		t.Fatalf("write original: %v", err)
+	}
+
+	c := a.newClient()
+	for _, path := range []string{"/media/orig/geheim.jpg", "/ideas.db", "/secret.key"} {
+		resp := a.do(c, http.MethodGet, path, nil, nil, "")
+		page := body(t, resp)
+		if strings.Contains(page, secret) || strings.HasPrefix(page, "SQLite format 3") {
+			t.Fatalf("%s served a file from the data directory", path)
+		}
+		if page != "<html>SPA-INDEX</html>" {
+			t.Fatalf("%s = %q, want the SPA fallback", path, page)
+		}
+	}
+
+	// The cleaned preview endpoint is behind the session guard.
+	resp := a.do(c, http.MethodGet, "/api/assets/asset_x/preview", nil, nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous preview = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
 func TestCSRFRequiredForMutations(t *testing.T) {
 	a := newTestApp(t)
 	u := a.login("csrf@example.test")

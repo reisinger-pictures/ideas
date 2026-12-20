@@ -42,6 +42,11 @@ Code und Tests englisch.
   App-Shell im Cache, Build-ID für Updates), Offline-Seite und generierten Icons.
 - `compose.yaml` mit App- und Testprofil, Healthcheck (`/healthz`), persistentem Volume,
   mehrstufigem Dockerfile und `.env.example`.
+- Backup und Restore des Daten-Volumes: konsistente Sicherung von Datenbank und Medien,
+  Wiederherstellung in ein leeres Volume mit `PRAGMA integrity_check`
+  (`TestBackupRestoreIntoEmptyDirectory`, Ablauf in [docs/betrieb.md](docs/betrieb.md)).
+- Atomare, idempotente Asset-Ablage: ein wiederholter Upload trifft dasselbe Asset statt einer
+  zweiten Zeile, und ein abgebrochener Upload hinterlässt keine halben Datensätze.
 - Playwright-Suite unter `tests/e2e` (Anmeldung, Erfassung, Isolation, Teilen, Datenschutz, PDF,
   No-GPU-Pfad).
 
@@ -51,8 +56,8 @@ Code und Tests englisch.
   Synchronisation beim nächsten Öffnen.
 - Diktat-Bedienung mit lokaler Transkription und KI-Bedienung im Frontend.
 - Automatische Moodboards mit den drei Vorlagen.
-- Ende-zu-Ende-Tests in CI, Messungen zu Speicher und Laufzeit, Backup/Restore und die
-  vollständige Betriebsdokumentation.
+- Ende-zu-Ende-Tests in CI, Messungen zu Speicher und Laufzeit und die vollständige
+  Betriebsdokumentation.
 
 ### Changed
 
@@ -86,4 +91,4 @@ Code und Tests englisch.
   `Referrer-Policy: no-referrer`) werden über `Sec-Fetch-Site` statt über den fehlenden Origin
   geprüft.
 - Tests und Dokumentation verwenden ausschließlich synthetische Daten.
-- Noch geplant: Backup/Restore (I17) und die abschließende Datenschutz-Regression in I16.
+- Noch geplant: die abschließende Datenschutz-Regression in I16.

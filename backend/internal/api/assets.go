@@ -69,14 +69,24 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 		Yellow:       res.Yellow,
 		CreatedAt:    store.Now(),
 	}
-	if err := s.store.CreateAsset(r.Context(), a); err != nil {
+	stored, created, err := s.store.CreateAsset(r.Context(), a)
+	if err != nil {
 		if refs, refErr := s.store.AssetRefs(r.Context(), a.StoredName); refErr == nil && refs == 0 {
 			s.media.Remove(a.StoredName)
 		}
 		s.internal(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"asset": a})
+	if !created {
+		// The identical upload already exists. Drop the freshly written file
+		// only if no asset row references it (it may be an older stored name).
+		if refs, refErr := s.store.AssetRefs(r.Context(), a.StoredName); refErr == nil && refs == 0 {
+			s.media.Remove(a.StoredName)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"asset": stored})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"asset": stored})
 }
 
 // transcribeAsset enqueues the local speech-to-text job for one audio asset.
