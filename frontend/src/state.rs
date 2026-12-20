@@ -12,9 +12,9 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, Asset, AssetComment, Block, Board, BoardContent, Grant, Idea, IdeaDetail, IdeaFilter,
-    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route, Section,
-    Session, Source, User, split_tags, status_label,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant, Idea,
+    IdeaDetail, IdeaFilter, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare,
+    Published, Route, Section, Session, Source, User, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -401,6 +401,9 @@ pub struct State {
     pub publication_revoked: bool,
     /// The share settings are expanded; a published board leads with its guest view.
     pub publication_more_open: bool,
+    /// The active share links of the open board, as metadata only.
+    pub publications: Load<Vec<ActivePublication>>,
+    pub publications_seq: u64,
     /// The guest link was just copied: the button confirms it in place.
     pub link_copied: bool,
     /// The account the queued shares and the draft below belong to.
@@ -536,6 +539,8 @@ impl Default for State {
             publication: None,
             publication_revoked: false,
             publication_more_open: false,
+            publications: Load::Idle,
+            publications_seq: 0,
             link_copied: false,
             share_account: None,
             pending_shares: Vec::new(),
@@ -2602,6 +2607,43 @@ impl State {
         true
     }
 
+    /// Loads the active share links of the open board.
+    pub fn load_publications(&mut self) {
+        let Route::Board(id) = self.route.clone() else {
+            return;
+        };
+        self.publications = Load::Loading;
+        self.publications_seq = Self::next(&mut self.publications_seq);
+        let seq = self.publications_seq;
+        api::load_publications(self, &id, seq);
+    }
+
+    pub fn apply_publications(
+        &mut self,
+        seq: u64,
+        result: Result<Vec<ActivePublication>, ApiError>,
+    ) -> bool {
+        if seq != self.publications_seq {
+            return false;
+        }
+        match result {
+            Ok(publications) => self.publications = Load::Ready(publications),
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.publications = Load::Failed(err.message()),
+        }
+        true
+    }
+
+    /// Revokes one listed share link and refreshes the list afterwards.
+    pub fn revoke_publication_by_id(&mut self, id: &str) {
+        if self.board_busy {
+            return;
+        }
+        self.board_busy = true;
+        self.board_error = None;
+        api::revoke_publication(self, id);
+    }
+
     pub fn open_board(&mut self, id: &str) {
         self.route = Route::Board(id.to_owned());
         self.board = Load::Loading;
@@ -2611,6 +2653,7 @@ impl State {
         self.publication_more_open = false;
         self.link_copied = false;
         self.publication_revoked = false;
+        self.load_publications();
         // The idea picker of the board editor needs the inbox list.
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -3141,6 +3184,7 @@ impl State {
                 self.publication = None;
                 self.link_copied = false;
                 self.publication_revoked = true;
+                self.load_publications();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.board_error = Some(err.message()),

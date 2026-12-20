@@ -11,9 +11,9 @@ use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, RecordedAudio};
 use crate::models::{
-    AIResult, Asset, AssetComment, Block, Board, Grant, Idea, IdeaDetail, LinkCandidate,
-    LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section, Session, Source,
-    User, split_tags,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, Idea, IdeaDetail,
+    LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section,
+    Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -936,6 +936,26 @@ fn share_banner_offers_take_or_discard() {
     assert!(rt.state.pending_shares.is_empty());
     rt.frame(1.0 / 60.0);
     assert!(rt.find("share-banner").is_none());
+}
+
+#[test]
+fn active_publications_are_listed_and_revocable() {
+    let mut state = ready_state();
+    state.publications_seq = 3;
+    let publication = ActivePublication {
+        id: "pub_1".to_owned(),
+        expires_at: "2027-01-01T00:00:00Z".to_owned(),
+        has_password: true,
+        ..ActivePublication::default()
+    };
+    assert!(state.apply_publications(3, Ok(vec![publication])));
+    assert!(matches!(&state.publications, Load::Ready(pubs) if pubs.len() == 1));
+    // A stale answer does not overwrite the current list.
+    assert!(!state.apply_publications(2, Ok(vec![])));
+    assert!(matches!(&state.publications, Load::Ready(pubs) if pubs.len() == 1));
+
+    state.revoke_publication_by_id("pub_1");
+    assert!(state.board_busy);
 }
 
 #[test]

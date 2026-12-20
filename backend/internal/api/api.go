@@ -109,6 +109,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/boards/{id}/publication-preview", s.require(s.previewBoard))
 	mux.HandleFunc("GET /api/boards/{id}/publication-preview.pdf", s.require(s.previewBoardPDF))
 	mux.HandleFunc("POST /api/boards/{id}/publications", s.require(s.publishBoard))
+	mux.HandleFunc("GET /api/boards/{id}/publications", s.require(s.listPublications))
 	mux.HandleFunc("POST /api/publications/{id}/revoke", s.require(s.revokePublication))
 	mux.HandleFunc("GET /api/publications/{id}/pdf", s.require(s.publicationPDF))
 
