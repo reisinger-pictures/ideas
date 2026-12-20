@@ -253,7 +253,8 @@ impl AiVariants {
 }
 
 /// German text for a server without an AI adapter.
-pub const AI_NOT_CONFIGURED: &str = "KI ist nicht eingerichtet. Hans oder ein OpenAI-kompatibler Adapter braucht IDEAS_AI_BASE_URL und IDEAS_AI_MODEL.";
+pub const AI_NOT_CONFIGURED: &str = "KI-Vorschläge sind derzeit nicht eingerichtet.";
+pub const AI_SETUP_HINT: &str = "Zum Einrichten: Hans oder ein OpenAI-kompatibler Adapter mit IDEAS_AI_BASE_URL und IDEAS_AI_MODEL.";
 
 /// Everything one running app instance holds.
 pub struct State {

@@ -17,7 +17,7 @@ use crate::models::{
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{AiPhase, DictationPhase, DictationTarget, LinkPhase, SaveState, State};
-use crate::views::view;
+use crate::views::{date_only, short_account, view};
 
 const SIZE: (f32, f32) = (390.0, 760.0);
 
@@ -1861,4 +1861,30 @@ fn ai_compare_view_lists_the_variants() {
     assert_eq!(rt.state.ai.selected, Some(1));
     press(&mut rt, "ai-apply");
     assert!(rt.state.ai.undo.is_some());
+}
+
+#[test]
+fn empty_inbox_hides_filters_but_keeps_the_archive_way_back() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(Vec::new());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("filter-archived").is_some());
+    assert!(rt.find("filter-all").is_none());
+    assert!(rt.find("select-mode").is_none());
+    assert!(rt.find("empty").is_some());
+}
+
+#[test]
+fn short_account_truncates_only_long_addresses() {
+    assert_eq!(short_account("kurz@example.test"), "kurz@example.test");
+    let long = short_account("sehr-langer-name@example.test");
+    assert_eq!(long.chars().count(), 26);
+    assert!(long.ends_with('…'));
+}
+
+#[test]
+fn date_only_strips_the_time() {
+    assert_eq!(date_only("2026-12-20T12:42:15Z"), "2026-12-20");
+    assert_eq!(date_only(""), "");
 }

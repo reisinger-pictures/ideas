@@ -20,6 +20,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     let mut page = col()
         .w_full()
+        .max_w(1100.0)
         .h_full()
         .gap(10.0)
         .pt(16.0 + top)
@@ -59,7 +60,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             body.child(route)
         }
     };
-    page.child(content)
+    // Reading width is capped and centred: on a wide desktop the content stays
+    // a column instead of stretching across the whole screen.
+    row()
+        .w_full()
+        .h_full()
+        .center()
+        .fill(t.bg)
+        .child(page.child(content))
 }
 
 fn header(state: &State, t: Theme) -> El {
@@ -71,8 +79,8 @@ fn header(state: &State, t: Theme) -> El {
             el().key("back")
                 .role("button")
                 .label("Zurück")
-                .px(8.0)
-                .py(6.0)
+                .px(10.0)
+                .py(8.0)
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|s: &mut State| match &s.route {
@@ -95,8 +103,8 @@ fn header(state: &State, t: Theme) -> El {
             el().key("open-boards")
                 .role("button")
                 .label("Moodboards öffnen")
-                .px(8.0)
-                .py(6.0)
+                .px(10.0)
+                .py(8.0)
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|s: &mut State| s.open_boards())
@@ -105,17 +113,20 @@ fn header(state: &State, t: Theme) -> El {
     }
     if let Some(user) = state.user() {
         bar = bar.child(
-            text(user.account().to_owned())
+            text(short_account(user.account()))
                 .font(type_::LABEL)
                 .color(t.text_secondary)
-                .wrap(),
+                // The visual line is shortened; assistive tech still gets the
+                // full address.
+                .label(user.account().to_owned())
+                .shrink(),
         );
         bar = bar.child(
             el().key("logout")
                 .role("button")
                 .label("Abmelden")
-                .px(8.0)
-                .py(6.0)
+                .px(10.0)
+                .py(8.0)
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|_s: &mut State, tx: &mut Tx| {
@@ -127,6 +138,17 @@ fn header(state: &State, t: Theme) -> El {
     bar
 }
 
+/// Keeps a long account address from pushing the header past the screen edge.
+pub(crate) fn short_account(account: &str) -> String {
+    const MAX: usize = 26;
+    if account.chars().count() <= MAX {
+        return account.to_owned();
+    }
+    let mut out: String = account.chars().take(MAX - 1).collect();
+    out.push('…');
+    out
+}
+
 fn notice(key: &str, message: &str, fill: rune::Color, ink: rune::Color) -> El {
     el().key(key)
         .w_full()
@@ -136,7 +158,7 @@ fn notice(key: &str, message: &str, fill: rune::Color, ink: rune::Color) -> El {
         .child(text(message.to_owned()).font(type_::LABEL).color(ink))
 }
 
-fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, dark: bool) -> El {
+fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, _dark: bool) -> El {
     let mut card = col()
         .key(key)
         .w_full()
@@ -146,11 +168,7 @@ fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, dark: b
         .center()
         .radius(16.0)
         .fill(t.control_track)
-        .child(
-            text(title.to_owned())
-                .font(type_::TITLE)
-                .color(tok::accent(0, dark)),
-        );
+        .child(text(title.to_owned()).font(type_::TITLE).color(t.text));
     if let Some(detail) = detail {
         card = card.child(
             text(detail.to_owned())
@@ -205,8 +223,8 @@ fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: 
         .role("button")
         .label(label)
         .disabled(!enabled)
-        .px(12.0)
-        .py(8.0)
+        .px(14.0)
+        .py(10.0)
         .radius(10.0)
         .fill(fill)
         .child(text(label.to_owned()).font(type_::LABEL).color(ink))
@@ -216,8 +234,9 @@ fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
     el().key(key)
         .role("button")
         .label(label)
-        .px(10.0)
-        .py(5.0)
+        .checked(active)
+        .px(12.0)
+        .py(7.0)
         .radius(8.0)
         .fill(if active {
             tok::accent(0, dark)
@@ -246,11 +265,49 @@ fn field(
         .color(t.text)
         .padding(12.0)
         .radius(10.0)
-        .fill(t.card);
+        // A white input on a white card is invisible: the input surface uses
+        // the page background and a visible outline so it still reads as a
+        // field once the placeholder is gone.
+        .fill(t.bg)
+        .border(1.0, t.text_secondary);
     if single_line {
         input = input.single_line();
     }
     input
+}
+
+/// A visible caption above an input. Rune's placeholder vanishes as soon as
+/// something is typed, so fields that matter carry a permanent label.
+fn caption(label: &str, t: Theme) -> El {
+    text(label.to_owned())
+        .font(type_::LABEL)
+        .color(t.text_secondary)
+}
+
+/// A destructive control: same shape as an action, but in the warning colour
+/// and never the primary action.
+fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .disabled(!enabled)
+        .px(14.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(if enabled { t.card } else { t.control_off })
+        .border(
+            1.0,
+            if enabled {
+                tok::accent(2, dark)
+            } else {
+                t.control_off
+            },
+        )
+        .child(text(label.to_owned()).font(type_::LABEL).color(if enabled {
+            t.text
+        } else {
+            t.text_secondary
+        }))
 }
 
 // --- session ---------------------------------------------------------------
@@ -268,7 +325,7 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
         .child(
             text("Willkommen bei Ideas")
                 .font(type_::TITLE)
-                .color(tok::accent(0, dark)),
+                .color(t.text),
         )
         .child(
             text("Melde dich an, um deine Fotoideen zu sehen und neue festzuhalten.")
@@ -316,25 +373,37 @@ fn login_failed(message: &str, t: Theme, dark: bool) -> El {
 // --- inbox -----------------------------------------------------------------
 
 fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
-    col()
+    let empty = matches!(&state.inbox, Load::Ready(ideas) if ideas.is_empty());
+    let mut page = col()
         .w_full()
         .grow(1.0)
         .shrink()
         .gap(10.0)
-        .child(capture_card(state, t, dark))
-        .child(filter_bar(state, t, dark))
-        .child(selection_bar(state, t, dark))
-        .child(
-            col()
-                .key("ideas")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(12.0)
-                .child(idea_list(state, cx, t, dark)),
-        )
+        .child(capture_card(state, t, dark));
+    // An empty inbox has nothing to filter or select: showing these controls
+    // would only compete with capturing the first idea. An active filter stays
+    // visible so it can be reset.
+    if !empty || state.filter.is_active() {
+        page = page.child(filter_bar(state, t, dark));
+    } else {
+        // Archived ideas do not appear in the default list: keep the way back
+        // even when the visible inbox is empty.
+        page = page.child(archive_filters(state, t, dark));
+    }
+    if !empty || state.selecting {
+        page = page.child(selection_bar(state, t, dark));
+    }
+    page.child(
+        col()
+            .key("ideas")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(idea_list(state, cx, t, dark)),
+    )
 }
 
 fn capture_card(state: &State, t: Theme, dark: bool) -> El {
@@ -487,8 +556,41 @@ fn draft_offer(state: &State, t: Theme, dark: bool) -> El {
     )
 }
 
+/// Archive and favourite toggles. Kept separate so an empty inbox can offer
+/// them without the full filter bar.
+fn archive_filters(state: &State, t: Theme, dark: bool) -> El {
+    let mut row = row().w_full().gap(6.0).flex_wrap();
+    row = row.child(
+        chip(
+            "filter-archived",
+            "Archiviert",
+            state.filter.archived,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.toggle_archived_filter()),
+    );
+    row = row.child(
+        chip(
+            "filter-favorite",
+            "★ Favoriten",
+            state.filter.favorite,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.toggle_favorite_filter()),
+    );
+    if state.filter.is_active() {
+        row = row.child(
+            chip("filter-reset", "Zurücksetzen", false, t, dark)
+                .on_press(|s: &mut State| s.reset_filters()),
+        );
+    }
+    row
+}
+
 fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
-    let mut chips = row().w_full().gap(6.0).scroll(ScrollSpec::default());
+    let mut chips = row().w_full().gap(6.0).flex_wrap();
     for (value, label) in STATUS_FILTERS {
         let active = if value.is_empty() {
             state.filter.status.is_none()
@@ -506,33 +608,7 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(move |s: &mut State| s.set_status_filter(status.clone())),
         );
     }
-    let mut archive_row = row().w_full().gap(6.0).scroll(ScrollSpec::default());
-    archive_row = archive_row.child(
-        chip(
-            "filter-archived",
-            "Archiviert",
-            state.filter.archived,
-            t,
-            dark,
-        )
-        .on_press(|s: &mut State| s.toggle_archived_filter()),
-    );
-    archive_row = archive_row.child(
-        chip(
-            "filter-favorite",
-            "★ Favoriten",
-            state.filter.favorite,
-            t,
-            dark,
-        )
-        .on_press(|s: &mut State| s.toggle_favorite_filter()),
-    );
-    if state.filter.is_active() {
-        archive_row = archive_row.child(
-            chip("filter-reset", "Zurücksetzen", false, t, dark)
-                .on_press(|s: &mut State| s.reset_filters()),
-        );
-    }
+    let archive_row = archive_filters(state, t, dark);
 
     let tags = state.inbox_tags();
     let has_tags = !tags.is_empty();
@@ -566,6 +642,9 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         true,
         t,
     )
+    // The filter bar sits on the page background, so the input needs the card
+    // surface to stay visible as a field.
+    .fill(t.card)
     .on_edit(|s: &mut State| &mut s.search)
     .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_search());
     let search_row = row().w_full().gap(8.0).child(search.grow(1.0)).child(
@@ -584,8 +663,15 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
     if !state.selecting {
         let ready = matches!(state.inbox, Load::Ready(_));
         return row().w_full().gap(8.0).center_y().child(
-            action("select-mode", "Ideen auswählen", ready, false, t, dark)
-                .on_press(|s: &mut State| s.start_selection()),
+            action(
+                "select-mode",
+                "Moodboard zusammenstellen",
+                ready,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.start_selection()),
         );
     }
     let count = match &state.inbox {
@@ -637,9 +723,9 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
                     action(
                         "moodboard-create",
                         if state.moodboard_busy {
-                            "Erzeugt …"
+                            "Erstellt …"
                         } else {
-                            "Moodboard erzeugen"
+                            "Moodboard erstellen"
                         },
                         selected > 0 && !state.moodboard_busy,
                         true,
@@ -688,8 +774,8 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
         ),
         Load::Ready(ideas) if ideas.is_empty() => centered_card(
             "empty",
-            "Noch keine Ideen",
-            Some("Halte den nächsten Gedanken oben fest."),
+            "Was möchtest du einmal fotografieren?",
+            Some("Ein Licht, ein Ort, eine Stimmung – ein paar Worte reichen."),
             t,
             dark,
         ),
@@ -711,7 +797,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     let mut content = col().gap(4.0).grow(1.0).shrink();
     let mut title_row = row().gap(6.0).center_y().child(
         text(idea.title.clone())
-            .font(type_::BODY)
+            .font(type_::TITLE)
             .color(t.text)
             .grow(1.0)
             .shrink(),
@@ -747,7 +833,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     tags = tags.child(
         text(status_label(&idea.status).to_owned())
             .font(type_::LABEL)
-            .color(tok::accent(0, dark))
+            .color(t.text)
             .px(8.0)
             .py(3.0)
             .radius(8.0)
@@ -802,6 +888,11 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
         card_body = card_body.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
     }
     card_body = card_body.child(content);
+    if !selecting {
+        // The card opens the detail view; the chevron makes that affordance
+        // visible.
+        card_body = card_body.child(text("›").font(type_::TITLE).color(t.text_secondary));
+    }
 
     row()
         .key(format!("idea-{id}"))
@@ -903,30 +994,34 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         .radius(14.0)
         .fill(t.card)
         .child(
-            field(
-                &state.detail_title,
-                "detail-title",
-                "Titel",
-                "Titel der Idee",
-                true,
-                t,
-            )
-            .on_edit(|s: &mut State| &mut s.detail_title)
-            .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
+            col().w_full().gap(2.0).child(caption("Titel", t)).child(
+                field(
+                    &state.detail_title,
+                    "detail-title",
+                    "Titel",
+                    "Titel der Idee",
+                    true,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.detail_title)
+                .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
+            ),
         )
         .child(
-            field(
-                &state.detail_body,
-                "detail-body",
-                "Notiz",
-                "Beschreibung",
-                false,
-                t,
-            )
-            .min_h(110.0)
-            .max_h(260.0)
-            .on_edit(|s: &mut State| &mut s.detail_body)
-            .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
+            col().w_full().gap(2.0).child(caption("Notiz", t)).child(
+                field(
+                    &state.detail_body,
+                    "detail-body",
+                    "Notiz",
+                    "Beschreibung",
+                    false,
+                    t,
+                )
+                .min_h(110.0)
+                .max_h(260.0)
+                .on_edit(|s: &mut State| &mut s.detail_body)
+                .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
+            ),
         );
 
     let mut status_row = row().w_full().gap(6.0).flex_wrap();
@@ -997,21 +1092,6 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             )
             .child(
                 action(
-                    "detail-delete",
-                    if state.delete_armed {
-                        "Wirklich löschen?"
-                    } else {
-                        "Löschen"
-                    },
-                    !state.detail_busy,
-                    false,
-                    t,
-                    dark,
-                )
-                .on_press(|s: &mut State| s.delete_detail()),
-            )
-            .child(
-                action(
                     "create-board",
                     "Moodboard",
                     !state.board_busy,
@@ -1028,7 +1108,30 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .color(t.text_secondary),
         );
     }
-    card = card.child(actions).child(save_indicator(state, t, dark));
+    card = card.child(actions);
+    if owner {
+        // Deleting an idea is destructive: it sits in its own row, in the
+        // warning colour, away from the ordinary actions.
+        card = card.child(
+            row().w_full().gap(8.0).child(
+                danger_action(
+                    "detail-delete",
+                    if state.delete_armed {
+                        "Wirklich löschen?"
+                    } else {
+                        "Löschen"
+                    },
+                    !state.detail_busy,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.delete_detail()),
+            ),
+        );
+    }
+    if owner {
+        card = card.child(save_indicator(state, t, dark));
+    }
     if let Some(error) = &state.detail_error {
         card = card.child(
             text(error.clone())
@@ -1154,8 +1257,14 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
         .gap(8.0)
         .center_y();
     let (label, color) = match &state.save_state {
-        SaveState::Idle => return line,
-        SaveState::Pending => ("Ungespeicherte Änderungen", t.text_secondary),
+        SaveState::Idle => (
+            "Titel, Notiz und Status werden automatisch gespeichert.",
+            t.text_secondary,
+        ),
+        SaveState::Pending => (
+            "Ungespeicherte Änderungen – werden automatisch gespeichert …",
+            t.text_secondary,
+        ),
         SaveState::Saving => ("Speichert …", t.text_secondary),
         SaveState::Saved => ("Gespeichert.", t.text_secondary),
         SaveState::Failed(_) => ("Speichern fehlgeschlagen.", tok::accent(2, dark)),
@@ -1752,10 +1861,20 @@ fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bo
                 .radius(8.0)
                 .fill(t.control_track)
                 .child(
-                    text(crate::state::AI_NOT_CONFIGURED.to_owned())
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .wrap(),
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text(crate::state::AI_NOT_CONFIGURED.to_owned())
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .wrap(),
+                        )
+                        .child(
+                            text(crate::state::AI_SETUP_HINT.to_owned())
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        ),
                 ),
         );
     }
@@ -1999,7 +2118,11 @@ fn asset_card(
         .font(type_::BODY)
         .color(t.text),
     );
-    let mut meta = format!("{} · {}", asset.kind, asset.size_label());
+    let mut meta = format!(
+        "{} · {}",
+        asset.kind_label(),
+        asset.size_label().replace('.', ",")
+    );
     if asset.width > 0 && asset.height > 0 {
         meta.push_str(&format!(" · {}×{}", asset.width, asset.height));
     }
@@ -2528,15 +2651,21 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                 .color(t.text),
         )
         .child(
-            field(
-                &state.board_title,
-                "board-title",
-                "Titel",
-                "Titel des Moodboards",
-                true,
-                t,
-            )
-            .on_edit(|s: &mut State| &mut s.board_title),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Moodboard-Titel", t))
+                .child(
+                    field(
+                        &state.board_title,
+                        "board-title",
+                        "Moodboard-Titel",
+                        "Titel des Moodboards",
+                        true,
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.board_title),
+                ),
         );
 
     let mut templates = row().w_full().gap(6.0).flex_wrap();
@@ -2578,21 +2707,6 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
         )
         .child(
             action(
-                "board-delete",
-                if state.board_delete_armed {
-                    "Wirklich löschen?"
-                } else {
-                    "Moodboard löschen"
-                },
-                !state.board_busy,
-                false,
-                t,
-                dark,
-            )
-            .on_press(|s: &mut State| s.delete_board()),
-        )
-        .child(
-            action(
                 "board-section-add",
                 "Neuer Bereich",
                 !state.board_busy,
@@ -2610,6 +2724,24 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
         );
     }
     card = card.child(actions);
+    // Deleting the whole moodboard is destructive and stays apart from the
+    // editing actions.
+    card = card.child(
+        row().w_full().gap(8.0).child(
+            danger_action(
+                "board-delete",
+                if state.board_delete_armed {
+                    "Wirklich löschen?"
+                } else {
+                    "Moodboard löschen"
+                },
+                !state.board_busy,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.delete_board()),
+        ),
+    );
     if let Some(error) = &state.board_error {
         card = card.child(
             text(error.clone())
@@ -2663,7 +2795,7 @@ fn section_editor(
                 .child(
                     text(format!("Bereich {}", index + 1))
                         .font(type_::TITLE)
-                        .color(tok::accent(0, dark))
+                        .color(t.text)
                         .grow(1.0),
                 )
                 .child(
@@ -2691,11 +2823,10 @@ fn section_editor(
                     .on_press(move |s: &mut State| s.move_section(index, 1)),
                 )
                 .child(
-                    action(
+                    danger_action(
                         &format!("section-remove-{index}"),
                         "Entfernen",
                         true,
-                        false,
                         t,
                         dark,
                     )
@@ -2704,15 +2835,21 @@ fn section_editor(
                 ),
         )
         .child(
-            field(
-                &section.title,
-                &format!("section-title-{index}"),
-                "Bereichstitel",
-                "Kapitel",
-                true,
-                t,
-            )
-            .on_edit(move |s: &mut State| &mut s.board_sections[index].title),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Bereichstitel", t))
+                .child(
+                    field(
+                        &section.title,
+                        &format!("section-title-{index}"),
+                        "Bereichstitel",
+                        "Kapitel",
+                        true,
+                        t,
+                    )
+                    .on_edit(move |s: &mut State| &mut s.board_sections[index].title),
+                ),
         );
     let block_count = section.blocks.len();
     for block_index in 0..block_count {
@@ -2729,7 +2866,7 @@ fn section_editor(
     card.child(
         action(
             &format!("block-text-{index}"),
-            "Textblock",
+            "+ Textblock hinzufügen",
             true,
             false,
             t,
@@ -2806,11 +2943,10 @@ fn block_editor(
                     .on_press(move |s: &mut State| s.toggle_block_pinned(section, index)),
                 )
                 .child(
-                    action(
+                    danger_action(
                         &format!("block-remove-{section}-{index}"),
                         "Entfernen",
                         true,
-                        false,
                         t,
                         dark,
                     )
@@ -2972,34 +3108,79 @@ fn board_idea_picker(state: &State, t: Theme, dark: bool) -> El {
 }
 
 fn publication_card(state: &State, t: Theme, dark: bool) -> El {
+    let published = state.publication.as_ref();
     let mut card = col()
+        .key("publication-card")
         .w_full()
         .gap(8.0)
         .padding(12.0)
         .radius(14.0)
         .fill(t.card)
-        .child(text("Teilen").font(type_::TITLE).color(t.text))
-        .child(
-            field(
-                &state.board_password,
-                "board-password",
-                "Passwort (optional)",
-                "Leer lassen für ein offenes Moodboard",
-                true,
-                t,
+        .child(text("Teilen").font(type_::TITLE).color(t.text));
+
+    if let Some(published) = published {
+        let validity = if published.publication.expires_at.is_empty() {
+            "unbegrenzt gültig".to_owned()
+        } else {
+            format!(
+                "gültig bis {}",
+                date_only(&published.publication.expires_at)
             )
-            .on_edit(|s: &mut State| &mut s.board_password),
+        };
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .role("status")
+                .child(
+                    text("✓ Veröffentlicht")
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(8.0)
+                        .fill(t.control_track),
+                )
+                .child(text(validity).font(type_::LABEL).color(t.text_secondary)),
+        );
+    }
+
+    card = card
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Passwort (leer = offen für alle mit Link)", t))
+                .child(
+                    field(
+                        &state.board_password,
+                        "board-password",
+                        "Passwort (leer = offen für alle mit Link)",
+                        "Leer lassen für ein offenes Moodboard",
+                        true,
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.board_password),
+                ),
         )
         .child(
-            field(
-                &state.board_expires,
-                "board-expires",
-                "Gültig in Tagen (0 = unbegrenzt)",
-                "0",
-                true,
-                t,
-            )
-            .on_edit(|s: &mut State| &mut s.board_expires),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Gültig in Tagen (0 = unbegrenzt)", t))
+                .child(
+                    field(
+                        &state.board_expires,
+                        "board-expires",
+                        "Gültig in Tagen (0 = unbegrenzt)",
+                        "0",
+                        true,
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.board_expires),
+                ),
         )
         .child(
             row().w_full().gap(8.0).center_y().child(
@@ -3007,6 +3188,8 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     "publish",
                     if state.board_busy {
                         "Veröffentlicht …"
+                    } else if published.is_some() {
+                        "Erneut veröffentlichen"
                     } else {
                         "Veröffentlichen"
                     },
@@ -3018,7 +3201,15 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(|s: &mut State| s.publish_board()),
             ),
         );
-    if let Some(published) = &state.publication {
+    if published.is_some() {
+        card = card.child(
+            text("Erneut veröffentlichen erzeugt einen weiteren Link. Der bisherige Link bleibt gültig.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if let Some(published) = published {
         let url_text = published.url.clone();
         let url_copy = published.url.clone();
         let url_open = published.url.clone();
@@ -3029,7 +3220,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .font(type_::BODY)
                     .color(t.text)
                     .w_full()
-                    .wrap(),
+                    .wrap_anywhere(),
             )
             .child(
                 row()
@@ -3043,18 +3234,20 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                             },
                         ),
                     )
-                    .child(action("open-url", "Öffnen", true, false, t, dark).on_press(
-                        move |_s: &mut State, tx: &mut Tx| {
-                            let _ = tx.open_url_same_tab(&url_open);
-                        },
-                    ))
+                    .child(
+                        action("open-url", "Gästeansicht öffnen", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab(&url_open);
+                            },
+                        ),
+                    )
                     .child(action("open-pdf", "PDF", true, false, t, dark).on_press(
                         move |_s: &mut State, tx: &mut Tx| {
                             let _ = tx.open_url_same_tab(&pdf_url);
                         },
                     ))
                     .child(
-                        action("revoke", "Widerrufen", !state.board_busy, false, t, dark)
+                        danger_action("revoke", "Freigabe widerrufen", !state.board_busy, t, dark)
                             .on_press(|s: &mut State| s.revoke_publication()),
                     ),
             );
@@ -3063,7 +3256,8 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(
             text("Die Veröffentlichung wurde widerrufen.")
                 .font(type_::LABEL)
-                .color(t.text_secondary),
+                .color(t.text_secondary)
+                .role("status"),
         );
     }
     if let Some(error) = &state.board_error {
@@ -3075,6 +3269,11 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     card
+}
+
+/// The date part of a stored timestamp, for display.
+pub(crate) fn date_only(value: &str) -> &str {
+    value.split('T').next().unwrap_or(value)
 }
 
 // --- share banner ----------------------------------------------------------
