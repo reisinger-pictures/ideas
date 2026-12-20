@@ -53,7 +53,7 @@ test.describe.serial('Notizen je Datei', () => {
     await page.getByRole('textbox', { name: 'Übernehmen', exact: true }).fill('Übernehmen');
     await page.getByRole('textbox', { name: 'Ändern', exact: true }).fill('Ändern');
     await page.getByRole('textbox', { name: 'Vermeiden', exact: true }).fill('Vermeiden');
-    await page.getByRole('button', { name: 'Kommentar speichern', exact: true }).click();
+    await page.getByRole('button', { name: 'Notizen speichern', exact: true }).click();
     await expect(page.getByText(/Gespeichert\./).first()).toBeVisible();
 
     const detail = await page.request.get(routes.idea(ideaId));

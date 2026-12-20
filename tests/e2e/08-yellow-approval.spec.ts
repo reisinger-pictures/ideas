@@ -45,7 +45,7 @@ test.describe.serial('Gelb-Markierung und Freigabe', () => {
 
       const yellow = unwrap(await uploadAsset(page.request, ideaId, fixtures.yellow), 'asset');
       const yellowId = idOf(yellow);
-      expect(yellow.yellow, 'the -Gelb file name marks the asset yellow').toBe(true);
+      expect(yellow.yellow, 'the XMP label Gelb marks the asset yellow').toBe(true);
 
       const red = unwrap(await uploadAsset(page.request, ideaId, fixtures.red), 'asset');
       const redId = idOf(red);

@@ -36,13 +36,15 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Bildpaare', exact: true }).click();
 
       // Two text blocks in the first section, then reorder them.
-      await page
-        .getByRole('button', { name: 'Textblock zu Bereich 1 hinzufügen', exact: true })
-        .click();
-      await page
-        .getByRole('button', { name: 'Textblock zu Bereich 1 hinzufügen', exact: true })
-        .click();
+      const addText = page.getByRole('button', {
+        name: 'Textblock zu Bereich 1 hinzufügen',
+        exact: true,
+      });
       const blockTexts = page.getByRole('textbox', { name: 'Text', exact: true });
+      await addText.click();
+      await expect(blockTexts).toHaveCount(1);
+      await addText.click();
+      await expect(blockTexts).toHaveCount(2);
       await blockTexts.nth(0).fill('Erster Textblock');
       await blockTexts.nth(1).fill('Zweiter Textblock');
       await page.getByRole('button', { name: 'Block 2 nach oben', exact: true }).click();
@@ -86,8 +88,11 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Zurück', exact: true }).click();
       await expect(ideaCard(page, firstTitle)).toBeVisible();
       await page.getByRole('button', { name: 'Ideen auswählen', exact: true }).click();
+      await expect(mirror(page)).toContainText(/0 von \d+ Ideen ausgewählt/);
       await ideaCard(page, firstTitle).click();
+      await expect(mirror(page)).toContainText(/1 von \d+ Ideen ausgewählt/);
       await ideaCard(page, secondTitle).click();
+      await expect(mirror(page)).toContainText(/2 von \d+ Ideen ausgewählt/);
 
       const generated = `Auswahl ${suffix}`;
       await page
