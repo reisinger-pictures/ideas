@@ -879,6 +879,51 @@ func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) ma
 	return decode(a.t, resp)
 }
 
+func TestPutBoardRenamesAndChangesTemplate(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Alt", "template": "hero"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+
+	content := map[string]any{
+		"title":    "Sommer am See",
+		"template": "pairs",
+		"sections": []map[string]any{{
+			"title": "Kapitel",
+			"kind":  "gallery",
+			"blocks": []map[string]any{
+				{"kind": "text", "text": "Vorher"},
+				{"kind": "text", "text": "Nachher"},
+			},
+		}},
+	}
+	resp = a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	board := decode(t, resp)["board"].(map[string]any)
+	if board["title"] != "Sommer am See" || board["template"] != "pairs" {
+		t.Fatalf("metadata not updated: %+v", board)
+	}
+
+	// Sections keep the sent order and the title update is owner-only.
+	if resp := a.jsonRequest(bob, http.MethodPut, "/api/boards/"+boardID, content); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign put = %d", resp.StatusCode)
+	}
+	resp = a.jsonRequest(alice, http.MethodGet, "/api/boards/"+boardID, nil)
+	board = decode(t, resp)["board"].(map[string]any)
+	sections := board["sections"].([]any)
+	blocks := sections[0].(map[string]any)["blocks"].([]any)
+	if len(blocks) != 2 || blocks[0].(map[string]any)["text"] != "Vorher" {
+		t.Fatalf("block order changed: %+v", blocks)
+	}
+}
+
 func TestRedAssetPreviewOnlyForOwner(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")

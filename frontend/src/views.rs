@@ -4,10 +4,10 @@ use rune::tok::{self, Theme, type_};
 use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::models::{
-    Asset, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS, Session,
-    status_label,
+    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Idea, Load, Route, STATUS_EDIT, STATUS_FILTERS,
+    Session, status_label, template_label,
 };
-use crate::state::{CommentDraft, DictationPhase, SaveState, State};
+use crate::state::{CommentDraft, DictationPhase, SaveState, SectionDraft, State};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -51,7 +51,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 Route::Inbox => inbox_view(state, cx, t, dark),
                 Route::Boards => boards_view(state, t, dark),
                 Route::Idea(_) => idea_view(state, cx, t, dark),
-                Route::Board(_) => board_view(state, t, dark),
+                Route::Board(_) => board_view(state, cx.env().scale, t, dark),
             };
             body.child(route)
         }
@@ -85,6 +85,19 @@ fn header(state: &State, t: Theme) -> El {
             .color(t.text)
             .grow(1.0),
     );
+    if matches!(state.route, Route::Inbox) {
+        bar = bar.child(
+            el().key("open-boards")
+                .role("button")
+                .label("Moodboards öffnen")
+                .px(8.0)
+                .py(4.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .on_press(|s: &mut State| s.open_boards())
+                .child(text("Moodboards").font(type_::LABEL).color(t.text)),
+        );
+    }
     if let Some(user) = state.user() {
         bar = bar.child(
             text(user.account().to_owned())
@@ -310,6 +323,7 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
         .gap(10.0)
         .child(capture_card(state, t, dark))
         .child(filter_bar(state, t, dark))
+        .child(selection_bar(state, t, dark))
         .child(
             col()
                 .key("ideas")
@@ -524,6 +538,86 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
     bar.child(search_row)
 }
 
+/// Toggles the inbox into multi-selection and offers moodboard generation.
+fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
+    if !state.selecting {
+        let ready = matches!(state.inbox, Load::Ready(_));
+        return row().w_full().gap(8.0).center_y().child(
+            action("select-mode", "Ideen auswählen", ready, false, t, dark)
+                .on_press(|s: &mut State| s.start_selection()),
+        );
+    }
+    let count = match &state.inbox {
+        Load::Ready(ideas) => ideas.len(),
+        _ => 0,
+    };
+    let selected = state.selected_ideas.len();
+    let mut card = col()
+        .key("selection-bar")
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(12.0)
+        .fill(t.card)
+        .child(
+            text(format!("{selected} von {count} Ideen ausgewählt"))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            field(
+                &state.moodboard_title,
+                "moodboard-title",
+                "Titel (optional)",
+                "Moodboard",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.moodboard_title),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    action("select-all", "Alle", true, false, t, dark)
+                        .on_press(|s: &mut State| s.select_all_ideas()),
+                )
+                .child(
+                    action("select-none", "Keine", selected > 0, false, t, dark)
+                        .on_press(|s: &mut State| s.clear_selected_ideas()),
+                )
+                .child(
+                    action("select-cancel", "Abbrechen", true, false, t, dark)
+                        .on_press(|s: &mut State| s.cancel_selection()),
+                )
+                .child(
+                    action(
+                        "moodboard-create",
+                        if state.moodboard_busy {
+                            "Erzeugt …"
+                        } else {
+                            "Moodboard erzeugen"
+                        },
+                        selected > 0 && !state.moodboard_busy,
+                        true,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.generate_moodboard()),
+                ),
+        );
+    if let Some(error) = &state.moodboard_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    card
+}
+
 fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     match &state.inbox {
         Load::Idle | Load::Loading => centered_card(
@@ -569,6 +663,8 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
 
 fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let id = idea.id.clone();
+    let selecting = state.selecting;
+    let selected = state.selected_ideas.contains(&idea.id);
     let scale = cx.env().scale;
     let mut content = col().gap(4.0).grow(1.0).shrink();
     let mut title_row = row().gap(6.0).center_y().child(
@@ -578,6 +674,21 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
             .grow(1.0)
             .shrink(),
     );
+    if selecting {
+        title_row = title_row.child(
+            text(if selected {
+                "✓ Ausgewählt"
+            } else {
+                "○ Auswählen"
+            })
+            .font(type_::LABEL)
+            .color(if selected {
+                tok::accent(0, dark)
+            } else {
+                t.text_secondary
+            }),
+        );
+    }
     if idea.favorite {
         title_row = title_row.child(text("★").font(type_::LABEL).color(tok::accent(3, dark)));
     }
@@ -653,18 +764,32 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     row()
         .key(format!("idea-{id}"))
         .role("button")
-        .label(format!(
-            "{}: {}{}",
-            idea.title,
-            status_label(&idea.status),
-            if idea.archived { ", archiviert" } else { "" }
-        ))
+        .label(if selecting {
+            format!(
+                "{}: {}",
+                if selected { "Abwählen" } else { "Auswählen" },
+                idea.title
+            )
+        } else {
+            format!(
+                "{}: {}{}",
+                idea.title,
+                status_label(&idea.status),
+                if idea.archived { ", archiviert" } else { "" }
+            )
+        })
         .w_full()
         .gap(10.0)
         .padding(14.0)
         .radius(12.0)
         .fill(t.card)
-        .on_press(move |s: &mut State| s.open_idea(&id))
+        .on_press(move |s: &mut State| {
+            if s.selecting {
+                s.toggle_idea_selected(&id);
+            } else {
+                s.open_idea(&id);
+            }
+        })
         .child(card_body)
 }
 
@@ -1487,13 +1612,17 @@ fn board_card(board: &Board, t: Theme) -> El {
             .grow(1.0),
         )
         .child(
-            text(format!("{} Bereiche", board.sections.len()))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            text(format!(
+                "{} · {} Bereiche",
+                template_label(&board.template),
+                board.sections.len()
+            ))
+            .font(type_::LABEL)
+            .color(t.text_secondary),
         )
 }
 
-fn board_view(state: &State, t: Theme, dark: bool) -> El {
+fn board_view(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     match &state.board {
         Load::Idle | Load::Loading => col().w_full().grow(1.0).child(centered_card(
             "board-loading",
@@ -1517,7 +1646,7 @@ fn board_view(state: &State, t: Theme, dark: bool) -> El {
             t,
             dark,
         )),
-        Load::Ready(board) => col()
+        Load::Ready(_) => col()
             .w_full()
             .grow(1.0)
             .shrink()
@@ -1525,64 +1654,467 @@ fn board_view(state: &State, t: Theme, dark: bool) -> El {
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(12.0)
             .gap(10.0)
-            .child(board_sections(board, t, dark))
+            .child(board_editor(state, scale, t, dark))
+            .child(board_idea_picker(state, t, dark))
             .child(publication_card(state, t, dark)),
     }
 }
 
-fn board_sections(board: &Board, t: Theme, dark: bool) -> El {
+/// Title, template, save/delete and the editable sections of one board.
+fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
+    let dirty = state.board_dirty();
+    let section_count = state.board_sections.len();
     let mut card = col()
+        .key("board-editor")
         .w_full()
         .gap(8.0)
         .padding(12.0)
         .radius(14.0)
         .fill(t.card)
         .child(
-            text(if board.title.is_empty() {
-                "Moodboard".to_owned()
-            } else {
-                board.title.clone()
-            })
-            .font(type_::TITLE)
-            .color(t.text),
+            text("Moodboard bearbeiten")
+                .font(type_::TITLE)
+                .color(t.text),
         )
         .child(
-            text(format!("Vorlage: {}", board.template))
+            field(
+                &state.board_title,
+                "board-title",
+                "Titel",
+                "Titel des Moodboards",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.board_title),
+        );
+
+    let mut templates = row().w_full().gap(6.0).flex_wrap();
+    for (value, label) in BOARD_TEMPLATES {
+        templates = templates.child(
+            chip(
+                &format!("template-{value}"),
+                label,
+                state.board_template == value,
+                t,
+                dark,
+            )
+            .on_press(move |s: &mut State| s.set_board_template(value)),
+        );
+    }
+    card = card
+        .child(text("Vorlage").font(type_::LABEL).color(t.text_secondary))
+        .child(templates);
+
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            action(
+                "board-save",
+                if state.board_busy {
+                    "Speichert …"
+                } else {
+                    "Speichern"
+                },
+                dirty && !state.board_busy,
+                true,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.save_board()),
+        )
+        .child(
+            action(
+                "board-delete",
+                if state.board_delete_armed {
+                    "Wirklich löschen?"
+                } else {
+                    "Moodboard löschen"
+                },
+                !state.board_busy,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.delete_board()),
+        )
+        .child(
+            action(
+                "board-section-add",
+                "Neuer Bereich",
+                !state.board_busy,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.add_section()),
+        );
+    if state.board_saved && !dirty {
+        actions = actions.child(
+            text("Gespeichert.")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
         );
-    if board.sections.is_empty() {
+    }
+    card = card.child(actions);
+    if let Some(error) = &state.board_error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    if state.board_sections.is_empty() {
         card = card.child(
             text("Dieses Moodboard hat noch keine Bereiche.")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
         );
     }
-    for section in &board.sections {
-        let mut block = col()
-            .w_full()
-            .gap(4.0)
-            .padding(10.0)
-            .radius(10.0)
-            .fill(t.control_track);
-        if !section.title.is_empty() {
-            block = block.child(
-                text(section.title.clone())
-                    .font(type_::TITLE)
-                    .color(tok::accent(0, dark)),
+    for (index, section) in state.board_sections.iter().enumerate() {
+        card = card.child(section_editor(
+            state,
+            index,
+            section_count,
+            section,
+            scale,
+            t,
+            dark,
+        ));
+    }
+    card
+}
+
+fn section_editor(
+    state: &State,
+    index: usize,
+    count: usize,
+    section: &SectionDraft,
+    scale: f32,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let mut card = col()
+        .key(format!("section-{index}"))
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.control_track)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format!("Bereich {}", index + 1))
+                        .font(type_::TITLE)
+                        .color(tok::accent(0, dark))
+                        .grow(1.0),
+                )
+                .child(
+                    action(
+                        &format!("section-up-{index}"),
+                        "↑",
+                        index > 0,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!("Bereich {} nach oben", index + 1))
+                    .on_press(move |s: &mut State| s.move_section(index, -1)),
+                )
+                .child(
+                    action(
+                        &format!("section-down-{index}"),
+                        "↓",
+                        index + 1 < count,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!("Bereich {} nach unten", index + 1))
+                    .on_press(move |s: &mut State| s.move_section(index, 1)),
+                )
+                .child(
+                    action(
+                        &format!("section-remove-{index}"),
+                        "Entfernen",
+                        true,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!("Bereich {} entfernen", index + 1))
+                    .on_press(move |s: &mut State| s.remove_section(index)),
+                ),
+        )
+        .child(
+            field(
+                &section.title,
+                &format!("section-title-{index}"),
+                "Bereichstitel",
+                "Kapitel",
+                true,
+                t,
+            )
+            .on_edit(move |s: &mut State| &mut s.board_sections[index].title),
+        );
+    let block_count = section.blocks.len();
+    for block_index in 0..block_count {
+        card = card.child(block_editor(
+            state,
+            index,
+            block_index,
+            section,
+            scale,
+            t,
+            dark,
+        ));
+    }
+    card.child(
+        action(
+            &format!("block-text-{index}"),
+            "Textblock",
+            true,
+            false,
+            t,
+            dark,
+        )
+        .label(format!("Textblock zu Bereich {} hinzufügen", index + 1))
+        .on_press(move |s: &mut State| s.add_text_block(index)),
+    )
+}
+
+fn block_editor(
+    state: &State,
+    section: usize,
+    index: usize,
+    draft: &SectionDraft,
+    scale: f32,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let block = &draft.blocks[index];
+    let count = draft.blocks.len();
+    let image = block.kind == "image";
+    let mut card = col()
+        .key(format!("block-{section}-{index}"))
+        .w_full()
+        .gap(4.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(if image { "Bildblock" } else { "Textblock" })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(
+                    action(
+                        &format!("block-up-{section}-{index}"),
+                        "↑",
+                        index > 0,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!("Block {} nach oben", index + 1))
+                    .on_press(move |s: &mut State| s.move_block(section, index, -1)),
+                )
+                .child(
+                    action(
+                        &format!("block-down-{section}-{index}"),
+                        "↓",
+                        index + 1 < count,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!("Block {} nach unten", index + 1))
+                    .on_press(move |s: &mut State| s.move_block(section, index, 1)),
+                )
+                .child(
+                    action(
+                        &format!("block-pin-{section}-{index}"),
+                        if block.pinned { "Fixiert" } else { "Fixieren" },
+                        true,
+                        block.pinned,
+                        t,
+                        dark,
+                    )
+                    .on_press(move |s: &mut State| s.toggle_block_pinned(section, index)),
+                )
+                .child(
+                    action(
+                        &format!("block-remove-{section}-{index}"),
+                        "Entfernen",
+                        true,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!("Block {} entfernen", index + 1))
+                    .on_press(move |s: &mut State| s.remove_block(section, index)),
+                ),
+        );
+    if image
+        && !block.asset_id.is_empty()
+        && let Some(cache) = state.images.as_ref()
+    {
+        let preview = cache.url(
+            &format!("/api/assets/{}/preview", block.asset_id),
+            56.0,
+            scale,
+        );
+        card = card.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+    }
+    card.child(
+        field(
+            &block.text,
+            &format!("block-text-{section}-{index}"),
+            if image { "Bildunterschrift" } else { "Text" },
+            if image {
+                "Beschreibung des Bildes"
+            } else {
+                "Text des Blocks"
+            },
+            image,
+            t,
+        )
+        .on_edit(move |s: &mut State| &mut s.board_sections[section].blocks[index].text),
+    )
+}
+
+/// Adds ideas of the inbox to the target section as image or text blocks.
+fn board_idea_picker(state: &State, t: Theme, dark: bool) -> El {
+    let has_sections = !state.board_sections.is_empty();
+    let mut card = col()
+        .key("board-idea-picker")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(
+            text("Ideen und Bilder hinzufügen")
+                .font(type_::TITLE)
+                .color(t.text),
+        );
+    if has_sections {
+        let mut targets = row().w_full().gap(6.0).flex_wrap();
+        for index in 0..state.board_sections.len() {
+            targets = targets.child(
+                chip(
+                    &format!("target-{index}"),
+                    &format!("Bereich {}", index + 1),
+                    state.board_target == index,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| s.set_board_target(index)),
             );
         }
-        if section.blocks.is_empty() {
-            block = block.child(text("Leer").font(type_::LABEL).color(t.text_secondary));
+        card = card
+            .child(
+                text("Zielbereich")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            )
+            .child(targets);
+    } else {
+        card = card.child(
+            text("Lege zuerst einen Bereich an.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    match &state.inbox {
+        Load::Idle | Load::Loading => {
+            card = card.child(
+                text("Ideen werden geladen …")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
         }
-        for item in &section.blocks {
-            let label = match item.kind.as_str() {
-                "image" => format!("Bild {}", item.asset_id),
-                _ => item.text.clone(),
-            };
-            block = block.child(text(label).font(type_::LABEL).color(t.text_secondary));
+        Load::Failed(_) => {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Ideen konnten nicht geladen werden.")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .grow(1.0),
+                    )
+                    .child(
+                        action("board-retry-ideas", "Erneut laden", true, false, t, dark)
+                            .on_press(|s: &mut State| s.load_ideas()),
+                    ),
+            );
         }
-        card = card.child(block);
+        Load::Ready(ideas) if ideas.is_empty() => {
+            card = card.child(
+                text("Noch keine Ideen im Posteingang.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        Load::Ready(ideas) => {
+            for idea in ideas {
+                let image_id = idea.id.clone();
+                let text_id = idea.id.clone();
+                let has_image = !idea.cover_asset_id.is_empty() && has_sections;
+                card = card.child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .padding(4.0)
+                        .child(
+                            text(idea.title.clone())
+                                .font(type_::BODY)
+                                .color(t.text)
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(
+                            action(
+                                &format!("idea-image-{}", idea.id),
+                                "Als Bild",
+                                has_image,
+                                false,
+                                t,
+                                dark,
+                            )
+                            .label(format!("Als Bild hinzufügen: {}", idea.title))
+                            .on_press(move |s: &mut State| s.add_idea_block(&image_id, true)),
+                        )
+                        .child(
+                            action(
+                                &format!("idea-text-{}", idea.id),
+                                "Als Text",
+                                has_sections,
+                                false,
+                                t,
+                                dark,
+                            )
+                            .label(format!("Als Text hinzufügen: {}", idea.title))
+                            .on_press(move |s: &mut State| s.add_idea_block(&text_id, false)),
+                        ),
+                );
+            }
+        }
     }
     card
 }

@@ -205,8 +205,8 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        Asset, AssetComment, Board, FromJson, Idea, IdeaDetail, Me, PendingShare, Published,
-        TRANSCRIPT_KIND, entry, object, to_json,
+        Asset, AssetComment, Board, BoardContent, FromJson, Idea, IdeaDetail, Me, MoodboardPlan,
+        PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -610,6 +610,76 @@ mod web {
         });
     }
 
+    /// Saves the complete edited board content.
+    pub fn save_board(state: &mut State, id: &str, content: BoardContent) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let Ok(body) = to_json(&content.to_value()) else {
+            return;
+        };
+        let path = format!("/api/boards/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Board, ApiError> =
+                match send("PUT", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<BoardEnvelope>(&raw).map(|answer| answer.board),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_board_saved(seq, result));
+        });
+    }
+
+    pub fn delete_board(state: &mut State, id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.board_seq;
+        let path = format!("/api/boards/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_board_deleted(seq, result));
+        });
+    }
+
+    /// Creates a board from a selection and fills it with the planned sections.
+    pub fn create_moodboard(state: &mut State, plan: MoodboardPlan) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.moodboard_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = create_moodboard_task(&csrf, plan).await;
+            handle.update_if(move |s, _| s.apply_moodboard(seq, result));
+        });
+    }
+
+    async fn create_moodboard_task(csrf: &str, plan: MoodboardPlan) -> Result<Board, ApiError> {
+        let body = object([
+            entry("title", Value::String(plan.content.title.clone())),
+            entry("idea_id", Value::String(plan.idea_id.clone())),
+            entry("template", Value::String(plan.content.template.clone())),
+        ]);
+        let body = to_json(&body).map_err(|_| ApiError::Parse)?;
+        let raw = send("POST", "/api/boards", Some(csrf), Some(body), None).await?;
+        let board = parse::<BoardEnvelope>(&raw)?.board;
+        let body = to_json(&plan.content.to_value()).map_err(|_| ApiError::Parse)?;
+        let path = format!("/api/boards/{}", board.id);
+        let raw = send("PUT", &path, Some(csrf), Some(body), None).await?;
+        Ok(parse::<BoardEnvelope>(&raw)?.board)
+    }
+
     pub fn publish_board(state: &mut State, id: &str, password: String, expires: i32) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -834,15 +904,16 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, create_board, delete_dictation_asset, delete_idea, forget_asset, forget_share,
-    load_board, load_boards, load_idea, load_ideas, load_me, publish_board, revoke_publication,
-    save_capture, save_comment, save_idea, save_tags, start_dictation,
+    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
+    delete_idea, forget_asset, forget_share, load_board, load_boards, load_idea, load_ideas,
+    load_me, publish_board, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_tags, start_dictation,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{CaptureSubmission, State};
-    use crate::models::{AssetComment, PendingShare};
+    use crate::models::{AssetComment, BoardContent, MoodboardPlan, PendingShare};
 
     pub fn load_me(_: &mut State, _: u64) {}
     pub fn load_ideas(_: &mut State, _: u64) {}
@@ -854,6 +925,9 @@ mod native {
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
     pub fn create_board(_: &mut State, _: &str, _: &str) {}
+    pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
+    pub fn delete_board(_: &mut State, _: &str) {}
+    pub fn create_moodboard(_: &mut State, _: MoodboardPlan) {}
     pub fn publish_board(_: &mut State, _: &str, _: String, _: i32) {}
     pub fn revoke_publication(_: &mut State, _: &str) {}
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
@@ -865,9 +939,10 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, create_board, delete_dictation_asset, delete_idea, forget_asset, forget_share,
-    load_board, load_boards, load_idea, load_ideas, load_me, publish_board, revoke_publication,
-    save_capture, save_comment, save_idea, save_tags, start_dictation,
+    accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
+    delete_idea, forget_asset, forget_share, load_board, load_boards, load_idea, load_ideas,
+    load_me, publish_board, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_tags, start_dictation,
 };
 
 #[cfg(test)]
