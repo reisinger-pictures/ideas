@@ -384,13 +384,20 @@ mod web {
         CaptureOutcome::Saved
     }
 
-    async fn share_task(csrf: &str, share: PendingShare) -> ShareOutcome {
-        let Some(entry) = bridge::read_share(share.id).await else {
+    async fn share_task(csrf: &str, share: PendingShare, owner: &str) -> ShareOutcome {
+        let Some(entry) = bridge::read_share(share.id, owner).await else {
             return ShareOutcome::Failed {
                 message: "Der geteilte Inhalt ist nicht mehr vorhanden.".to_owned(),
             };
         };
         let headline = entry.share.headline();
+        // The content identity makes a repeated delivery return the same idea
+        // instead of creating a second one.
+        let client_id = if share.fingerprint.is_empty() {
+            format!("share-{}", share.id as i64)
+        } else {
+            format!("share-{}", share.fingerprint)
+        };
         let submission = CaptureSubmission {
             title: if headline.is_empty() {
                 "Geteilte Idee".to_owned()
@@ -399,7 +406,7 @@ mod web {
             },
             body: entry.share.text.clone(),
             source_url: entry.share.url.clone(),
-            client_id: format!("share-{}", share.id as i64),
+            client_id,
         };
         let idea = match create_idea(csrf, &submission).await {
             Ok(idea) => idea,
@@ -416,7 +423,7 @@ mod web {
                 };
             }
         }
-        if !bridge::delete_share(share.id).await {
+        if !bridge::delete_share(share.id, owner).await {
             return ShareOutcome::Failed {
                 message: "Der geteilte Inhalt konnte nicht entfernt werden.".to_owned(),
             };
@@ -889,16 +896,20 @@ mod web {
         let Some(csrf) = state.csrf() else {
             return;
         };
+        let Some(owner) = state.share_account.clone() else {
+            return;
+        };
         let seq = state.share_seq;
         wasm_bindgen_futures::spawn_local(async move {
-            let outcome = share_task(&csrf, share).await;
+            let outcome = share_task(&csrf, share, &owner).await;
             handle.update_if(move |s, _| s.apply_share(seq, outcome));
         });
     }
 
-    pub fn forget_share(id: f64) {
+    pub fn forget_share(id: f64, owner: &str) {
+        let owner = owner.to_owned();
         wasm_bindgen_futures::spawn_local(async move {
-            let _ = bridge::delete_share(id).await;
+            let _ = bridge::delete_share(id, &owner).await;
         });
     }
 }
@@ -932,7 +943,7 @@ mod native {
     pub fn revoke_publication(_: &mut State, _: &str) {}
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
     pub fn accept_share(_: &mut State, _: PendingShare) {}
-    pub fn forget_share(_: f64) {}
+    pub fn forget_share(_: f64, _: &str) {}
     pub fn start_dictation(_: &mut State) {}
     pub fn delete_dictation_asset(_: &mut State) {}
     pub fn forget_asset(_: &State, _: &str) {}

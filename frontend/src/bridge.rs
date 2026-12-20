@@ -5,6 +5,7 @@
 //! the browser; native builds keep the same state-facing functions as no-ops so
 //! the headless tests compile and exercise the pure state transitions.
 
+use crate::shares::OfflineDraft;
 use crate::state::State;
 
 /// A size in a short human form.
@@ -73,21 +74,85 @@ impl MicStart {
     }
 }
 
-/// Asks the browser for the queued share entries and writes the summary into state.
+/// Remembers the signed-in account for shares that arrive later, even after
+/// a logout: the service worker and the resume page bind them to it.
+pub fn remember_account(account: &str) {
+    #[cfg(target_arch = "wasm32")]
+    js::remember_account(account);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = account;
+}
+
+/// Asks the browser for the queued share entries of the current account and
+/// writes the summary into state.
 pub fn load_pending_shares(state: &mut State) {
     #[cfg(target_arch = "wasm32")]
     {
         let Some(handle) = state.handle.clone() else {
             return;
         };
+        let Some(account) = state.share_account.clone() else {
+            return;
+        };
         wasm_bindgen_futures::spawn_local(async move {
-            let shares = read_pending_share_list().await;
+            let shares = read_pending_share_list(&account).await;
             handle.update_if(move |s, _| s.set_pending_shares(shares));
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = state;
+    }
+}
+
+/// Loads the stored offline draft of the current account.
+pub fn load_draft(state: &mut State) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(account) = state.share_account.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let draft = read_draft(&account).await;
+            let now = js::now_ms();
+            handle.update_if(move |s, _| s.apply_draft(draft, now));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = state;
+    }
+}
+
+/// Writes one draft to the browser store.
+pub fn save_draft(account: &str, draft: &OfflineDraft) {
+    #[cfg(target_arch = "wasm32")]
+    js::save_draft(account, &draft.title, &draft.url, draft.saved_at);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (account, draft);
+}
+
+/// Deletes the stored draft of one account.
+pub fn clear_draft(account: &str) {
+    #[cfg(target_arch = "wasm32")]
+    js::clear_draft(account);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = account;
+}
+
+/// The current time in milliseconds; zero in native tests, which pass their
+/// own clock to the pure state transitions.
+pub fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::now_ms()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
     }
 }
 
@@ -229,11 +294,21 @@ mod js {
     #[wasm_bindgen(module = "/src/bridge.js")]
     extern "C" {
         #[wasm_bindgen(js_name = pendingShares)]
-        pub fn pending_shares() -> js_sys::Promise;
+        pub fn pending_shares(owner: &str) -> js_sys::Promise;
         #[wasm_bindgen(js_name = readShare)]
-        pub fn read_share(id: f64) -> js_sys::Promise;
+        pub fn read_share(id: f64, owner: &str) -> js_sys::Promise;
         #[wasm_bindgen(js_name = deleteShare)]
-        pub fn delete_share(id: f64) -> js_sys::Promise;
+        pub fn delete_share(id: f64, owner: &str) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = rememberAccount)]
+        pub fn remember_account(owner: &str);
+        #[wasm_bindgen(js_name = loadDraft)]
+        pub fn load_draft(owner: &str) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = saveDraft)]
+        pub fn save_draft(owner: &str, title: &str, url: &str, saved_at: f64);
+        #[wasm_bindgen(js_name = clearDraft)]
+        pub fn clear_draft(owner: &str);
+        #[wasm_bindgen(js_name = nowMs)]
+        pub fn now_ms() -> f64;
         #[wasm_bindgen(js_name = pickFile)]
         pub fn pick_file(accept: &str) -> js_sys::Promise;
         #[wasm_bindgen(js_name = startRecording)]
@@ -260,8 +335,8 @@ mod imp {
         wasm_bindgen_futures::JsFuture::from(promise).await.ok()
     }
 
-    pub async fn read_pending_share_list() -> Vec<PendingShare> {
-        let Some(value) = await_promise(js::pending_shares()).await else {
+    pub async fn read_pending_share_list(owner: &str) -> Vec<PendingShare> {
+        let Some(value) = await_promise(js::pending_shares(owner)).await else {
             return Vec::new();
         };
         let Ok(entries) = value.dyn_into::<js_sys::Array>() else {
@@ -294,7 +369,31 @@ mod imp {
             text: string_field(entry, "text"),
             url: string_field(entry, "url"),
             file_count,
+            owner: string_field(entry, "owner"),
+            fingerprint: string_field(entry, "fingerprint"),
+            received_at: js_sys::Reflect::get(entry, &JsValue::from_str("receivedAt"))
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0),
         })
+    }
+
+    /// Reads the stored draft of one account.
+    pub async fn read_draft(owner: &str) -> Option<super::OfflineDraft> {
+        let value = await_promise(js::load_draft(owner)).await?;
+        if value.is_null() || value.is_undefined() {
+            return None;
+        }
+        let saved_at = js_sys::Reflect::get(&value, &JsValue::from_str("savedAt"))
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0);
+        Some(super::OfflineDraft::new(
+            owner,
+            &string_field(&value, "title"),
+            &string_field(&value, "url"),
+            saved_at,
+        ))
     }
 
     /// One queued share including its `File` objects.
@@ -303,8 +402,8 @@ mod imp {
         pub files: Vec<JsValue>,
     }
 
-    pub async fn read_share(id: f64) -> Option<ShareEntry> {
-        let value = await_promise(js::read_share(id)).await?;
+    pub async fn read_share(id: f64, owner: &str) -> Option<ShareEntry> {
+        let value = await_promise(js::read_share(id, owner)).await?;
         if value.is_null() || value.is_undefined() {
             return None;
         }
@@ -319,8 +418,8 @@ mod imp {
         })
     }
 
-    pub async fn delete_share(id: f64) -> bool {
-        await_promise(js::delete_share(id)).await.is_some()
+    pub async fn delete_share(id: f64, owner: &str) -> bool {
+        await_promise(js::delete_share(id, owner)).await.is_some()
     }
 
     pub async fn pick_file(accept: &str) -> Option<JsValue> {
@@ -360,7 +459,7 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 pub use imp::{
-    ShareEntry, await_promise, delete_share, file_info, pick_file as pick_file_value,
+    ShareEntry, await_promise, delete_share, file_info, pick_file as pick_file_value, read_draft,
     read_pending_share_list, read_share, recorded_info,
 };
 

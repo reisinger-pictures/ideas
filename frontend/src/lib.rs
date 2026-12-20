@@ -6,6 +6,7 @@
 pub mod api;
 pub mod bridge;
 pub mod models;
+pub mod shares;
 pub mod state;
 pub mod views;
 
@@ -39,6 +40,21 @@ pub fn start() {
                 tx.instant();
                 s.boot();
             });
+        })
+        // Connectivity drives the offline draft: the form is persisted when
+        // the connection drops and is offered again once it returns.
+        .on_network_change(|s, status, _| {
+            s.apply_network(status.is_online());
+        })
+        .on_visibility(|s, visible, _| {
+            if !visible {
+                s.autosave_draft();
+            }
+        })
+        // There is no edit callback on text fields, so the draft is compared
+        // against its last saved content every frame and written on change.
+        .on_frame_landed(|s, _, _| {
+            s.autosave_draft();
         })
         .run();
 }

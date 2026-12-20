@@ -39,7 +39,7 @@ of `web-dist/` is Rune build output.
 
 ## Service worker and shares
 
-The shell cache is versioned (`ideas-shell-v1`) and holds only public files: the page,
+The shell cache is versioned by build id (`ideas-shell-<BUILD_ID>`) and holds only public files: the page,
 manifest, icons and Rune's loader/wasm/js bundles. API answers, media bytes, private
 pages (`/api/`, `/media/`, `/p/`) and shared moodboards (`/s/`, `/share`) are never
 cached: private media must not outlive the page in shared cache storage. Navigations
@@ -49,7 +49,17 @@ in a cache.
 
 The manifest's `share_target` posts multipart form data to `/share`. The service
 worker reads it, stores it in IndexedDB (`ideas` database, `ideas-pending-shares`
-store, one record per share with `title`, `text`, `url`, `files` and `receivedAt`)
-and answers with a `303` redirect to `/?share=pending`. The app reads and clears
-those records after it starts; the record shape is the contract between `sw.js` and
-the frontend.
+store, one record per share with `title`, `text`, `url`, `files`, `receivedAt`,
+`fingerprint` and `owner`) and answers with a `303` redirect to `/?share=pending`.
+`fingerprint` is the content identity (FNV-1a over the joined fields, mirrored in
+`frontend/src/shares.rs`): a repeated delivery of the same content is dropped.
+`owner` is the last confirmed account of the device, kept in the `ideas-meta`
+store by the app; entries without one are bound on first login. The app shows a
+queued share only to its owner and clears it after saving or discarding it; the
+record shape is the contract between `sw.js`, `share-resume.js` and the frontend.
+
+The fallback stash under `/share/resume/` records the account of the posting
+session in its metadata (`owner_id`), so a resumed share is bound the same way
+even after an SSO redirect. The app keeps one offline capture draft per account
+in localStorage (`ideas-draft:<account>`): it survives a reload, expires after
+seven days and is offered for restore or deletion until it is saved.

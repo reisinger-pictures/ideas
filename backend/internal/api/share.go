@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/auth"
 )
 
 // The share-target fallback for browsers where the service worker is not yet
@@ -29,10 +31,14 @@ const (
 var shareIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
 type shareMeta struct {
-	Title string      `json:"title"`
-	Text  string      `json:"text"`
-	URL   string      `json:"url"`
-	Files []shareFile `json:"files"`
+	Title string `json:"title"`
+	Text  string `json:"text"`
+	URL   string `json:"url"`
+	// OwnerID is the account of the posting session, empty for an anonymous
+	// share. The resume page binds the entry to it so it can never surface in
+	// another account's queue.
+	OwnerID string      `json:"owner_id,omitempty"`
+	Files   []shareFile `json:"files"`
 }
 
 type shareFile struct {
@@ -105,6 +111,9 @@ func (s *Server) shareTarget(w http.ResponseWriter, r *http.Request) {
 		Title: r.FormValue("title"),
 		Text:  r.FormValue("text"),
 		URL:   r.FormValue("url"),
+	}
+	if sess, ok := auth.From(r.Context()); ok {
+		meta.OwnerID = sess.User.ID
 	}
 	for i, header := range files {
 		src, err := header.Open()
