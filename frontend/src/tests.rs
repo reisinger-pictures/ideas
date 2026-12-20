@@ -119,6 +119,14 @@ fn runtime(state: State) -> Runtime<State> {
     Runtime::new(state, view, SIZE, Env::new(true, 1.0))
 }
 
+/// The key of the control holding keyboard focus, if any.
+fn focused_key(rt: &Runtime<State>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .and_then(|element| element.key)
+}
+
 fn press(rt: &mut Runtime<State>, key: &str) {
     // The detail is a scroll view: bring a target below the viewport into
     // sight before clicking it, like a user would.
@@ -2837,4 +2845,122 @@ fn filter_toggle_reveals_the_rare_statuses() {
     press(&mut rt, "filter-toggle");
     assert!(rt.find("filter-done").is_some());
     assert!(rt.find("filter-archived").is_some());
+}
+
+#[test]
+fn errors_and_notices_are_live_regions() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(Vec::new());
+    state.capture_error = Some("Keine Verbindung.".to_owned());
+    state.capture_notice = Some("Idee festgehalten.".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    // Errors are assertive, notices polite: a reader hears both without
+    // having to be on the element.
+    assert!(rt.find_by_role("alert", "Keine Verbindung.").is_ok());
+    assert!(rt.find_by_role("status", "Idee festgehalten.").is_ok());
+}
+
+#[test]
+fn a_failed_list_is_an_alert() {
+    let mut state = ready_state();
+    state.inbox = Load::Failed("Kaputt.".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find_by_role("alert", "Kaputt.").is_ok());
+}
+
+#[test]
+fn repeated_file_actions_name_their_file() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(
+        rt.find_by_role("button", "Vorschau: strand.jpg").is_ok(),
+        "the preview action names its file"
+    );
+    assert!(
+        rt.find_by_role("button", "Notizen speichern: strand.jpg")
+            .is_ok(),
+        "the comment action names its file"
+    );
+}
+
+#[test]
+fn opening_the_capture_form_focuses_its_title() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "capture-open");
+    assert_eq!(focused_key(&rt).as_deref(), Some("capture-title"));
+}
+
+#[test]
+fn opening_an_idea_focuses_its_title() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "idea-idea_1");
+    assert_eq!(rt.state.route, Route::Idea("idea_1".to_owned()));
+    // The detail loads: the title field appears and takes the focus the
+    // press asked for.
+    let seq = rt.state.detail_seq;
+    assert!(rt.state.apply_idea(
+        seq,
+        Ok(IdeaDetail {
+            idea: idea("idea_1", "Erster"),
+            role: "owner".to_owned(),
+            ..IdeaDetail::default()
+        })
+    ));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("detail-title"));
+}
+
+#[test]
+fn closing_the_detail_returns_focus_to_its_card() {
+    let mut state = detail_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Titel der Idee")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("back");
+    assert_eq!(rt.state.route, Route::Inbox);
+    assert_eq!(focused_key(&rt).as_deref(), Some("idea-idea_1"));
+}
+
+#[test]
+fn opening_a_board_focuses_its_title() {
+    let mut state = ready_state();
+    let board = Board {
+        id: "board_1".to_owned(),
+        title: "Sommer".to_owned(),
+        ..Board::default()
+    };
+    state.boards = Load::Ready(vec![board.clone()]);
+    state.route = Route::Boards;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "board-board_1");
+    let seq = rt.state.board_seq;
+    assert!(rt.state.apply_board(seq, Ok(board)));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("board-title"));
+}
+
+#[test]
+fn closing_a_board_returns_focus_to_its_card() {
+    let mut state = board_state();
+    state.boards = Load::Ready(vec![Board {
+        id: "board_1".to_owned(),
+        title: "Sommer".to_owned(),
+        ..Board::default()
+    }]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("back");
+    assert_eq!(rt.state.route, Route::Boards);
+    assert_eq!(focused_key(&rt).as_deref(), Some("board-board_1"));
 }

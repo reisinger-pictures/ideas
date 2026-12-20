@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
-import { testLogin, uniqueUser } from './support/api';
+import { createBoard, createIdea, testLogin, uniqueUser } from './support/api';
 import { gotoApp, ideaCard, waitForTextbox } from './support/ui';
 
 // The phone is the narrowest supported viewport; Rune lays out inside a canvas,
@@ -8,11 +8,25 @@ import { gotoApp, ideaCard, waitForTextbox } from './support/ui';
 const PHONE = { width: 390, height: 844 };
 const LANDSCAPE = { width: 844, height: 390 };
 
+/**
+ * The accessible name of whatever holds keyboard focus. Rune keeps the
+ * browser's focus on the canvas or a text field and points at the focused
+ * control with aria-activedescendant, so both places are read.
+ */
 async function focusedName(page: import('@playwright/test').Page): Promise<string> {
   return page.evaluate(() => {
     const active = document.activeElement as HTMLElement | null;
-    if (!active) return '';
-    return active.getAttribute('aria-label') ?? active.textContent?.trim().slice(0, 40) ?? active.tagName;
+    const canvas = document.querySelector('[data-rune-canvas]');
+    const descendantId =
+      active?.getAttribute('aria-activedescendant') ??
+      canvas?.getAttribute('aria-activedescendant');
+    const target = (descendantId ? document.getElementById(descendantId) : null) ?? active;
+    if (!target || target === document.body || target === document.documentElement) return '';
+    return (
+      target.getAttribute('aria-label') ??
+      target.textContent?.trim().slice(0, 40) ??
+      target.tagName
+    );
   });
 }
 
@@ -52,6 +66,74 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     expect(await focusedName(page), 'Shift+Tab returns to the capture field').toBe('Neue Idee');
   });
 
+  test('Tastatur erreicht Inbox, Detail und Board', async ({ page }) => {
+    await testLogin(page.request, uniqueUser('a11y-walk'));
+    const suffix = randomUUID().slice(0, 8);
+    const ideaTitle = `Tastatur-Idee ${suffix}`;
+    const boardTitle = `Tastatur-Board ${suffix}`;
+    await createIdea(page.request, { title: ideaTitle, body: 'Mit der Tastatur erreichbar.' });
+    await createBoard(page.request, boardTitle);
+    await gotoApp(page);
+    await expect(ideaCard(page, ideaTitle)).toBeVisible();
+
+    await test.step('Inbox: Tab führt durch die sichtbaren Bedienelemente', async () => {
+      const search = await waitForTextbox(page, 'Suchen');
+      await search.focus();
+      await page.keyboard.press('Shift+Tab');
+      const previous = await focusedName(page);
+      expect(previous, 'Shift+Tab leaves the search field').not.toBe('Suchen');
+      expect(previous, 'the previous stop is a mirrored control').not.toBe('');
+      await page.keyboard.press('Tab');
+      await expect(search).toBeFocused();
+    });
+
+    await test.step('Detail: öffnen, Tab, schließen und Fokus zurück', async () => {
+      const card = ideaCard(page, ideaTitle);
+      await card.focus();
+      await page.keyboard.press('Enter');
+      await expect.poll(() => focusedName(page), 'opening the editor focuses its title').toBe(
+        'Titel',
+      );
+      await page.keyboard.press('Tab');
+      expect(await focusedName(page), 'Tab leaves the title').not.toBe('Titel');
+
+      const back = page.getByRole('button', { name: 'Zurück', exact: true });
+      await back.focus();
+      await page.keyboard.press('Enter');
+      await expect(card).toBeVisible();
+      await expect
+        .poll(() => focusedName(page), 'closing the editor returns focus to the card')
+        .toContain(ideaTitle);
+    });
+
+    await test.step('Board: öffnen, Tab, schließen und Fokus zurück', async () => {
+      const boards = page.getByRole('button', { name: 'Moodboards öffnen', exact: true });
+      await boards.focus();
+      await page.keyboard.press('Enter');
+      const board = page.getByRole('button', { name: boardTitle, exact: true });
+      await expect(board).toBeVisible();
+      await expect
+        .poll(() => focusedName(page), 'opening the list moves focus into it')
+        .toBe('Zurück');
+
+      await board.focus();
+      await page.keyboard.press('Enter');
+      await expect
+        .poll(() => focusedName(page), 'opening the editor focuses its title')
+        .toBe('Moodboard-Titel');
+      await page.keyboard.press('Tab');
+      expect(await focusedName(page), 'Tab leaves the title').not.toBe('Moodboard-Titel');
+
+      const back = page.getByRole('button', { name: 'Zurück', exact: true });
+      await back.focus();
+      await page.keyboard.press('Enter');
+      await expect(board).toBeVisible();
+      await expect
+        .poll(() => focusedName(page), 'closing the editor returns focus to the board card')
+        .toContain(boardTitle);
+    });
+  });
+
   test('Umlaute überstehen Erfassung, Suche und Detailansicht', async ({ page }) => {
     await testLogin(page.request, uniqueUser('a11y-umlaut'));
     await gotoApp(page);
@@ -61,6 +143,11 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     await capture.fill(title);
     await page.getByRole('button', { name: 'Speichern', exact: true }).click();
     await expect(ideaCard(page, title)).toBeVisible();
+    // The confirmation is a live region, so a reader hears it without
+    // moving focus to it.
+    await expect(
+      page.locator('[role="status"]').filter({ hasText: 'Idee festgehalten.' }),
+    ).toBeVisible();
 
     const search = await waitForTextbox(page, 'Suchen');
     await search.fill('Übermütige');
