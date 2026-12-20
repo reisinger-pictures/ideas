@@ -205,8 +205,9 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        Asset, AssetComment, Board, BoardContent, FromJson, Idea, IdeaDetail, LinkStatus, Me,
-        MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
+        AIResult, Asset, AssetComment, Board, BoardContent, FromJson, Idea, IdeaDetail, Job,
+        LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object,
+        to_json,
     };
     use rune::rune_json::Value;
 
@@ -306,6 +307,23 @@ mod web {
                 board: value
                     .get("board")
                     .map(Board::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct JobEnvelope {
+        job: Job,
+    }
+
+    impl FromJson for JobEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                job: value
+                    .get("job")
+                    .map(Job::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -1030,6 +1048,110 @@ mod web {
         });
     }
 
+    /// How often and how long the app waits for an AI answer.
+    const AI_POLL_ATTEMPTS: u32 = 60;
+    const AI_POLL_INTERVAL_MS: i32 = 2000;
+
+    fn ai_job_error(job: &Job) -> String {
+        if job.last_error.trim().is_empty() {
+            "Die KI konnte keinen Vorschlag erzeugen.".to_owned()
+        } else {
+            format!(
+                "Die KI konnte keinen Vorschlag erzeugen ({}).",
+                job.last_error
+            )
+        }
+    }
+
+    /// Polls the job, then the idea detail, until the revision-bound result of
+    /// `kind` appears. A failed job ends the wait with a controlled error.
+    async fn poll_ai(
+        idea_id: &str,
+        kind: &str,
+        baseline: Option<String>,
+        job_id: &str,
+    ) -> Result<AIResult, String> {
+        let job_path = format!("/api/jobs/{job_id}");
+        let idea_path = format!("/api/ideas/{idea_id}");
+        for attempt in 0..AI_POLL_ATTEMPTS {
+            if attempt > 0 {
+                bridge::sleep_ms(AI_POLL_INTERVAL_MS).await;
+            }
+            let job = match send("GET", &job_path, None, None, None).await {
+                Ok(raw) => match parse::<JobEnvelope>(&raw) {
+                    Ok(answer) => answer.job,
+                    Err(_) => continue,
+                },
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized.message()),
+                // A transient network or server error is retried with the next poll.
+                Err(_) => continue,
+            };
+            if job.is_failed() {
+                return Err(ai_job_error(&job));
+            }
+            if !job.is_done() {
+                continue;
+            }
+            match send("GET", &idea_path, None, None, None).await {
+                Ok(raw) => {
+                    let Ok(detail) = parse::<IdeaDetail>(&raw) else {
+                        continue;
+                    };
+                    if let Some(result) = detail
+                        .ai_results
+                        .iter()
+                        .find(|result| result.kind == kind && Some(&result.id) != baseline.as_ref())
+                    {
+                        return Ok(result.clone());
+                    }
+                    return Err(
+                        "Die KI hat kein Ergebnis geliefert. Wurde die Idee zwischenzeitlich geändert?"
+                            .to_owned(),
+                    );
+                }
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized.message()),
+                Err(_) => continue,
+            }
+        }
+        Err("Die KI-Antwort dauert zu lange. Bitte erneut versuchen.".to_owned())
+    }
+
+    /// Enqueues one AI suggestion and applies its result through the state.
+    pub fn request_ai(state: &mut State, idea_id: &str, kind: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.ai.seq;
+        let baseline = state.ai.baseline.clone();
+        let idea_id = idea_id.to_owned();
+        let kind = kind.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let body = to_json(&object([entry("kind", Value::String(kind.clone()))]))
+                .unwrap_or_else(|_| "{}".to_owned());
+            let path = format!("/api/ideas/{idea_id}/ai");
+            let job_id = match send("POST", &path, Some(&csrf), Some(body), None).await {
+                Ok(raw) => match parse::<JobEnvelope>(&raw) {
+                    Ok(answer) => answer.job.id,
+                    Err(_) => {
+                        handle
+                            .update_if(move |s, _| s.apply_ai_requested(seq, Err(ApiError::Parse)));
+                        return;
+                    }
+                },
+                Err(err) => {
+                    handle.update_if(move |s, _| s.apply_ai_requested(seq, Err(err)));
+                    return;
+                }
+            };
+            handle.update_if(move |s, _| s.apply_ai_requested(seq, Ok(())));
+            let result = poll_ai(&idea_id, &kind, baseline, &job_id).await;
+            handle.update_if(move |s, _| s.apply_ai_result(seq, result));
+        });
+    }
+
     /// Deletes the audio asset of the current attempt.
     pub fn delete_dictation_asset(state: &mut State) {
         let Some(handle) = state.handle.clone() else {
@@ -1093,7 +1215,7 @@ pub use web::{
     accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
     delete_idea, dismiss_link_candidates, forget_asset, forget_share, import_link_candidates,
     load_board, load_boards, load_idea, load_ideas, load_me, poll_link_status_now, publish_board,
-    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    request_ai, revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
     start_dictation, start_link_import, upload_link_screenshot,
 };
 
@@ -1128,13 +1250,14 @@ mod native {
     pub fn import_link_candidates(_: &mut State, _: &str) {}
     pub fn dismiss_link_candidates(_: &mut State, _: &str) {}
     pub fn upload_link_screenshot(_: &mut State, _: &str) {}
+    pub fn request_ai(_: &mut State, _: &str, _: &str) {}
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     accept_share, create_board, create_moodboard, delete_board, delete_dictation_asset,
     delete_idea, dismiss_link_candidates, forget_asset, forget_share, import_link_candidates,
     load_board, load_boards, load_idea, load_ideas, load_me, poll_link_status_now, publish_board,
-    revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
+    request_ai, revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
     start_dictation, start_link_import, upload_link_screenshot,
 };
 

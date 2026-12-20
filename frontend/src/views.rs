@@ -7,7 +7,9 @@ use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Idea, LinkCandidate, Load, Route, STATUS_EDIT,
     STATUS_FILTERS, Session, Source, status_label, template_label,
 };
-use crate::state::{CommentDraft, DictationPhase, LinkPhase, SaveState, SectionDraft, State};
+use crate::state::{
+    AiPhase, CommentDraft, DictationPhase, LinkPhase, SaveState, SectionDraft, State,
+};
 
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -868,7 +870,8 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             if detail.is_owner() {
                 content = content
                     .child(link_import_card(state, cx, t, dark))
-                    .child(dictation_card(state, t, dark));
+                    .child(dictation_card(state, t, dark))
+                    .child(ai_card(state, detail, t, dark));
             }
             body = body.child(
                 content
@@ -1635,6 +1638,230 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         | DictationPhase::Deleting => {}
     }
     card.child(actions)
+}
+
+// --- AI suggestions ---------------------------------------------------------
+
+/// The request buttons of the AI card.
+const AI_ACTIONS: [(&str, &str); 3] = [
+    ("title", "Titel vorschlagen"),
+    ("variants", "Varianten anfordern"),
+    ("summary", "Zusammenfassung"),
+];
+
+fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key("ai-card")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(text("KI-Vorschläge").font(type_::TITLE).color(t.text));
+
+    if state.ai_enabled() {
+        card = card.child(
+            text("Hans oder ein OpenAI-kompatibler Adapter ist eingerichtet.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+        let busy = state.ai.busy();
+        let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
+        for (kind, label) in AI_ACTIONS {
+            actions = actions.child(
+                action(
+                    &format!("ai-request-{kind}"),
+                    label,
+                    !busy,
+                    kind == "variants",
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| s.request_ai(kind)),
+            );
+        }
+        card = card.child(actions);
+    } else {
+        card = card.child(
+            el().key("ai-not-configured")
+                .w_full()
+                .padding(8.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .child(
+                    text(crate::state::AI_NOT_CONFIGURED.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+
+    match state.ai.phase {
+        AiPhase::Requesting => {
+            card = card.child(
+                text("Anfrage wird gesendet …".to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        AiPhase::Waiting => {
+            card = card.child(
+                text("Die KI arbeitet … Das kann etwas dauern.".to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        AiPhase::Ready => card = card.child(ai_compare(state, t, dark)),
+        AiPhase::Idle | AiPhase::Error | AiPhase::Unconfigured => {}
+    }
+    if let Some(error) = &state.ai.error {
+        card = card.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, dark)),
+        );
+    }
+    if state.ai.undo.is_some() {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("Vorschlag übernommen.".to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(
+                    action("ai-undo", "Rückgängig", true, false, t, dark)
+                        .on_press(|s: &mut State| s.undo_ai_variant()),
+                )
+                .child(
+                    action("ai-done", "Fertig", true, false, t, dark)
+                        .on_press(|s: &mut State| s.dismiss_ai()),
+                ),
+        );
+    }
+    card.child(ai_results_list(detail, t))
+}
+
+/// The compare view: the original value next to every returned variant.
+fn ai_compare(state: &State, t: Theme, dark: bool) -> El {
+    let mut list = col().key("ai-compare").w_full().gap(6.0).child(
+        text(format!("Original: {}", original_preview(state)))
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    );
+    for (index, variant) in state.ai.variants.iter().enumerate() {
+        let selected = state.ai.selected == Some(index);
+        list = list.child(
+            el().key(format!("ai-variant-{index}"))
+                .role("button")
+                .label(format!("Variante {}", index + 1))
+                .w_full()
+                .padding(10.0)
+                .radius(10.0)
+                .fill(if selected { t.control_track } else { t.card })
+                .on_press(move |s: &mut State| s.select_ai_variant(index))
+                .child(
+                    text(format!("Variante {}", index + 1))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(text(variant.clone()).font(type_::BODY).color(t.text)),
+        );
+    }
+    list.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                action(
+                    "ai-apply",
+                    "Ausgewählte Variante übernehmen",
+                    state.ai.can_apply(),
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.apply_ai_variant()),
+            )
+            .child(
+                action(
+                    "ai-keep-original",
+                    "Original behalten",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.dismiss_ai()),
+            ),
+    )
+}
+
+/// The edited value the variants are compared with, shortened for the header.
+fn original_preview(state: &State) -> String {
+    let source = if state.ai.kind == "title" {
+        &state.detail_title.text
+    } else {
+        &state.detail_body.text
+    };
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return "–".to_owned();
+    }
+    let short: String = trimmed.chars().take(80).collect();
+    if short.chars().count() < trimmed.chars().count() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+/// All stored AI text results of the idea, newest first.
+fn ai_results_list(detail: &crate::models::IdeaDetail, t: Theme) -> El {
+    let mut list = col().key("ai-results").w_full().gap(6.0);
+    let results: Vec<&crate::models::AIResult> = detail.ai_suggestions().collect();
+    if results.is_empty() {
+        return list.child(
+            text("Noch keine KI-Ergebnisse.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for result in results.into_iter().take(10) {
+        let suggestions = result.suggestions();
+        let mut block = col()
+            .key(format!("ai-result-{}", result.id))
+            .w_full()
+            .gap(4.0)
+            .padding(10.0)
+            .radius(10.0)
+            .fill(t.control_track)
+            .child(
+                text(format!(
+                    "{} · Revision {}",
+                    result.kind_label(),
+                    result.revision
+                ))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+            );
+        if suggestions.is_empty() {
+            block = block.child(text(result.content.clone()).font(type_::BODY).color(t.text));
+        } else {
+            for suggestion in suggestions {
+                block = block.child(text(suggestion).font(type_::BODY).color(t.text));
+            }
+        }
+        list = list.child(block);
+    }
+    list
 }
 
 fn assets_section(

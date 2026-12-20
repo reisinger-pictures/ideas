@@ -107,6 +107,8 @@ impl FromJson for User {
 pub struct Me {
     pub user: User,
     pub csrf: String,
+    /// Whether the server has an AI text adapter configured.
+    pub ai_enabled: bool,
 }
 
 impl FromJson for Me {
@@ -118,6 +120,43 @@ impl FromJson for Me {
                 .transpose()?
                 .unwrap_or_default(),
             csrf: string_field(value, "csrf"),
+            ai_enabled: bool_field(value, "ai_enabled"),
+        })
+    }
+}
+
+/// One background job (`GET /api/jobs/{id}`). The payload is never sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Job {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub last_error: String,
+}
+
+impl Job {
+    /// The worker finished the job; its result is stored.
+    pub fn is_done(&self) -> bool {
+        self.status == "done"
+    }
+
+    /// The worker gave up after the last attempt.
+    pub fn is_failed(&self) -> bool {
+        self.status == "failed"
+    }
+}
+
+impl FromJson for Job {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            kind: string_field(value, "kind"),
+            status: string_field(value, "status"),
+            attempts: i32_field(value, "attempts"),
+            max_attempts: i32_field(value, "max_attempts"),
+            last_error: string_field(value, "last_error"),
         })
     }
 }
@@ -421,6 +460,46 @@ impl FromJson for AIResult {
     }
 }
 
+impl AIResult {
+    /// German label of the result kind.
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "title" => "Titel",
+            "tags" => "Tags",
+            "summary" => "Zusammenfassung",
+            "presentation" => "Präsentationstext",
+            "variants" => "Varianten",
+            TRANSCRIPT_KIND => "Transkript",
+            _ => "KI-Ergebnis",
+        }
+    }
+
+    /// The suggestion texts of this result, parsed from its JSON content.
+    /// Invalid or empty content yields no suggestions instead of an error.
+    pub fn suggestions(&self) -> Vec<String> {
+        let Ok(document) = rune_json::parse(&self.content) else {
+            return Vec::new();
+        };
+        let value = document.root().to_value();
+        let texts = match self.kind.as_str() {
+            "tags" => string_array(&value, "tags"),
+            "variants" => string_array(&value, "variants"),
+            "title" => one_text(string_field(&value, "title")),
+            "presentation" => one_text(string_field(&value, "text")),
+            "summary" => one_text(string_field(&value, "summary")),
+            _ => Vec::new(),
+        };
+        texts
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+}
+
+fn one_text(text: String) -> Vec<String> {
+    vec![text]
+}
+
 /// Kind of the AI result that holds a dictation transcript.
 pub const TRANSCRIPT_KIND: &str = "transcript";
 
@@ -447,6 +526,18 @@ impl IdeaDetail {
         self.ai_results
             .iter()
             .find(|result| result.kind == TRANSCRIPT_KIND && !result.content.trim().is_empty())
+    }
+
+    /// The stored AI text results, newest first, without the dictation transcript.
+    pub fn ai_suggestions(&self) -> impl Iterator<Item = &AIResult> {
+        self.ai_results
+            .iter()
+            .filter(|result| result.kind != TRANSCRIPT_KIND)
+    }
+
+    /// The newest stored result of one kind (the list is newest first).
+    pub fn newest_ai_result(&self, kind: &str) -> Option<&AIResult> {
+        self.ai_results.iter().find(|result| result.kind == kind)
     }
 }
 
@@ -1092,6 +1183,82 @@ mod tests {
         let raw = r#"{"idea":{},"ai_results":[{"id":"ai_1","kind":"transcript","content":"  "}]}"#;
         let detail: IdeaDetail = parse_json(raw).expect("detail");
         assert!(detail.transcript().is_none());
+    }
+
+    #[test]
+    fn ai_results_parse_their_suggestion_texts() {
+        let variants = AIResult {
+            kind: "variants".to_owned(),
+            content: r#"{"variants":["Meer bei Nacht","Hafen im Nebel",""]}"#.to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(
+            variants.suggestions(),
+            vec!["Meer bei Nacht", "Hafen im Nebel"]
+        );
+        assert_eq!(variants.kind_label(), "Varianten");
+
+        let title = AIResult {
+            kind: "title".to_owned(),
+            content: r#"{"title":"Sonnenuntergang"}"#.to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(title.suggestions(), vec!["Sonnenuntergang"]);
+
+        let tags = AIResult {
+            kind: "tags".to_owned(),
+            content: r#"{"tags":["meer","strand"]}"#.to_owned(),
+            ..AIResult::default()
+        };
+        assert_eq!(tags.suggestions(), vec!["meer", "strand"]);
+
+        // A broken or unexpected answer yields no suggestions instead of panicking.
+        let broken = AIResult {
+            kind: "variants".to_owned(),
+            content: "kein JSON".to_owned(),
+            ..AIResult::default()
+        };
+        assert!(broken.suggestions().is_empty());
+        let wrong_shape = AIResult {
+            kind: "variants".to_owned(),
+            content: r#"{"title":"falsch"}"#.to_owned(),
+            ..AIResult::default()
+        };
+        assert!(wrong_shape.suggestions().is_empty());
+    }
+
+    #[test]
+    fn detail_lists_ai_suggestions_without_the_transcript() {
+        let raw = r#"{"idea":{},"ai_results":[
+            {"id":"ai_3","revision":2,"kind":"variants","content":"{\"variants\":[\"A\",\"B\"]}"},
+            {"id":"ai_2","revision":2,"kind":"transcript","content":"Hallo"},
+            {"id":"ai_1","revision":1,"kind":"title","content":"{\"title\":\"Alt\"}"}
+        ]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        let kinds: Vec<&str> = detail
+            .ai_suggestions()
+            .map(|result| result.kind.as_str())
+            .collect();
+        assert_eq!(kinds, vec!["variants", "title"]);
+        assert_eq!(
+            detail.newest_ai_result("variants").expect("variants").id,
+            "ai_3"
+        );
+        assert!(detail.newest_ai_result("tags").is_none());
+    }
+
+    #[test]
+    fn me_and_job_parse_the_ai_fields() {
+        let me: Me =
+            parse_json(r#"{"user":{"id":"user_1"},"csrf":"t","ai_enabled":true}"#).expect("me");
+        assert!(me.ai_enabled);
+        let job: Job = parse_json(
+            r#"{"id":"job_1","kind":"ai-variant","status":"failed","attempts":3,"max_attempts":3,"last_error":"AI is not configured"}"#,
+        )
+        .expect("job");
+        assert!(job.is_failed());
+        assert!(!job.is_done());
+        assert_eq!(job.last_error, "AI is not configured");
     }
 
     fn moodboard_idea(id: &str, title: &str, status: &str, cover: &str) -> Idea {

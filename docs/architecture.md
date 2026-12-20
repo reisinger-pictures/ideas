@@ -118,8 +118,16 @@ Layoutmodell wie Vorschau und PDF. *Status: im Baum (`backend/internal/api/publi
 Ergebnisse werden an die Ideen-Revision gebunden, aus der sie entstanden sind; eine verspätete
 Antwort überschreibt keine neuere Bearbeitung. Bestätigte Vorgaben und Ausschlüsse werden nicht
 überschrieben, Rot-markierte Bilder nie gesendet. Ohne KI funktioniert alles andere.
-*Status: Adapter im Baum (`backend/internal/ai`); ohne `IDEAS_AI_*`-Konfiguration bleibt die
-Funktion aus, alles andere läuft weiter.*
+*Status: Adapter und Bedienung im Baum (`backend/internal/ai`, KI-Karte im Ideendetail); ohne
+`IDEAS_AI_*`-Konfiguration bleibt die Funktion aus, alles andere läuft weiter.*
+
+**Hans-Prüfung (I10):** Im Repository liegt keine Hans-Spezifikation oder API-Dokumentation vor.
+Geprüft wurden daher keine Hans-Endpunkte, und es wird keine API-Kompatibilität angenommen. Die
+einzige dokumentierte Anbindung ist der konfigurierbare OpenAI-kompatible Chat-Completions-
+Adapter (`IDEAS_AI_BASE_URL`, `IDEAS_AI_MODEL`, optional `IDEAS_AI_API_KEY`) für Titel, Tags,
+Zusammenfassung, Präsentationstext und Varianten. Zero Data Retention wird nicht vorausgesetzt;
+es gibt keinen stillen Cloud-Fallback. Liegt später eine belastbare Hans-Spezifikation vor, wird
+sie hinter demselben Adapter angebunden.
 
 **E13 · Qualitätsschranken ab dem ersten Commit.**
 `ratchet` prüft Go-, Rust- und Browser-Code gegen eine Baseline; CI läuft bei jedem PR und auf
@@ -191,7 +199,7 @@ Baum erkennbar sind:
 | Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen | Eigentümer; Leser nur freigegebene Felder |
 | Linkimport | Link abrufen, Status, Bildkandidaten ansehen, auswählen, verwerfen | Eigentümer |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
-| KI | Vorschläge und Varianten anfordern, Ergebnis übernehmen | Eigentümer, nur zulässige Assets |
+| KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
 | Interne Freigabe | Leserechte vergeben und widerrufen (`/p/`) | Eigentümer |
 | Veröffentlichung | Vorschau, veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
@@ -228,8 +236,8 @@ Vorhanden:
 - Repository-Grundlage – `AGENTS.md`, `ratchet.config.jsonc`, `ratchet.baseline.json`,
   `scripts/check.sh`, CI-Workflow.
 
-In Arbeit bzw. noch nicht vollständig: Browser-Abnahme der PWA (E2E in CI), Diktat- und
-KI-Bedienung im Frontend sowie Moodboard-Vorlagen. Backup und Restore des Daten-Volumes sind
+In Arbeit bzw. noch nicht vollständig: Browser-Abnahme der PWA (E2E in CI), Diktat-Bedienung im
+Frontend sowie Moodboard-Vorlagen. Backup und Restore des Daten-Volumes sind
 dagegen im Betrieb dokumentiert und im Test nachgewiesen. Der Milestone v0.1.0 führt den
 Detailstand.
 

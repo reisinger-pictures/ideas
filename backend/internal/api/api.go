@@ -84,6 +84,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/assets", s.require(s.uploadAsset))
 	mux.HandleFunc("POST /api/ideas/{id}/assets/{assetID}/comment", s.require(s.commentAsset))
 	mux.HandleFunc("POST /api/ideas/{id}/assets/{assetID}/transcribe", s.require(s.transcribeAsset))
+	mux.HandleFunc("POST /api/ideas/{id}/ai", s.require(s.requestAI))
+	mux.HandleFunc("GET /api/jobs/{id}", s.require(s.getJob))
 	mux.HandleFunc("POST /api/ideas/{id}/tags", s.require(s.setTags))
 	mux.HandleFunc("POST /api/ideas/{id}/grants", s.require(s.createGrant))
 	mux.HandleFunc("GET /api/ideas/{id}/grants", s.require(s.listGrants))
@@ -145,6 +147,9 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 			"display_name": sess.User.DisplayName,
 		},
 		"csrf": sess.CSRF,
+		// The frontend shows the AI card as unavailable instead of offering a
+		// request that the server would refuse.
+		"ai_enabled": s.cfg.AI.Enabled(),
 	})
 }
 

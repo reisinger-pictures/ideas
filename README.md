@@ -34,7 +34,7 @@ umgesetzt.
 | Organisation | Inbox, ausgearbeitet, geplant, umgesetzt, pausiert, verworfen, Archiv, Tags, Favoriten, Volltextsuche | API und Rune-Inbox mit Status, Archiv, Suche, Filtern, Tags und Favoriten im Baum (I06) |
 | Bildnotizen | Pro Bild drei Felder: Übernehmen, Ändern, Vermeiden | API und Detailansicht im Baum; Bedienung wird abgenommen (I09) |
 | Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Backend-Haken `IDEAS_TRANSCRIBE_CMD` und Job im Baum; Bedienung im Frontend offen (I09) |
-| KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter und Jobs im Baum; Bedienung im Frontend offen (I10) |
+| KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter, Jobs und KI-Karte im Ideendetail im Baum (I10) |
 | Moodboards | Automatische Boards in Rune mit drei Vorlagen | Boards, Kapitel und Blöcke im Baum; die drei Vorlagen offen (I11) |
 | Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Im Baum: Vergabe, Widerruf und schreibgeschützte Leseransicht (I12) |
 | Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` (I13) |
