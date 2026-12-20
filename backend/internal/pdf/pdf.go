@@ -21,10 +21,14 @@ import (
 type Doc struct {
 	Title    string
 	Subtitle string
-	// Author is the approved sender shown under the title; empty hides it.
-	Author string
+	// Template is the board template that decides how many images share a row.
+	// Unknown or empty values fall back to one image per row.
+	Template string
 	// Stand is the date of this snapshot; empty hides it.
-	Stand    string
+	Stand string
+	// Intro and Outro are the owner's personal words; empty hides them.
+	Intro    string
+	Outro    string
 	Sections []Section
 }
 
@@ -62,7 +66,9 @@ const (
 	SubtitleText
 	MetaText
 	SectionText
+	IntroText
 	BodyText
+	OutroText
 	CaptionText
 )
 
@@ -76,8 +82,9 @@ type Element struct {
 }
 
 // Elements flattens a document into the ordered elements the renderer draws:
-// the title, the subtitle and then, per section, the section title followed by
-// its text and image blocks in exactly the approved order.
+// the title, the subtitle, the intro note and then, per section, the section
+// title followed by its text and image blocks in exactly the approved order.
+// The outro note and the snapshot note close the document.
 func Elements(d Doc) []Element {
 	var out []Element
 	if t := clean(d.Title); t != "" {
@@ -86,8 +93,11 @@ func Elements(d Doc) []Element {
 	if t := clean(d.Subtitle); t != "" {
 		out = append(out, Element{Kind: TextElement, Style: SubtitleText, Text: t})
 	}
-	if t := metaLine(d.Author, d.Stand); t != "" {
+	if t := metaLine(d.Stand); t != "" {
 		out = append(out, Element{Kind: TextElement, Style: MetaText, Text: t})
+	}
+	if t := cleanParagraphs(d.Intro); t != "" {
+		out = append(out, Element{Kind: TextElement, Style: IntroText, Text: t})
 	}
 	for _, sec := range d.Sections {
 		if t := clean(sec.Title); t != "" {
@@ -106,6 +116,9 @@ func Elements(d Doc) []Element {
 			}
 		}
 	}
+	if t := cleanParagraphs(d.Outro); t != "" {
+		out = append(out, Element{Kind: TextElement, Style: OutroText, Text: t})
+	}
 	// The document is a frozen copy: say so rather than imply live content.
 	out = append(out, Element{Kind: TextElement, Style: CaptionText, Text: snapshotNote})
 	return out
@@ -114,16 +127,12 @@ func Elements(d Doc) []Element {
 // snapshotNote explains that the PDF does not follow later changes.
 const snapshotNote = "Diese PDF ist eine Momentaufnahme der geteilten Seite. Spätere Änderungen erscheinen hier nicht."
 
-// metaLine joins the visible sender and date; empty parts are dropped.
-func metaLine(author, stand string) string {
-	var parts []string
-	if a := clean(author); a != "" {
-		parts = append(parts, "Von "+a)
-	}
+// metaLine shows the date of the snapshot; empty hides the line.
+func metaLine(stand string) string {
 	if s := clean(stand); s != "" {
-		parts = append(parts, "Stand "+s)
+		return "Stand " + s
 	}
-	return strings.Join(parts, " · ")
+	return ""
 }
 
 type textStyle struct {
@@ -135,7 +144,9 @@ var textStyles = map[TextStyle]textStyle{
 	SubtitleText: {size: 11, line: 6},
 	MetaText:     {size: 10, line: 5},
 	SectionText:  {size: 17, line: 9},
+	IntroText:    {size: 11, line: 6},
 	BodyText:     {size: 11, line: 6},
+	OutroText:    {size: 11, line: 6},
 	CaptionText:  {size: 9, line: 5},
 }
 
@@ -148,7 +159,6 @@ func Render(w io.Writer, d Doc) error {
 	p.AddUTF8FontFromBytes("goregular", "", goregular.TTF)
 	p.SetFont("goregular", "", 11)
 	p.SetTitle(clean(d.Title), true)
-	p.SetAuthor(clean(d.Author), true)
 	p.SetSubject("Moodboard", true)
 	p.SetKeywords("Moodboard, Fotografie, Ideen", true)
 	p.SetCreator("Ideas", true)
@@ -172,15 +182,23 @@ func Render(w io.Writer, d Doc) error {
 	textW := contentW - 2*textInset
 
 	imageNo := 0
-	for _, el := range Elements(d) {
+	elements := Elements(d)
+	columns := templateColumns(d.Template)
+	for i := 0; i < len(elements); {
+		el := elements[i]
 		if el.Kind == ImageElement {
-			imageNo++
-			drawImage(p, el.Image, contentW, textW, imageNo)
+			// Consecutive images share a row, as many as the template allows.
+			row := []Image{el.Image}
+			for len(row) < columns && i+len(row) < len(elements) && elements[i+len(row)].Kind == ImageElement {
+				row = append(row, elements[i+len(row)].Image)
+			}
+			imageNo = drawImageRow(p, row, contentW, imageNo)
+			i += len(row)
 			continue
 		}
 		st := textStyles[el.Style]
 		p.SetFont("goregular", "", st.size)
-		if el.Style == SectionText {
+		if el.Style == SectionText || el.Style == OutroText {
 			p.Ln(6)
 		}
 		p.SetX(left + textInset)
@@ -192,7 +210,10 @@ func Render(w io.Writer, d Doc) error {
 			p.Ln(8)
 		case SectionText:
 			p.Ln(4)
+		case OutroText:
+			p.Ln(4)
 		}
+		i++
 	}
 	return p.Output(w)
 }
@@ -209,39 +230,99 @@ func shortText(s string, n int) string {
 	return string(r[:n-1]) + "…"
 }
 
-// drawImage places a cleaned preview so it never runs past the bottom margin:
-// a picture that does not fit the rest of the page starts a new one, and one
-// that is taller than a whole page is scaled down to the content height. The
-// caption stays directly under its image and carries the image number.
-func drawImage(p *fpdf.Fpdf, img Image, contentW, textW float64, no int) {
-	if img.Path == "" {
-		return
+// templateColumns maps a board template to the number of images that share a
+// row. Unknown templates keep the single large picture of the hero layout.
+func templateColumns(template string) int {
+	switch template {
+	case "pairs":
+		return 2
+	case "quiet":
+		return 3
+	default:
+		return 1
 	}
-	cfg, format, err := imageConfig(img.Path)
-	if err != nil {
-		return
+}
+
+// imageGap separates images of one row in millimetres.
+const imageGap = 6.0
+
+// drawImageRow places one template row of images side by side, each with its
+// caption underneath, and returns the next image number. A row that does not
+// fit the rest of the page starts a new one; an image taller than a page is
+// scaled down to the content height.
+func drawImageRow(p *fpdf.Fpdf, imgs []Image, contentW float64, no int) int {
+	if len(imgs) == 0 {
+		return no
 	}
+	colW := (contentW - imageGap*float64(len(imgs)-1)) / float64(len(imgs))
 	_, pageH := p.GetPageSize()
 	left, top, _, bottom := p.GetMargins()
 	maxH := pageH - top - bottom
 	remaining := pageH - bottom - p.GetY()
-	w, h, newPage := fitImage(contentW, float64(cfg.Width), float64(cfg.Height), remaining, maxH)
-	if w <= 0 || h <= 0 {
-		return
+
+	type placed struct {
+		img    Image
+		format string
+		w, h   float64
+		ok     bool
 	}
-	if newPage {
+	row := make([]placed, len(imgs))
+	rowH := 0.0
+	for i, img := range imgs {
+		cfg, format, err := imageConfig(img.Path)
+		if err != nil {
+			continue
+		}
+		w, h, _ := fitImage(colW, float64(cfg.Width), float64(cfg.Height), maxH, maxH)
+		if w <= 0 || h <= 0 {
+			continue
+		}
+		row[i] = placed{img: img, format: format, w: w, h: h, ok: true}
+		if h > rowH {
+			rowH = h
+		}
+	}
+	if rowH <= 0 {
+		return no + len(imgs)
+	}
+	if rowH > remaining {
 		p.AddPage()
 	}
-	p.ImageOptions(img.Path, left, p.GetY(), w, h, false,
-		fpdf.ImageOptions{ImageType: format}, 0, "")
-	p.SetY(p.GetY() + h)
-	if caption := clean(img.Caption); caption != "" {
-		p.SetFont("goregular", "", textStyles[CaptionText].size)
-		p.SetX(left + textInset)
-		p.MultiCell(textW, textStyles[CaptionText].line,
-			fmt.Sprintf("Bild %02d · %s", no, caption), "", "L", false)
+	startY := p.GetY()
+	for i, pl := range row {
+		if !pl.ok {
+			continue
+		}
+		x := left + float64(i)*(colW+imageGap)
+		p.ImageOptions(pl.img.Path, x, startY, pl.w, pl.h, false,
+			fpdf.ImageOptions{ImageType: pl.format}, 0, "")
 	}
-	p.Ln(6)
+	captionY := startY + rowH + 2
+	hasCaption := false
+	maxEnd := captionY
+	p.SetFont("goregular", "", textStyles[CaptionText].size)
+	for i, pl := range row {
+		if !pl.ok {
+			continue
+		}
+		caption := clean(pl.img.Caption)
+		if caption == "" {
+			continue
+		}
+		hasCaption = true
+		p.SetXY(left+float64(i)*(colW+imageGap), captionY)
+		p.MultiCell(colW, textStyles[CaptionText].line,
+			fmt.Sprintf("Bild %02d · %s", no+i, caption), "", "L", false)
+		if end := p.GetY(); end > maxEnd {
+			maxEnd = end
+		}
+	}
+	if hasCaption {
+		p.SetY(maxEnd + 6)
+	} else {
+		p.SetY(startY + rowH + 6)
+	}
+	return no + len(imgs)
 }
 
 // fitImage returns the drawn size of an image at contentW and whether it must

@@ -45,7 +45,9 @@ func (s *Server) setUnlocked(w http.ResponseWriter, publicationID string) error 
 }
 
 type pageView struct {
-	Title    string
+	Title string
+	// Template is the normalized layout name; the page styles it.
+	Template string
 	Intro    string
 	Outro    string
 	PDFURL   string
@@ -58,8 +60,11 @@ type sectionView struct {
 }
 
 type blockView struct {
-	Kind     string
-	Text     string
+	Kind string
+	Text string
+	// Alt is the alternative text of an image. A caption already describes
+	// the picture, so the alt stays empty then and only one of both is read.
+	Alt      string
 	ImageURL string
 }
 
@@ -89,7 +94,13 @@ func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
 // pageViewFor maps a snapshot to the guest page model. The two URL callbacks
 // are the only difference between the public page and the owner preview.
 func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string, pdfURL string) pageView {
-	view := pageView{Title: snap.Title, Intro: snap.Intro, Outro: snap.Outro, PDFURL: pdfURL}
+	view := pageView{
+		Title:    snap.Title,
+		Template: templateName(snap.Template),
+		Intro:    snap.Intro,
+		Outro:    snap.Outro,
+		PDFURL:   pdfURL,
+	}
 	for _, sec := range snap.Sections {
 		sv := sectionView{Title: sec.Title}
 		for _, b := range sec.Blocks {
@@ -102,9 +113,15 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 				if b.AssetID == "" {
 					continue
 				}
+				alt := "Foto aus dem Moodboard"
+				if strings.TrimSpace(b.Text) != "" {
+					// The caption under the image already says the same.
+					alt = ""
+				}
 				sv.Blocks = append(sv.Blocks, blockView{
 					Kind:     "image",
 					Text:     b.Text,
+					Alt:      alt,
 					ImageURL: mediaURL(b.AssetID),
 				})
 			}
@@ -112,6 +129,17 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 		view.Sections = append(view.Sections, sv)
 	}
 	return view
+}
+
+// templateName keeps the known board templates and falls back to the hero
+// layout, so a stored value never becomes an arbitrary CSS class.
+func templateName(template string) string {
+	switch template {
+	case "pairs", "quiet":
+		return template
+	default:
+		return "hero"
+	}
 }
 
 // Password guessing against a guest link is bounded per publication and

@@ -292,21 +292,90 @@ func streams(data []byte) [][]byte {
 	}
 }
 
-func TestElementsCarrySenderAndStand(t *testing.T) {
-	got := Elements(Doc{Title: "Titel", Author: "Anna Beispiel", Stand: "2026-12-20"})
+func TestElementsCarryStand(t *testing.T) {
+	got := Elements(Doc{Title: "Titel", Stand: "2026-12-20"})
 	var meta string
 	for _, el := range got {
 		if el.Style == MetaText {
 			meta = el.Text
 		}
 	}
-	if meta != "Von Anna Beispiel · Stand 2026-12-20" {
+	if meta != "Stand 2026-12-20" {
 		t.Fatalf("meta = %q", meta)
 	}
 
-	// Without a sender or date the line disappears; the snapshot note stays.
+	// Without a date the line disappears; the snapshot note stays.
 	bare := Elements(Doc{Title: "Titel"})
 	if len(bare) != 2 || bare[1].Text != snapshotNote {
 		t.Fatalf("bare elements = %+v", bare)
+	}
+}
+
+func TestElementsCarryIntroAndOutro(t *testing.T) {
+	got := Elements(Doc{
+		Title: "Titel",
+		Intro: "Willkommen\nzum Moodboard",
+		Outro: "Danke fürs Schauen",
+		Sections: []Section{{
+			Title:  "Kapitel",
+			Blocks: []Block{{Text: "Inhalt"}},
+		}},
+	})
+	var styles []TextStyle
+	var texts []string
+	for _, el := range got {
+		if el.Kind == TextElement {
+			styles = append(styles, el.Style)
+			texts = append(texts, el.Text)
+		}
+	}
+	want := []TextStyle{TitleText, IntroText, SectionText, BodyText, OutroText, CaptionText}
+	if len(styles) != len(want) {
+		t.Fatalf("styles = %v, want %v", styles, want)
+	}
+	for i := range want {
+		if styles[i] != want[i] {
+			t.Fatalf("style %d = %d, want %d", i, styles[i], want[i])
+		}
+	}
+	if texts[1] != "Willkommen\nzum Moodboard" || texts[4] != "Danke fürs Schauen" {
+		t.Fatalf("intro/outro text = %q / %q", texts[1], texts[4])
+	}
+}
+
+func TestTemplateColumns(t *testing.T) {
+	cases := map[string]int{"": 1, "hero": 1, "pairs": 2, "quiet": 3, "custom": 1}
+	for template, want := range cases {
+		if got := templateColumns(template); got != want {
+			t.Errorf("templateColumns(%q) = %d, want %d", template, got, want)
+		}
+	}
+}
+
+func TestPairsTemplateDrawsImagesSideBySide(t *testing.T) {
+	dir := t.TempDir()
+	doc := Doc{
+		Title:    "Paare",
+		Template: "pairs",
+		Sections: []Section{{Title: "Bilder", Blocks: []Block{
+			{Image: &Image{Path: writeJPEG(t, dir, 0, 800, 600), Caption: "Eins"}},
+			{Image: &Image{Path: writeJPEG(t, dir, 1, 800, 600), Caption: "Zwei"}},
+		}}},
+	}
+	boxes := imageBoxes(render(t, doc))
+	if len(boxes) != 2 {
+		t.Fatalf("placed images = %d, want 2", len(boxes))
+	}
+	// imageBoxes returns [width, height, x, y] in points.
+	if boxes[0][2] >= boxes[1][2] {
+		t.Fatalf("images are not side by side: %v %v", boxes[0], boxes[1])
+	}
+	if boxes[0][3] != boxes[1][3] {
+		t.Fatalf("images of one pair start at different heights: %v %v", boxes[0], boxes[1])
+	}
+	// Two columns never use the full content width of one hero image.
+	const mmPt = 72.0 / 25.4
+	if boxes[0][0] >= 174*mmPt {
+		t.Fatalf("pair image is not narrower: width %v", boxes[0][0])
 	}
 }

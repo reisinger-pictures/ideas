@@ -1191,7 +1191,9 @@ func TestPublicationPDFKeepsBlockOrder(t *testing.T) {
 		t.Fatalf("put board = %d", resp.StatusCode)
 	}
 	resp.Body.Close()
-	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{"password": ""})
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications", map[string]any{
+		"password": "", "intro": "Willkommen im Sommer", "outro": "Danke fürs Schauen",
+	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("publish = %d", resp.StatusCode)
 	}
@@ -1199,14 +1201,22 @@ func TestPublicationPDFKeepsBlockOrder(t *testing.T) {
 
 	pdf := []byte(body(t, a.do(a.newClient(), http.MethodGet, "/p/"+token+"/pdf", nil, nil, "")))
 	page := pdfPageContent(pdf)
+	intro := bytes.Index(page, utf16be("Willkommen im Sommer"))
 	before := bytes.Index(page, utf16be("Vorher"))
 	image := bytes.Index(page, []byte(" Do Q"))
 	after := bytes.Index(page, utf16be("Nachher"))
-	if before < 0 || image < 0 || after < 0 {
-		t.Fatalf("missing parts in the PDF content: before=%d image=%d after=%d", before, image, after)
+	outro := bytes.Index(page, utf16be("Danke fürs Schauen"))
+	if intro < 0 || before < 0 || image < 0 || after < 0 || outro < 0 {
+		t.Fatalf("missing parts in the PDF content: intro=%d before=%d image=%d after=%d outro=%d",
+			intro, before, image, after, outro)
 	}
-	if !(before < image && image < after) {
-		t.Fatalf("block order changed: text=%d image=%d text=%d", before, image, after)
+	if !(intro < before && before < image && image < after && after < outro) {
+		t.Fatalf("PDF order changed: intro=%d text=%d image=%d text=%d outro=%d",
+			intro, before, image, after, outro)
+	}
+	// The guest PDF is anonymous: the owner's display name never reaches it.
+	if bytes.Contains(page, utf16be("Nutzer alice@example.test")) {
+		t.Fatalf("the PDF leaks the owner's display name")
 	}
 }
 
