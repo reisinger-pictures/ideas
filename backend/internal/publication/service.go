@@ -34,8 +34,11 @@ var (
 
 // Snapshot is the immutable stand of a board at publish time.
 type Snapshot struct {
-	Version   int       `json:"version"`
-	Title     string    `json:"title"`
+	Version int    `json:"version"`
+	Title   string `json:"title"`
+	// Author is the public sender identity captured at publish time. It is a
+	// display name, never the account address.
+	Author    string    `json:"author,omitempty"`
 	Template  string    `json:"template"`
 	CreatedAt string    `json:"created_at"`
 	Sections  []Section `json:"sections"`
@@ -101,6 +104,7 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID string) (Built, er
 		Snapshot: Snapshot{
 			Version:   1,
 			Title:     board.Title,
+			Author:    s.authorName(ctx, ownerID),
 			Template:  board.Template,
 			CreatedAt: store.Now(),
 		},
@@ -294,7 +298,12 @@ func (s *Service) PreviewPDF(b Built) ([]byte, error) {
 }
 
 func renderPDF(snap Snapshot, imagePath func(assetID string) (string, bool)) ([]byte, error) {
-	doc := pdf.Doc{Title: snap.Title, Subtitle: "Moodboard"}
+	doc := pdf.Doc{
+		Title:    snap.Title,
+		Subtitle: "Moodboard",
+		Author:   snap.Author,
+		Stand:    snapshotDate(snap.CreatedAt),
+	}
 	for _, sec := range snap.Sections {
 		out := pdf.Section{Title: sec.Title}
 		for _, b := range sec.Blocks {
@@ -319,6 +328,24 @@ func renderPDF(snap Snapshot, imagePath func(assetID string) (string, bool)) ([]
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// snapshotDate keeps the day of the publish timestamp for the document head.
+func snapshotDate(value string) string {
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return t.Format("2006-01-02")
+	}
+	return value
+}
+
+// authorName is the public sender identity: the display name, never the
+// account address. An unknown account leaves the line out.
+func (s *Service) authorName(ctx context.Context, ownerID string) string {
+	u, err := s.Store.UserByID(ctx, ownerID)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(u.DisplayName)
 }
 
 // PDFForToken resolves a public token and renders its PDF.

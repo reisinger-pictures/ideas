@@ -4,6 +4,7 @@
 package pdf
 
 import (
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -20,6 +21,10 @@ import (
 type Doc struct {
 	Title    string
 	Subtitle string
+	// Author is the approved sender shown under the title; empty hides it.
+	Author string
+	// Stand is the date of this snapshot; empty hides it.
+	Stand    string
 	Sections []Section
 }
 
@@ -55,6 +60,7 @@ type TextStyle int
 const (
 	TitleText TextStyle = iota
 	SubtitleText
+	MetaText
 	SectionText
 	BodyText
 	CaptionText
@@ -80,6 +86,9 @@ func Elements(d Doc) []Element {
 	if t := clean(d.Subtitle); t != "" {
 		out = append(out, Element{Kind: TextElement, Style: SubtitleText, Text: t})
 	}
+	if t := metaLine(d.Author, d.Stand); t != "" {
+		out = append(out, Element{Kind: TextElement, Style: MetaText, Text: t})
+	}
 	for _, sec := range d.Sections {
 		if t := clean(sec.Title); t != "" {
 			out = append(out, Element{Kind: TextElement, Style: SectionText, Text: t})
@@ -97,7 +106,24 @@ func Elements(d Doc) []Element {
 			}
 		}
 	}
+	// The document is a frozen copy: say so rather than imply live content.
+	out = append(out, Element{Kind: TextElement, Style: CaptionText, Text: snapshotNote})
 	return out
+}
+
+// snapshotNote explains that the PDF does not follow later changes.
+const snapshotNote = "Diese PDF ist eine Momentaufnahme der geteilten Seite. Spätere Änderungen erscheinen hier nicht."
+
+// metaLine joins the visible sender and date; empty parts are dropped.
+func metaLine(author, stand string) string {
+	var parts []string
+	if a := clean(author); a != "" {
+		parts = append(parts, "Von "+a)
+	}
+	if s := clean(stand); s != "" {
+		parts = append(parts, "Stand "+s)
+	}
+	return strings.Join(parts, " · ")
 }
 
 type textStyle struct {
@@ -107,7 +133,8 @@ type textStyle struct {
 var textStyles = map[TextStyle]textStyle{
 	TitleText:    {size: 20, line: 9},
 	SubtitleText: {size: 11, line: 6},
-	SectionText:  {size: 15, line: 8},
+	MetaText:     {size: 10, line: 5},
+	SectionText:  {size: 17, line: 9},
 	BodyText:     {size: 11, line: 6},
 	CaptionText:  {size: 9, line: 5},
 }
@@ -121,36 +148,72 @@ func Render(w io.Writer, d Doc) error {
 	p.AddUTF8FontFromBytes("goregular", "", goregular.TTF)
 	p.SetFont("goregular", "", 11)
 	p.SetTitle(clean(d.Title), true)
+	p.SetAuthor(clean(d.Author), true)
+	p.SetSubject("Moodboard", true)
+	p.SetKeywords("Moodboard, Fotografie, Ideen", true)
 	p.SetCreator("Ideas", true)
-	p.SetAuthor("", true)
+	// German document language so screen readers pick the right voice.
+	p.SetLang("de-DE")
+	shortTitle := shortText(clean(d.Title), 48)
+	p.AliasNbPages("{nb}")
+	p.SetFooterFunc(func() {
+		p.SetY(-14)
+		p.SetFont("goregular", "", 8)
+		label := fmt.Sprintf("%s · Seite %d von {nb}", shortTitle, p.PageNo())
+		p.CellFormat(0, 10, label, "", 0, "C", false, 0, "")
+	})
 	p.AddPage()
 
 	pageW, _ := p.GetPageSize()
 	left, _, right, _ := p.GetMargins()
 	contentW := pageW - left - right
+	// Images may use the full content width; running text is inset so a line
+	// stays in the 65-80 character range that reads well at 11 pt.
+	textW := contentW - 2*textInset
 
+	imageNo := 0
 	for _, el := range Elements(d) {
 		if el.Kind == ImageElement {
-			drawImage(p, el.Image, contentW)
+			imageNo++
+			drawImage(p, el.Image, contentW, textW, imageNo)
 			continue
 		}
 		st := textStyles[el.Style]
 		p.SetFont("goregular", "", st.size)
-		p.MultiCell(contentW, st.line, el.Text, "", "L", false)
+		if el.Style == SectionText {
+			p.Ln(6)
+		}
+		p.SetX(left + textInset)
+		p.MultiCell(textW, st.line, el.Text, "", "L", false)
 		switch el.Style {
 		case TitleText, SubtitleText:
 			p.Ln(6)
+		case MetaText:
+			p.Ln(8)
 		case SectionText:
-			p.Ln(2)
+			p.Ln(4)
 		}
 	}
 	return p.Output(w)
 }
 
+// textInset is the extra margin that narrows running text on each side.
+const textInset = 12.0
+
+// shortText cuts s to at most n runes with an ellipsis.
+func shortText(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
 // drawImage places a cleaned preview so it never runs past the bottom margin:
 // a picture that does not fit the rest of the page starts a new one, and one
-// that is taller than a whole page is scaled down to the content height.
-func drawImage(p *fpdf.Fpdf, img Image, contentW float64) {
+// that is taller than a whole page is scaled down to the content height. The
+// caption stays directly under its image and carries the image number.
+func drawImage(p *fpdf.Fpdf, img Image, contentW, textW float64, no int) {
 	if img.Path == "" {
 		return
 	}
@@ -172,11 +235,13 @@ func drawImage(p *fpdf.Fpdf, img Image, contentW float64) {
 	p.ImageOptions(img.Path, left, p.GetY(), w, h, false,
 		fpdf.ImageOptions{ImageType: format}, 0, "")
 	p.SetY(p.GetY() + h)
-	if img.Caption != "" {
+	if caption := clean(img.Caption); caption != "" {
 		p.SetFont("goregular", "", textStyles[CaptionText].size)
-		p.MultiCell(contentW, textStyles[CaptionText].line, clean(img.Caption), "", "L", false)
+		p.SetX(left + textInset)
+		p.MultiCell(textW, textStyles[CaptionText].line,
+			fmt.Sprintf("Bild %02d · %s", no, caption), "", "L", false)
 	}
-	p.Ln(4)
+	p.Ln(6)
 }
 
 // fitImage returns the drawn size of an image at contentW and whether it must

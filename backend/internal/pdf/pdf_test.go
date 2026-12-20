@@ -53,6 +53,7 @@ func TestElementsPreserveOrderAndParagraphs(t *testing.T) {
 		{TextElement, SectionText, "Kapitel zwei"},
 		{ImageElement, 0, ""},
 		{TextElement, BodyText, "Noch ein Absatz"},
+		{TextElement, CaptionText, snapshotNote},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("elements = %d, want %d: %+v", len(got), len(want), got)
@@ -288,5 +289,24 @@ func streams(data []byte) [][]byte {
 			out = append(out, raw)
 		}
 		data = data[j+len("endstream"):]
+	}
+}
+
+func TestElementsCarrySenderAndStand(t *testing.T) {
+	got := Elements(Doc{Title: "Titel", Author: "Anna Beispiel", Stand: "2026-12-20"})
+	var meta string
+	for _, el := range got {
+		if el.Style == MetaText {
+			meta = el.Text
+		}
+	}
+	if meta != "Von Anna Beispiel · Stand 2026-12-20" {
+		t.Fatalf("meta = %q", meta)
+	}
+
+	// Without a sender or date the line disappears; the snapshot note stays.
+	bare := Elements(Doc{Title: "Titel"})
+	if len(bare) != 2 || bare[1].Text != snapshotNote {
+		t.Fatalf("bare elements = %+v", bare)
 	}
 }
