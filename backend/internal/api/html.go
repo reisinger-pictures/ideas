@@ -1,9 +1,9 @@
 package api
 
 const sharedCSS = `
-:root { color-scheme: light dark; --bg: #faf8f5; --fg: #1d1b19; --muted: #6b6560; --card: #ffffff; --line: #e6e0d8; }
+:root { color-scheme: light dark; --bg: #faf8f5; --fg: #1d1b19; --muted: #6b6560; --card: #ffffff; --line: #e6e0d8; --danger: #8c1d18; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #171614; --fg: #f2eeE8; --muted: #a8a29a; --card: #211f1c; --line: #35312c; }
+  :root { --bg: #171614; --fg: #f2eeE8; --muted: #a8a29a; --card: #211f1c; --line: #35312c; --danger: #ffb4ab; }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
@@ -19,6 +19,20 @@ figcaption { padding: 10px 12px; color: var(--muted); font-size: 0.92rem; }
 p.text { margin: 0 0 14px; white-space: pre-wrap; }
 p.intro { margin: 0 0 28px; white-space: pre-wrap; }
 p.outro { margin: 32px 0 0; white-space: pre-wrap; }
+/* The board template decides how many pictures share a row. Text and
+   headings always span the full width; each figure keeps its own cell. */
+body.template-pairs section,
+body.template-quiet section { display: grid; gap: 0 16px; align-items: start; }
+body.template-pairs section { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+body.template-quiet section { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+body.template-pairs section > *,
+body.template-quiet section > * { grid-column: 1 / -1; }
+body.template-pairs section figure,
+body.template-quiet section figure { grid-column: auto; }
+@media (max-width: 640px) {
+  body.template-pairs section,
+  body.template-quiet section { grid-template-columns: minmax(0, 1fr); }
+}
 footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); }
 footer a { color: inherit; }
 footer.closing { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
@@ -26,9 +40,11 @@ footer.closing .meta { color: var(--muted); margin: 0; font-size: 0.9rem; }
 footer.closing a.pdf { display: inline-block; padding: 10px 16px; border: 1px solid var(--line); border-radius: 999px; text-decoration: none; background: var(--card); }
 form.unlock { max-width: 360px; margin: 15vh auto 0; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
 form.unlock h1 { font-size: 1.2rem; margin: 0 0 16px; }
+form.unlock label { display: block; margin: 0 0 6px; font-size: 0.92rem; }
 form.unlock input { width: 100%; padding: 10px 12px; font-size: 1rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+form.unlock input[aria-invalid="true"] { border-color: var(--danger); }
 form.unlock button { margin-top: 12px; width: 100%; padding: 10px 12px; font-size: 1rem; border: 0; border-radius: 8px; background: var(--fg); color: var(--bg); cursor: pointer; }
-form.unlock .error { color: #b3261e; margin: 12px 0 0; font-size: 0.92rem; }
+form.unlock .error { color: var(--danger); margin: 12px 0 0; font-size: 0.92rem; }
 .notfound { max-width: 520px; margin: 18vh auto 0; text-align: center; }
 `
 
@@ -41,7 +57,7 @@ const publicPageHTML = `<!doctype html>
 <title>{{.Title}} – Ideen</title>
 <style>` + sharedCSS + `</style>
 </head>
-<body>
+<body class="template-{{.Template}}">
 <main>
 <header>
 <h1>{{.Title}}</h1>
@@ -56,7 +72,7 @@ const publicPageHTML = `<!doctype html>
 <p class="text">{{.Text}}</p>
 {{else if .ImageURL}}
 <figure>
-<img src="{{.ImageURL}}" alt="{{.Text}}" loading="lazy">
+<img src="{{.ImageURL}}" alt="{{.Alt}}" loading="lazy">
 {{if .Text}}<figcaption>{{.Text}}</figcaption>{{end}}
 </figure>
 {{end}}
@@ -86,9 +102,10 @@ const unlockPageHTML = `<!doctype html>
 <main>
 <form class="unlock" method="post" action="/p/{{.Token}}/unlock">
 <h1>Dieses Moodboard ist geschützt</h1>
-<input type="password" name="password" placeholder="Passwort" required autofocus>
+<label for="unlock-password">Passwort</label>
+<input id="unlock-password" type="password" name="password" autocomplete="current-password" required autofocus{{if .Error}} aria-invalid="true" aria-describedby="unlock-error"{{end}}>
 <button type="submit">Ansehen</button>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if .Error}}<p class="error" id="unlock-error" role="alert">{{.Error}}</p>{{end}}
 </form>
 </main>
 </body>

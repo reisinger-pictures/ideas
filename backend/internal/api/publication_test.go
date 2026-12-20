@@ -117,6 +117,87 @@ func TestPreviewMatchesPublishedPage(t *testing.T) {
 	}
 }
 
+func TestGuestPageFollowsTemplateAndKeepsAltDistinct(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Vorlagen")["id"].(string)
+	up := a.upload(alice, ideaID, "strand.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	boardID := a.newBoard(alice, ideaID)
+
+	resp := a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, map[string]any{
+		"template": "pairs",
+		"sections": []map[string]any{{
+			"title": "Kapitel", "kind": "gallery",
+			"blocks": []map[string]any{
+				{"kind": "image", "asset_id": assetID, "text": "Strandbild"},
+				{"kind": "image", "asset_id": assetID},
+			},
+		}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	token := a.publishBoardID(alice, boardID, "")["token"].(string)
+	page := body(t, a.do(a.newClient(), http.MethodGet, "/p/"+token, nil, nil, ""))
+	if !strings.Contains(page, `class="template-pairs"`) {
+		t.Fatalf("guest page ignores the board template: %s", page)
+	}
+	// A caption is already read by the figcaption, so the image must not
+	// repeat it as alt text. An uncaptioned image gets a generic alt instead.
+	if !strings.Contains(page, `alt=""`) {
+		t.Fatalf("captioned image repeats its caption as alt text: %s", page)
+	}
+	if !strings.Contains(page, `alt="Foto aus dem Moodboard"`) {
+		t.Fatalf("uncaptioned image has no alt text: %s", page)
+	}
+}
+
+func TestUnlockPageIsAccessibleAndThemeAware(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Geschützt")["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	token := a.publishBoard(alice, ideaID, assetID, "geheim")["token"].(string)
+
+	guest := a.newClient()
+	page := body(t, a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""))
+	for _, want := range []string{
+		`<label for="unlock-password">Passwort</label>`,
+		`id="unlock-password"`,
+		`autocomplete="current-password"`,
+		// The error color is a theme variable, not a fixed dark red.
+		`--danger: #8c1d18`,
+		`--danger: #ffb4ab`,
+		`color: var(--danger)`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("unlock page misses %q: %s", want, page)
+		}
+	}
+
+	resp := a.do(guest, http.MethodPost, "/p/"+token+"/unlock",
+		strings.NewReader(url.Values{"password": {"falsch"}}.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password = %d", resp.StatusCode)
+	}
+	failed := body(t, resp)
+	for _, want := range []string{
+		`aria-invalid="true"`,
+		`aria-describedby="unlock-error"`,
+		`id="unlock-error"`,
+		`role="alert"`,
+		"Das Passwort ist nicht korrekt.",
+	} {
+		if !strings.Contains(failed, want) {
+			t.Fatalf("error page misses %q: %s", want, failed)
+		}
+	}
+}
+
 func TestPublicPDFAfterRevoke(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")

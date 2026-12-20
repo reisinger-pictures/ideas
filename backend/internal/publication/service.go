@@ -36,9 +36,8 @@ var (
 type Snapshot struct {
 	Version int    `json:"version"`
 	Title   string `json:"title"`
-	// Author is the public sender identity captured at publish time. It is a
-	// display name, never the account address.
-	Author    string `json:"author,omitempty"`
+	// Template is the board layout the owner chose; the guest page and the PDF
+	// follow it.
 	Template  string `json:"template"`
 	CreatedAt string `json:"created_at"`
 	// Intro and Outro are the owner's optional personal words on the guest
@@ -108,7 +107,6 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID, intro, outro stri
 		Snapshot: Snapshot{
 			Version:   1,
 			Title:     board.Title,
-			Author:    s.authorName(ctx, ownerID),
 			Template:  board.Template,
 			CreatedAt: store.Now(),
 			Intro:     intro,
@@ -307,8 +305,10 @@ func renderPDF(snap Snapshot, imagePath func(assetID string) (string, bool)) ([]
 	doc := pdf.Doc{
 		Title:    snap.Title,
 		Subtitle: "Moodboard",
-		Author:   snap.Author,
+		Template: snap.Template,
 		Stand:    snapshotDate(snap.CreatedAt),
+		Intro:    snap.Intro,
+		Outro:    snap.Outro,
 	}
 	for _, sec := range snap.Sections {
 		out := pdf.Section{Title: sec.Title}
@@ -342,16 +342,6 @@ func snapshotDate(value string) string {
 		return t.Format("2006-01-02")
 	}
 	return value
-}
-
-// authorName is the public sender identity: the display name, never the
-// account address. An unknown account leaves the line out.
-func (s *Service) authorName(ctx context.Context, ownerID string) string {
-	u, err := s.Store.UserByID(ctx, ownerID)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(u.DisplayName)
 }
 
 // PDFForToken resolves a public token and renders its PDF.
