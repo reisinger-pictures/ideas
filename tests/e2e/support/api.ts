@@ -18,7 +18,10 @@ export const routes = {
   ideas: '/api/ideas',
   idea: (id: string) => `/api/ideas/${id}`,
   ideaAssets: (id: string) => `/api/ideas/${id}/assets`,
+  ideaGrants: (id: string) => `/api/ideas/${id}/grants`,
+  ideaGrant: (id: string, userId: string) => `/api/ideas/${id}/grants/${userId}`,
   assetPreview: (id: string) => `/api/assets/${id}/preview`,
+  assetYellowApproval: (id: string) => `/api/assets/${id}/yellow-approval`,
   boards: '/api/boards',
   board: (id: string) => `/api/boards/${id}`,
   boardContent: (id: string) => `/api/boards/${id}`,
@@ -158,6 +161,76 @@ export async function uploadAsset(
   return (await res.json()) as Json;
 }
 
+/** The entity inside an `{asset: ...}` / `{idea: ...}` / `{board: ...}` envelope. */
+export function unwrap(raw: Json, key: string): Json {
+  const inner = raw[key];
+  return inner && typeof inner === 'object' ? (inner as Json) : raw;
+}
+
+export interface Grant {
+  user_id: string;
+  email: string;
+  /** ISO timestamp once the grant was withdrawn, else empty/absent. */
+  revoked_at?: string;
+}
+
+export async function grantIdea(
+  request: APIRequestContext,
+  ideaId: string,
+  email: string,
+): Promise<Grant> {
+  const { csrf } = await me(request);
+  const res = await request.post(routes.ideaGrants(ideaId), {
+    headers: csrfHeader(csrf),
+    data: { email },
+  });
+  expect(res, `POST ${routes.ideaGrants(ideaId)}`).toBeOK();
+  return (await res.json()) as Grant;
+}
+
+export async function listGrants(
+  request: APIRequestContext,
+  ideaId: string,
+): Promise<Grant[]> {
+  const res = await request.get(routes.ideaGrants(ideaId));
+  expect(res, `GET ${routes.ideaGrants(ideaId)}`).toBeOK();
+  const raw = (await res.json()) as Json;
+  return (raw.grants ?? []) as Grant[];
+}
+
+export async function revokeIdeaGrant(
+  request: APIRequestContext,
+  ideaId: string,
+  userId: string,
+): Promise<void> {
+  const { csrf } = await me(request);
+  const res = await request.delete(routes.ideaGrant(ideaId, userId), {
+    headers: csrfHeader(csrf),
+  });
+  expect([200, 204], 'DELETE a grant').toContain(res.status());
+}
+
+/** Raw approval call, so a red asset can be checked as rejected. */
+export async function approveYellowRaw(
+  request: APIRequestContext,
+  assetId: string,
+): Promise<APIResponse> {
+  const { csrf } = await me(request);
+  return request.post(routes.assetYellowApproval(assetId), {
+    headers: csrfHeader(csrf),
+  });
+}
+
+/** Owner approval of the anonymized preview of a yellow marked asset. */
+export async function approveYellow(
+  request: APIRequestContext,
+  assetId: string,
+): Promise<Json> {
+  const res = await approveYellowRaw(request, assetId);
+  expect(res, `POST ${routes.assetYellowApproval(assetId)}`).toBeOK();
+  return (await res.json()) as Json;
+}
+
 function mimeTypeOf(filePath: string): string {
   switch (extname(filePath).toLowerCase()) {
     case '.png':
@@ -179,6 +252,19 @@ export async function createBoard(request: APIRequestContext, title: string): Pr
   const raw = (await res.json()) as Json;
   // The API wraps the board in an envelope; callers expect the board itself.
   return (raw.board ?? raw) as Json;
+}
+
+/** GET one board, unwrapped from its envelope. */
+export async function getBoard(request: APIRequestContext, boardId: string): Promise<Json> {
+  const res = await request.get(routes.board(boardId));
+  expect(res, `GET ${routes.board(boardId)}`).toBeOK();
+  return unwrap((await res.json()) as Json, 'board');
+}
+
+export async function listBoards(request: APIRequestContext): Promise<Json[]> {
+  const res = await request.get(routes.boards);
+  expect(res, 'GET /api/boards').toBeOK();
+  return asItems(await res.json());
 }
 
 /** Replace the sections and blocks of a board (same shape as the store). */

@@ -31,6 +31,35 @@ export function mirror(page: Page): Locator {
   return page.locator('[data-rune-a11y]');
 }
 
+export function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * The inbox card of one idea. Its accessible name is
+ * "<title>: <status>" (or "Auswählen: <title>" in selection mode).
+ */
+export function ideaCard(page: Page, title: string): Locator {
+  return page.getByRole('button', { name: new RegExp(`^(Auswählen: )?${escapeRegExp(title)}`) });
+}
+
+/** Wait for a mirrored text field with this accessible name and return it. */
+export async function waitForTextbox(page: Page, name: string, timeout = 20_000): Promise<Locator> {
+  const locator = page.getByRole('textbox', { name, exact: true });
+  await expect(locator.first()).toBeVisible({ timeout });
+  return locator;
+}
+
+/** Click a mirrored control when it exists; false instead of a hard failure. */
+export async function tryClick(locator: Locator, timeout = 5_000): Promise<boolean> {
+  try {
+    await locator.click({ timeout });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fill the first mirrored text field and submit it.
  * Returns false when the UI has no mirrored capture control yet.

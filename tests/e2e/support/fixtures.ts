@@ -18,7 +18,7 @@ export const fixtures = {
   /** Red-ish image whose "-Rot" file name marks it red. */
   red: path.join(generatedDir, 'synthetic-Rot.png'),
   /** Yellow-ish image for the anonymized-preview path. */
-  yellow: path.join(generatedDir, 'synthetic-Gelb.png'),
+  yellow: path.join(generatedDir, 'synthetic-yellow.png'),
   /** Truncated PNG: must be rejected, never crash the server. */
   broken: path.join(generatedDir, 'broken.png'),
   /** Long German text for a text capture. */

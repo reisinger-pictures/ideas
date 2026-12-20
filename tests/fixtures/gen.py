@@ -28,8 +28,11 @@ def chunk(tag: bytes, data: bytes) -> bytes:
     )
 
 
-def png(width: int, height: int, pixel) -> bytes:
-    """Encode an 8-bit RGB PNG; `pixel(x, y)` returns an (r, g, b) tuple."""
+def png(width: int, height: int, pixel, extra: bytes = b"") -> bytes:
+    """Encode an 8-bit RGB PNG; `pixel(x, y)` returns an (r, g, b) tuple.
+
+    `extra` is appended after IHDR as already-encoded chunks (metadata).
+    """
     rows = bytearray()
     for y in range(height):
         rows.append(0)  # filter type 0 (none) per scanline
@@ -39,9 +42,23 @@ def png(width: int, height: int, pixel) -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
+        + extra
         + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
         + chunk(b"IEND", b"")
     )
+
+
+def itxt(keyword: bytes, text: bytes) -> bytes:
+    """An uncompressed international text chunk (iTXt)."""
+    payload = (
+        keyword
+        + b"\x00"
+        + b"\x00\x00"  # no compression
+        + b"\x00"  # empty language tag
+        + b"\x00"  # empty translated keyword
+        + text
+    )
+    return chunk(b"iTXt", payload)
 
 
 def gradient(width: int, height: int):
@@ -77,10 +94,22 @@ def main() -> None:
     normal = png(800, 600, gradient(800, 600))
     write("normal.png", normal)
 
-    # The red/yellow markers come from the "-Rot"/"-Gelb" file name convention
-    # as well as from XMP labels; the colour itself is cosmetic.
+    # Markers come from the "-Rot" file name convention and from XMP labels;
+    # the colour itself is cosmetic. Yellow has no file name convention, so its
+    # fixture carries the label the way Lightroom writes it.
     write("synthetic-Rot.png", png(64, 48, solid(200, 20, 20)))
-    write("synthetic-Gelb.png", png(64, 48, solid(230, 200, 20)))
+    xmp = (
+        b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Gelb"/>'
+        b"</rdf:RDF></x:xmpmeta>"
+        b'<?xpacket end="w"?>'
+    )
+    write(
+        "synthetic-yellow.png",
+        png(64, 48, solid(230, 200, 20), itxt(b"XML:com.adobe.xmp", xmp)),
+    )
 
     # Truncated after the IHDR chunk: decoders must reject it cleanly.
     write("broken.png", normal[:40])
