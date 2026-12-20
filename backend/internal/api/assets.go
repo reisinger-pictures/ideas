@@ -168,7 +168,9 @@ func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Content-Disposition", `inline; filename="preview.jpg"`)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// A revoked grant must close direct media links immediately, so the
+	// authenticated preview is never cached by the browser or a proxy.
+	w.Header().Set("Cache-Control", "private, no-store")
 	http.ServeContent(w, r, "preview.jpg", info.ModTime(), f)
 }
 

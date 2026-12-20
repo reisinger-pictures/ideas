@@ -302,6 +302,23 @@ type grantRequest struct {
 	Email string `json:"email"`
 }
 
+// listGrants returns the grants of one idea to its owner. Readers and other
+// accounts get the same 404 as for the idea itself.
+func (s *Server) listGrants(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	if _, err := s.store.GetIdea(r.Context(), user.ID, id); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	grants, err := s.store.Grants(r.Context(), user.ID, id)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"grants": grants})
+}
+
 func (s *Server) createGrant(w http.ResponseWriter, r *http.Request) {
 	user := session(r).User
 	id := r.PathValue("id")
@@ -343,7 +360,7 @@ func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.RevokeGrant(r.Context(), user.ID, id, grantee); err != nil {
-		s.internal(w, r, err)
+		s.failStore(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
