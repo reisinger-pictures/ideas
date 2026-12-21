@@ -365,6 +365,21 @@ fn view_toggle_switches_between_grid_and_list() {
 }
 
 #[test]
+fn tile_size_choice_is_kept_in_the_state() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "tile-cycle");
+    assert_eq!(rt.state.tile, 1);
+    press(&mut rt, "tile-cycle");
+    press(&mut rt, "tile-cycle");
+    assert_eq!(rt.state.tile, 3);
+    press(&mut rt, "tile-cycle");
+    assert_eq!(rt.state.tile, 0);
+}
+
+#[test]
 fn shared_inbox_shows_granted_ideas_without_owner_controls() {
     let mut state = ready_state();
     state.inbox = Load::Ready(vec![idea("idea_1", "Eigene")]);

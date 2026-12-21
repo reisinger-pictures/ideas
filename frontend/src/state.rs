@@ -435,6 +435,8 @@ pub struct State {
     pub selecting: bool,
     /// The collection is a dense list instead of the photo grid.
     pub compact_list: bool,
+    /// Tile size of the grid: 0 auto, 1 small, 2 medium, 3 large.
+    pub tile: u8,
     pub selected_ideas: HashSet<String>,
     /// Selected ideas as last seen, including ones the filter hides.
     pub selected_snapshots: Vec<Idea>,
@@ -584,6 +586,7 @@ impl Default for State {
             board_target_block: None,
             selecting: false,
             compact_list: false,
+            tile: 0,
             selected_ideas: HashSet::new(),
             selected_snapshots: Vec::new(),
             moodboard_title: TextEdit::new(""),

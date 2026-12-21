@@ -1053,7 +1053,8 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
             .on_press(|s: &mut State| s.filter_open = !s.filter_open),
     );
     // Two views of the same collection: the photo grid for browsing, the dense
-    // list for scanning many ideas.
+    // list for scanning many ideas. The tile chip cycles Auto, S, M, L.
+    let tile_label = ["Auto", "S", "M", "L"][usize::from(state.tile.min(3))];
     first = first
         .child(
             chip("view-grid", "Raster", !state.compact_list, t, dark)
@@ -1062,6 +1063,17 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         .child(
             chip("view-list", "Liste", state.compact_list, t, dark)
                 .on_press(|s: &mut State| s.compact_list = true),
+        )
+        .child(
+            chip(
+                "tile-cycle",
+                &format!("Kachel {tile_label}"),
+                state.tile != 0,
+                t,
+                dark,
+            )
+            .label(format!("Kachelgröße: {tile_label}, zum Ändern antippen"))
+            .on_press(|s: &mut State| s.tile = (s.tile + 1) % 4),
         );
     if state.filter.is_active() {
         // Reset stays in reach even when the extra filters are collapsed.
@@ -1474,9 +1486,16 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     }
     head = head.child(text_row);
 
+    // Auto keeps a balanced three-column desktop, S/M/L trade columns for
+    // bigger or smaller photos.
+    let min_width = match state.tile {
+        1 => 220.0,
+        3 => 420.0,
+        _ => 300.0,
+    };
     let mut card = col()
         .key(format!("idea-card-{id}"))
-        .min_w(300.0)
+        .min_w(min_width)
         .grow(1.0)
         .gap(8.0)
         .padding(14.0)
