@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
@@ -55,9 +57,25 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	stored, created, err := s.storeImportedAsset(r.Context(), user.ID, ideaID, res)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if !created {
+		writeJSON(w, http.StatusOK, map[string]any{"asset": stored})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"asset": stored})
+}
+
+// storeImportedAsset persists one validated import and returns the stored row.
+// The freshly written file is removed again when the row cannot be stored or
+// when an identical asset already exists and nothing references the file.
+func (s *Server) storeImportedAsset(ctx context.Context, ownerID, ideaID string, res media.Result) (store.Asset, bool, error) {
 	a := store.Asset{
 		ID:           store.NewID("asset_"),
-		OwnerID:      user.ID,
+		OwnerID:      ownerID,
 		IdeaID:       ideaID,
 		Kind:         res.Kind,
 		OriginalName: res.OriginalName,
@@ -71,24 +89,21 @@ func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
 		Yellow:       res.Yellow,
 		CreatedAt:    store.Now(),
 	}
-	stored, created, err := s.store.CreateAsset(r.Context(), a)
+	stored, created, err := s.store.CreateAsset(ctx, a)
 	if err != nil {
-		if refs, refErr := s.store.AssetRefs(r.Context(), a.StoredName); refErr == nil && refs == 0 {
+		if refs, refErr := s.store.AssetRefs(ctx, a.StoredName); refErr == nil && refs == 0 {
 			s.media.Remove(a.StoredName)
 		}
-		s.internal(w, r, err)
-		return
+		return store.Asset{}, false, err
 	}
 	if !created {
 		// The identical upload already exists. Drop the freshly written file
 		// only if no asset row references it (it may be an older stored name).
-		if refs, refErr := s.store.AssetRefs(r.Context(), a.StoredName); refErr == nil && refs == 0 {
+		if refs, refErr := s.store.AssetRefs(ctx, a.StoredName); refErr == nil && refs == 0 {
 			s.media.Remove(a.StoredName)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"asset": stored})
-		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"asset": stored})
+	return stored, created, nil
 }
 
 // transcribeAsset enqueues the local speech-to-text job for one audio asset.
@@ -189,17 +204,14 @@ func (s *Server) assetOriginal(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
-	f, err := os.Open(media.OriginalPath(s.cfg.DataDir, a.StoredName))
+	// Local filesystem first, the optional object-storage mirror only as a
+	// fallback when the local copy is gone.
+	f, _, err := s.media.OpenOriginal(r.Context(), a.StoredName)
 	if err != nil {
 		s.notFound(w, r)
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		s.internal(w, r, err)
-		return
-	}
 	contentType := a.Mime
 	if contentType == "application/octet-stream" {
 		// The importer stores plain text without a type. Sniffing a small
@@ -224,7 +236,7 @@ func (s *Server) assetOriginal(w http.ResponseWriter, r *http.Request) {
 	// private data.
 	w.Header().Set("Content-Disposition", `inline; filename="original"`)
 	w.Header().Set("Cache-Control", "private, no-store")
-	http.ServeContent(w, r, "original", info.ModTime(), f)
+	http.ServeContent(w, r, "original", time.Time{}, f)
 }
 
 // approveYellow records that the owner reviewed the cleaned, metadata-free

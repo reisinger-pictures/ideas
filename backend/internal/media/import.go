@@ -4,6 +4,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,9 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/objectstore"
 )
 
 var (
@@ -30,6 +34,10 @@ type Importer struct {
 	DataDir   string
 	MaxBytes  int64
 	MaxPixels int64
+	// Objects is the optional object-storage mirror for originals. A nil
+	// store keeps everything on the local filesystem, which stays the
+	// primary and always-written storage.
+	Objects objectstore.Store
 }
 
 type Result struct {
@@ -57,6 +65,12 @@ func (im *Importer) mediaDir(sub string) (string, error) {
 // unmodified (outside the webroot) and derives a cleaned preview for images.
 // The red/yellow markers are read before any metadata is dropped.
 func (im *Importer) Save(r io.Reader, originalName string) (Result, error) {
+	return im.SaveContext(context.Background(), r, originalName)
+}
+
+// SaveContext is Save with a caller context for the optional object-storage
+// mirror. The local file is always written first; the mirror only adds a copy.
+func (im *Importer) SaveContext(ctx context.Context, r io.Reader, originalName string) (Result, error) {
 	maxBytes := im.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 25 << 20
@@ -103,14 +117,21 @@ func (im *Importer) Save(r io.Reader, originalName string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := os.WriteFile(filepath.Join(origDir, res.StoredName), data, 0o640); err != nil {
+	original := filepath.Join(origDir, res.StoredName)
+	if err := os.WriteFile(original, data, 0o640); err != nil {
 		return Result{}, err
+	}
+	if im.Objects != nil {
+		if err := im.Objects.Put(ctx, ObjectKey(res.StoredName), data); err != nil {
+			_ = os.Remove(original)
+			return Result{}, err
+		}
 	}
 
 	switch {
 	case strings.HasPrefix(mime, "image/"):
 		if err := im.prepareImage(&res, data, maxPixels); err != nil {
-			_ = os.Remove(filepath.Join(origDir, res.StoredName))
+			im.discardOriginal(ctx, res.StoredName)
 			return Result{}, err
 		}
 	case strings.HasPrefix(mime, "audio/"):
@@ -120,6 +141,46 @@ func (im *Importer) Save(r io.Reader, originalName string) (Result, error) {
 	}
 	return res, nil
 }
+
+// discardOriginal removes the local and the mirrored copy of a rejected
+// import, so a failed validation leaves nothing behind.
+func (im *Importer) discardOriginal(ctx context.Context, stored string) {
+	_ = os.Remove(OriginalPath(im.DataDir, stored))
+	if im.Objects != nil {
+		_ = im.Objects.Delete(ctx, ObjectKey(stored))
+	}
+}
+
+// ObjectKey is the object-storage key of a stored original. It is a fixed
+// namespace plus the content hash, never an original file name.
+func ObjectKey(stored string) string { return "media/orig/" + filepath.Base(stored) }
+
+// OpenOriginal opens an untouched original: the local file first, the
+// optional object store only when the local copy is gone. The size is
+// returned for the HTTP handler.
+func (im *Importer) OpenOriginal(ctx context.Context, stored string) (io.ReadSeekCloser, int64, error) {
+	f, err := os.Open(OriginalPath(im.DataDir, stored))
+	if err == nil {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			f.Close()
+			return nil, 0, statErr
+		}
+		return f, info.Size(), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) || im.Objects == nil {
+		return nil, 0, err
+	}
+	data, getErr := im.Objects.Get(ctx, ObjectKey(stored))
+	if getErr != nil {
+		return nil, 0, getErr
+	}
+	return readSeekCloser{bytes.NewReader(data)}, int64(len(data)), nil
+}
+
+type readSeekCloser struct{ io.ReadSeeker }
+
+func (readSeekCloser) Close() error { return nil }
 
 // CleanPreview turns a fetched image into a metadata-free JPEG preview and
 // returns its upright pixel size. It applies the same pixel limit as Save but
@@ -200,8 +261,15 @@ func Remove(dataDir, stored string) {
 }
 
 // Remove deletes the stored original and preview of an asset managed by this
-// importer.
-func (im *Importer) Remove(stored string) { Remove(im.DataDir, stored) }
+// importer, including the optional object-storage copy.
+func (im *Importer) Remove(stored string) {
+	Remove(im.DataDir, stored)
+	if im.Objects != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = im.Objects.Delete(ctx, ObjectKey(stored))
+	}
+}
 
 func detectMime(data []byte) string {
 	if len(data) < 12 {

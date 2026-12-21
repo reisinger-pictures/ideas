@@ -230,3 +230,139 @@ func TestValidateRejectsOutOfRangeJobConfig(t *testing.T) {
 		})
 	}
 }
+
+// Object storage is optional: without any setting the app starts unchanged on
+// the local filesystem.
+func TestObjectStorageIsOptional(t *testing.T) {
+	c := validProduction()
+	if c.ObjectStorage.Enabled() {
+		t.Fatalf("an empty config must be disabled")
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("no object storage must validate: %v", err)
+	}
+}
+
+// A partial object-storage configuration is a start error, not a silent
+// fallback to local: the operator sees exactly which field is missing.
+func TestObjectStoragePartialConfigIsRejected(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   []string
+	}{
+		{"endpoint only", func(c *Config) { c.ObjectStorage.Endpoint = "https://s3.example.test" },
+			[]string{"IDEAS_OBJECT_STORAGE_BUCKET", "IDEAS_OBJECT_STORAGE_ACCESS_KEY", "IDEAS_OBJECT_STORAGE_SECRET_KEY"}},
+		{"bucket only", func(c *Config) { c.ObjectStorage.Bucket = "fotos" },
+			[]string{"IDEAS_OBJECT_STORAGE_ENDPOINT", "IDEAS_OBJECT_STORAGE_ACCESS_KEY", "IDEAS_OBJECT_STORAGE_SECRET_KEY"}},
+		{"keys without target", func(c *Config) { c.ObjectStorage.AccessKey = "a"; c.ObjectStorage.SecretKey = "s" },
+			[]string{"IDEAS_OBJECT_STORAGE_ENDPOINT", "IDEAS_OBJECT_STORAGE_BUCKET"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validProduction()
+			tc.mutate(&c)
+			err := c.Validate()
+			if err == nil {
+				t.Fatalf("partial config must be rejected")
+			}
+			for _, field := range tc.want {
+				if !strings.Contains(err.Error(), field) {
+					t.Fatalf("error %v does not name %s", err, field)
+				}
+			}
+		})
+	}
+
+	// The complete configuration validates, including the defaults for
+	// region and prefix.
+	c := validProduction()
+	c.ObjectStorage = ObjectStorage{
+		Endpoint: "https://s3.example.test", Bucket: "fotos",
+		AccessKey: "a", SecretKey: "s", Region: "us-east-1", Prefix: "ideas",
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("complete object storage must validate: %v", err)
+	}
+}
+
+// The object-storage endpoint follows the same rule as the AI endpoint: https
+// everywhere, plain http only for loopback or private addresses in test mode.
+func TestObjectStorageEndpointValidation(t *testing.T) {
+	cases := []struct {
+		name     string
+		endpoint string
+		testMode bool
+		wantErr  string
+	}{
+		{"https", "https://s3.example.test", false, ""},
+		{"http external", "http://s3.example.test", false, "https"},
+		{"http external in test mode", "http://s3.example.test", true, "https"},
+		{"http loopback in test mode", "http://127.0.0.1:9000", true, ""},
+		{"http loopback outside test mode", "http://127.0.0.1:9000", false, "https"},
+		{"credentials", "https://user:pass@s3.example.test", false, "credentials"},
+		{"query", "https://s3.example.test?token=x", false, "query"},
+		{"relative", "s3.example.test", false, "absolute"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validProduction()
+			c.TestMode = tc.testMode
+			c.ObjectStorage = ObjectStorage{
+				Endpoint: tc.endpoint, Bucket: "fotos", AccessKey: "a", SecretKey: "s",
+			}
+			err := c.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("endpoint %q must validate: %v", tc.endpoint, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("endpoint %q = %v, want a %q message", tc.endpoint, err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "IDEAS_OBJECT_STORAGE_ENDPOINT") {
+				t.Fatalf("error must name the field: %v", err)
+			}
+		})
+	}
+}
+
+// Load keeps object storage off by default and only builds it from complete
+// environment settings.
+func TestLoadObjectStorage(t *testing.T) {
+	t.Setenv("IDEAS_TEST_MODE", "1")
+	t.Setenv("IDEAS_PUBLIC_URL", "http://127.0.0.1:8080")
+	for _, key := range []string{
+		"IDEAS_OBJECT_STORAGE_ENDPOINT", "IDEAS_OBJECT_STORAGE_BUCKET",
+		"IDEAS_OBJECT_STORAGE_REGION", "IDEAS_OBJECT_STORAGE_PREFIX",
+		"IDEAS_OBJECT_STORAGE_ACCESS_KEY", "IDEAS_OBJECT_STORAGE_SECRET_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.ObjectStorage.Enabled() {
+		t.Fatalf("object storage must default to off: %+v", c.ObjectStorage)
+	}
+	if c.ObjectStorage.Region != "us-east-1" || c.ObjectStorage.Prefix != "ideas" {
+		t.Fatalf("defaults = %+v", c.ObjectStorage)
+	}
+
+	t.Setenv("IDEAS_OBJECT_STORAGE_ENDPOINT", "https://s3.example.test/")
+	t.Setenv("IDEAS_OBJECT_STORAGE_BUCKET", "fotos")
+	t.Setenv("IDEAS_OBJECT_STORAGE_ACCESS_KEY", "a")
+	t.Setenv("IDEAS_OBJECT_STORAGE_SECRET_KEY", "s")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load configured: %v", err)
+	}
+	if !c.ObjectStorage.Enabled() || c.ObjectStorage.Endpoint != "https://s3.example.test" {
+		t.Fatalf("configured object storage = %+v", c.ObjectStorage)
+	}
+	if strings.Contains(c.String(), "s3.example.test") || strings.Contains(c.String(), "secret") {
+		t.Fatalf("the startup summary leaks configuration details: %s", c.String())
+	}
+}

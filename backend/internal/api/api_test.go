@@ -36,6 +36,7 @@ type testApp struct {
 	server  *httptest.Server
 	store   *store.Store
 	dataDir string
+	im      *media.Importer
 }
 
 func newTestApp(t *testing.T) *testApp {
@@ -99,7 +100,7 @@ func newTestAppAll(t *testing.T, mutate func(*config.Config), targets map[string
 	}
 	srv := httptest.NewServer(api.New(cfg, st, am, im, pub, pt, logger).Routes())
 	t.Cleanup(srv.Close)
-	return &testApp{t: t, server: srv, store: st, dataDir: dataDir}
+	return &testApp{t: t, server: srv, store: st, dataDir: dataDir, im: im}
 }
 
 type testUser struct {

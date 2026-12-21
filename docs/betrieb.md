@@ -120,6 +120,20 @@ werden laufende Login-Vorgänge ungültig (Sitzungen selbst liegen in der Datenb
 Backend läuft als unprivilegierter Benutzer; das Volume muss ihm gehören und beschreibbar sein.
 Die Web-Assets liegen im Image unter `IDEAS_WEB_DIR` (`/srv/web`) und gehören nicht ins Backup.
 
+### Optionaler Objektspeicher
+
+Ohne `IDEAS_OBJECT_STORAGE_*` bleibt alles wie beschrieben lokal: Der Start und der Betrieb
+brauchen keinen Objektspeicher. Wer Originale zusätzlich in einem S3-kompatiblen Speicher
+halten will, setzt Endpoint, Bucket, Access Key und Secret Key (Region und Prefix haben
+Standardwerte). Dann schreibt der Import jedes Original zusätzlich dorthin und liest es von
+dort, wenn die lokale Kopie fehlt; Vorschauen bleiben lokal. Ein unvollständig gesetzter
+Block ist ein Startfehler statt eines stillen Rückfalls. Die Zugangsdaten sind Secrets und
+gehören nur in `.env` oder in einen Secret-Store.
+
+Für Tests gibt es das Compose-Overlay `tests/compose/object-storage.yaml` und
+`tests/compose-variants.sh`: Es prüft die Standard- und die Objektspeicher-Variante, ohne
+Container zu starten (`COMPOSE_VARIANTS_UP=1` startet sie zusätzlich).
+
 ## Backup und Restore
 
 Datenbank und Medien müssen aus **demselben** Zeitpunkt stammen, sonst verweisen Zeilen auf

@@ -110,6 +110,12 @@ Pflichtfelder werden beim Start geprüft.
 | `IDEAS_JOB_SLOTS` | `3` | nein | Gleichzeitig laufende Hintergrundjobs (1..16). |
 | `IDEAS_JOB_PER_OWNER` | `1` | nein | Höchstens gleichzeitige Jobs pro Konto (1..`IDEAS_JOB_SLOTS`); unterhalb der Slot-Zahl kann ein Konto die Queue nicht monopolisieren. |
 | `IDEAS_JOB_RETENTION` | `168h` | nein | Aufbewahrung erledigter und fehlgeschlagener Jobs; der Worker löscht ältere Zeilen. Offene Jobs bleiben immer erhalten, `0` hebt die Aufbewahrung auf. |
+| `IDEAS_OBJECT_STORAGE_ENDPOINT` | – | nein | S3-kompatibler Endpoint für Originale. Alle `IDEAS_OBJECT_STORAGE_*` leer = nur lokales Dateisystem (Standard). |
+| `IDEAS_OBJECT_STORAGE_BUCKET` | – | nein | Bucket im Objektspeicher. |
+| `IDEAS_OBJECT_STORAGE_REGION` | `us-east-1` | nein | Region für die Signatur. |
+| `IDEAS_OBJECT_STORAGE_PREFIX` | `ideas` | nein | Namensraum innerhalb des Buckets. |
+| `IDEAS_OBJECT_STORAGE_ACCESS_KEY` | – | nein | Access Key. Geheim halten. |
+| `IDEAS_OBJECT_STORAGE_SECRET_KEY` | – | nein | Secret Key. Geheim halten. |
 
 Hinweise:
 

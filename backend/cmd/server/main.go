@@ -19,6 +19,7 @@ import (
 	"github.com/reisinger-pictures/ideas/backend/internal/jobs"
 	"github.com/reisinger-pictures/ideas/backend/internal/linkimport"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/objectstore"
 	"github.com/reisinger-pictures/ideas/backend/internal/portal"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
@@ -53,7 +54,20 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	importer := &media.Importer{DataDir: cfg.DataDir, MaxBytes: cfg.MaxUploadBytes, MaxPixels: cfg.MaxPixels}
+	// Optional S3-compatible mirror for originals. An empty config returns a
+	// nil store and the app keeps running on the local filesystem only.
+	objects, err := objectstore.New(objectstore.Config{
+		Endpoint:  cfg.ObjectStorage.Endpoint,
+		Bucket:    cfg.ObjectStorage.Bucket,
+		Region:    cfg.ObjectStorage.Region,
+		Prefix:    cfg.ObjectStorage.Prefix,
+		AccessKey: cfg.ObjectStorage.AccessKey,
+		SecretKey: cfg.ObjectStorage.SecretKey,
+	})
+	if err != nil {
+		return err
+	}
+	importer := &media.Importer{DataDir: cfg.DataDir, MaxBytes: cfg.MaxUploadBytes, MaxPixels: cfg.MaxPixels, Objects: objects}
 	pub := &publication.Service{Store: st, DataDir: cfg.DataDir, PublicURL: cfg.PublicURL}
 	pt := portal.New(st)
 

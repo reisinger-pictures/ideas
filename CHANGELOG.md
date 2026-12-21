@@ -32,6 +32,14 @@ Code und Tests englisch.
   begrenzter Test-Login (private Container-Adressen nur mit explizitem Opt-in).
 - Medienimport mit Inhaltsprüfung, Größen- und Pixelgrenzen, EXIF-Orientierung, bereinigten
   JPEG-Vorschauen sowie Erkennung der Rot-/Gelb-Marker aus Dateiname und XMP-Label.
+- Zusätzlicher Importadapter für ZIP-Archive: Einträge laufen durch dieselbe Prüfkette wie
+  ein Upload (Inhalt, Größen-/Pixelgrenzen, EXIF-Orientierung, Rot/Gelb-Marker), mit
+  Budgets gegen Archive-Bomben und Pfad-Flattierung.
+- Offline-Sammlungen (`collections`): ein expliziter Archivimport wird als löschbare,
+  eigentümergebundene Sammlung geführt; beim Löschen werden nur Dateien entfernt, die keine
+  Veröffentlichung, kein Board und keine Auswahl mehr braucht.
+- Optionaler S3-kompatibler Objektspeicher (Standard aus, lokales Dateisystem bleibt
+  primär): Originale werden gespiegelt und bei fehlender lokaler Kopie von dort gelesen.
 - Rune-PWA (Rust/WASM, CPU-Boot für Browser ohne WebGPU): Inbox mit Fotokarten,
   Texterfassung, Filter/Suche, Ideendetail mit Kommentaren, Bildnotizen, Diktat und
   KI-Varianten, Moodboard-Editor mit drei Vorlagen, Freigeben/Widerrufen und PDF; nativ
