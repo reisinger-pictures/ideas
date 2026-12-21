@@ -13,9 +13,9 @@ use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, LinkCandidate, LinkStatus, Load, Me,
-    MoodboardPlan, PendingShare, Published, Route, Section, Session, Source, User, split_tags,
-    status_label,
+    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, LayoutSettings, LinkCandidate, LinkStatus, Load,
+    Me, MoodboardPlan, PendingShare, Published, Route, SCREEN_DESKTOP, Section, Session, Source,
+    User, screen_class, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -437,6 +437,12 @@ pub struct State {
     pub compact_list: bool,
     /// Tile size of the grid: 0 auto, 1 small, 2 medium, 3 large.
     pub tile: u8,
+    /// Saved layouts per screen class; a missing entry means "not loaded".
+    pub layouts: HashMap<String, LayoutSettings>,
+    /// The screen class of the last laid-out window.
+    pub layout_screen: String,
+    /// Sequence of layout requests; a save invalidates an older load.
+    pub layout_seq: u64,
     /// The account menu in the top bar is open.
     pub account_menu_open: bool,
     pub selected_ideas: HashSet<String>,
@@ -589,6 +595,9 @@ impl Default for State {
             selecting: false,
             compact_list: false,
             tile: 0,
+            layouts: HashMap::new(),
+            layout_screen: SCREEN_DESKTOP.to_owned(),
+            layout_seq: 0,
             account_menu_open: false,
             selected_ideas: HashSet::new(),
             selected_snapshots: Vec::new(),
@@ -721,7 +730,13 @@ impl State {
                 // and reappear when that account signs in again.
                 if self.share_account.as_deref() != Some(account.as_str()) {
                     self.switch_share_account(&account);
+                    // Layouts are account-bound too: never show the previous
+                    // account's choices under the new one.
+                    self.reset_layout();
                 }
+                // The layout is loaded once per account and screen class;
+                // a failure leaves the defaults.
+                self.load_layout();
                 if matches!(self.route, Route::Inbox) && matches!(self.inbox, Load::Idle) {
                     self.load_ideas();
                 }
@@ -797,6 +812,8 @@ impl State {
         self.draft_saved = None;
         self.draft_title.clear();
         self.draft_url.clear();
+        // The layout belongs to the account that chose it.
+        self.reset_layout();
     }
 
     /// Points the share queue and the draft at one account and loads both.
@@ -819,6 +836,111 @@ impl State {
         bridge::remember_account(account);
         bridge::load_pending_shares(self);
         bridge::load_draft(self);
+    }
+
+    // --- collection layout ------------------------------------------------
+
+    /// Drops every saved layout (logout or another account) and returns the
+    /// visible collection to the defaults.
+    fn reset_layout(&mut self) {
+        self.layouts.clear();
+        self.layout_seq = Self::next(&mut self.layout_seq);
+        self.compact_list = false;
+        self.tile = 0;
+    }
+
+    /// Loads the layout of the current screen class once. Failures are
+    /// silent: the defaults stay and the layout never blocks the app.
+    fn load_layout(&mut self) {
+        let screen = self.layout_screen.clone();
+        if self.layouts.contains_key(&screen) {
+            self.apply_screen_layout(&screen);
+            return;
+        }
+        if self.csrf().is_none() {
+            return;
+        }
+        let seq = Self::next(&mut self.layout_seq);
+        api::load_layout(self, &screen, seq);
+    }
+
+    /// Applies the stored layout of one screen class to the visible switches.
+    fn apply_screen_layout(&mut self, screen: &str) {
+        if let Some(settings) = self.layouts.get(screen) {
+            self.compact_list = settings.compact_list();
+            self.tile = settings.tile.min(3);
+        }
+    }
+
+    /// Applies one layout answer. A stale, foreign or failed answer changes
+    /// nothing; an answer for another screen class is only kept for later.
+    pub fn apply_layout(
+        &mut self,
+        seq: u64,
+        screen: &str,
+        result: Result<LayoutSettings, ApiError>,
+    ) -> bool {
+        if seq != self.layout_seq {
+            return false;
+        }
+        let Ok(settings) = result else {
+            return false;
+        };
+        self.layouts.insert(screen.to_owned(), settings);
+        if screen != self.layout_screen {
+            return false;
+        }
+        self.apply_screen_layout(screen);
+        true
+    }
+
+    /// Follows the window width: below the breakpoint the app counts as a
+    /// phone, and a new class activates its saved layout or loads it.
+    pub fn apply_screen_width(&mut self, width: f32) -> bool {
+        let screen = screen_class(width);
+        if screen == self.layout_screen {
+            return false;
+        }
+        self.layout_screen = screen;
+        if self.layouts.contains_key(&self.layout_screen) {
+            let screen = self.layout_screen.clone();
+            self.apply_screen_layout(&screen);
+        } else {
+            self.compact_list = false;
+            self.tile = 0;
+            self.load_layout();
+        }
+        true
+    }
+
+    /// Switches the collection between photo grid and dense list.
+    pub fn set_compact_list(&mut self, compact: bool) {
+        if self.compact_list == compact {
+            return;
+        }
+        self.compact_list = compact;
+        self.save_layout();
+    }
+
+    /// Cycles the tile size Auto, S, M, L.
+    pub fn cycle_tile(&mut self) {
+        self.tile = (self.tile + 1) % 4;
+        self.save_layout();
+    }
+
+    /// Saves the visible layout for the current screen class. Only real
+    /// changes reach this point, so no request is sent per frame.
+    fn save_layout(&mut self) {
+        let settings = LayoutSettings {
+            view: if self.compact_list { "list" } else { "grid" }.to_owned(),
+            tile: self.tile.min(3),
+        };
+        self.layouts
+            .insert(self.layout_screen.clone(), settings.clone());
+        // The save is newer than any load still in flight: drop its answer.
+        self.layout_seq = Self::next(&mut self.layout_seq);
+        let screen = self.layout_screen.clone();
+        api::save_layout(self, &screen, settings);
     }
 
     // --- inbox ------------------------------------------------------------

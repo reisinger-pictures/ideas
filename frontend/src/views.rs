@@ -180,6 +180,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .center()
         .fill(t.bg)
+        // The window width picks the screen class whose layout is shown and
+        // saved. Rune reports the laid-out rect; each report re-runs the view.
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            s.apply_screen_width(rect[2]);
+        })
         .child(page.child(content))
 }
 
@@ -1061,11 +1066,11 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
     first = first
         .child(
             chip("view-grid", "Raster", !state.compact_list, t, dark)
-                .on_press(|s: &mut State| s.compact_list = false),
+                .on_press(|s: &mut State| s.set_compact_list(false)),
         )
         .child(
             chip("view-list", "Liste", state.compact_list, t, dark)
-                .on_press(|s: &mut State| s.compact_list = true),
+                .on_press(|s: &mut State| s.set_compact_list(true)),
         )
         .child(
             chip(
@@ -1076,7 +1081,7 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
                 dark,
             )
             .label(format!("Kachelgröße: {tile_label}, zum Ändern antippen"))
-            .on_press(|s: &mut State| s.tile = (s.tile + 1) % 4),
+            .on_press(|s: &mut State| s.cycle_tile()),
         );
     if state.filter.is_active() {
         // Reset stays in reach even when the extra filters are collapsed.

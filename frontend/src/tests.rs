@@ -12,8 +12,8 @@ use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, INBOX_PAGE_SIZE, Idea,
-    IdeaDetail, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route,
-    Section, Session, Source, User, split_tags,
+    IdeaDetail, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication,
+    Published, Route, Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -377,6 +377,115 @@ fn tile_size_choice_is_kept_in_the_state() {
     assert_eq!(rt.state.tile, 3);
     press(&mut rt, "tile-cycle");
     assert_eq!(rt.state.tile, 0);
+}
+
+#[test]
+fn a_saved_layout_is_applied_to_the_collection() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layout_seq = 1;
+    assert!(state.apply_layout(
+        1,
+        "desktop",
+        Ok(LayoutSettings {
+            view: "list".to_owned(),
+            tile: 2,
+        })
+    ));
+    assert!(state.compact_list);
+    assert_eq!(state.tile, 2);
+
+    // An answer for the other screen class is kept but not shown.
+    assert!(!state.apply_layout(
+        1,
+        "mobile",
+        Ok(LayoutSettings {
+            view: "grid".to_owned(),
+            tile: 3,
+        })
+    ));
+    assert!(state.compact_list);
+    assert_eq!(state.tile, 2);
+    assert_eq!(state.layouts["mobile"].tile, 3);
+}
+
+#[test]
+fn switching_the_view_saves_only_real_changes() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state
+        .layouts
+        .insert("desktop".to_owned(), LayoutSettings::default());
+
+    state.set_compact_list(true);
+    assert!(state.compact_list);
+    assert_eq!(state.layouts["desktop"].view, "list");
+    let seq = state.layout_seq;
+    state.set_compact_list(true);
+    assert_eq!(state.layout_seq, seq, "no save without a change");
+
+    state.cycle_tile();
+    assert_eq!(state.tile, 1);
+    assert_eq!(state.layouts["desktop"].tile, 1);
+    assert!(state.layout_seq > seq, "a change saves");
+}
+
+#[test]
+fn a_failed_or_stale_layout_answer_keeps_the_defaults() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layout_seq = 2;
+
+    assert!(!state.apply_layout(2, "desktop", Err(ApiError::Network)));
+    assert!(!state.compact_list);
+    assert_eq!(state.tile, 0);
+
+    // An answer of an older request is dropped.
+    assert!(!state.apply_layout(
+        1,
+        "desktop",
+        Ok(LayoutSettings {
+            view: "list".to_owned(),
+            tile: 3,
+        })
+    ));
+    assert!(!state.compact_list);
+    assert_eq!(state.tile, 0);
+}
+
+#[test]
+fn the_screen_class_follows_the_window_width() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    assert!(state.apply_screen_width(390.0));
+    assert_eq!(state.layout_screen, "mobile");
+    assert!(!state.apply_screen_width(420.0), "same class: no change");
+    assert!(state.apply_screen_width(900.0));
+    assert_eq!(state.layout_screen, "desktop");
+}
+
+#[test]
+fn another_account_never_sees_the_previous_layout() {
+    let mut state = ready_state();
+    state.me_seq = 1;
+    assert!(state.apply_me(1, Ok(me())));
+    state.layouts.insert(
+        "desktop".to_owned(),
+        LayoutSettings {
+            view: "list".to_owned(),
+            tile: 3,
+        },
+    );
+    state.compact_list = true;
+    state.tile = 3;
+
+    let mut other = me();
+    other.user.id = "user_2".to_owned();
+    state.me_seq = 2;
+    assert!(state.apply_me(2, Ok(other)));
+    assert!(state.layouts.is_empty());
+    assert!(!state.compact_list);
+    assert_eq!(state.tile, 0);
 }
 
 #[test]

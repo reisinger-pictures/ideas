@@ -63,7 +63,7 @@ func TestMigrationsCreateSchema(t *testing.T) {
 	// which the prefix filter drops.
 	want := []string{
 		"ai_results", "assets", "blocks", "boards", "idea_assets", "idea_grants",
-		"idea_revisions", "idea_search", "idea_tags", "ideas", "jobs", "link_candidates",
+		"idea_revisions", "idea_search", "idea_tags", "ideas", "jobs", "layouts", "link_candidates",
 		"person_links", "publication_assets", "publications", "schema_migrations",
 		"sections", "selections", "sessions", "share_links", "sources", "tags", "users",
 	}
