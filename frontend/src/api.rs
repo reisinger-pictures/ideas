@@ -52,12 +52,8 @@ impl ApiError {
                 "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
                 "not_yellow" => "Nur ein gelb markiertes Bild braucht eine Freigabe.".to_owned(),
                 "unknown_user" => "Zu dieser E-Mail-Adresse gibt es kein Konto.".to_owned(),
-                "invalid_accent" => {
-                    "Die Akzentfarbe muss ein Hexwert wie #AABBCC sein.".to_owned()
-                }
-                "no_organisation" => {
-                    "Diesem Konto ist keine Organisation zugeordnet.".to_owned()
-                }
+                "invalid_accent" => "Die Akzentfarbe muss ein Hexwert wie #AABBCC sein.".to_owned(),
+                "no_organisation" => "Diesem Konto ist keine Organisation zugeordnet.".to_owned(),
                 "invalid_input" => "Die Eingabe ist ungültig. Bitte prüfe die Angaben.".to_owned(),
                 "not_found" => {
                     "Der Eintrag wurde nicht gefunden oder ist nicht mehr verfügbar.".to_owned()
@@ -1558,8 +1554,8 @@ pub use web::{
     forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_branding,
     load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
     poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_branding, save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
-    start_dictation, start_link_import, upload_link_screenshot,
+    save_branding, save_capture, save_comment, save_idea, save_layout, save_tags,
+    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1617,8 +1613,8 @@ pub use native::{
     forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_branding,
     load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
     poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_branding, save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
-    start_dictation, start_link_import, upload_link_screenshot,
+    save_branding, save_capture, save_comment, save_idea, save_layout, save_tags,
+    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

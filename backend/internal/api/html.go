@@ -35,6 +35,7 @@ body.template-pairs section figure,
 body.template-quiet section figure,
 body.template-pairs section .block,
 body.template-quiet section .block,
+body.template-mosaic section .block,
 body.template-mosaic section figure { grid-column: auto; }
 @media (max-width: 640px) {
   body.template-pairs section,
@@ -91,7 +92,7 @@ const publicPageHTML = `<!doctype html>
 <body class="template-{{.Template}}"{{if .Accent}} style="--accent: {{.Accent}}"{{end}}>
 <main>
 <header>
-{{if .Brand}}<p class="brand">{{.Brand}}{{if .Tagline}} · {{.Tagline}}{{end}}</p>{{end}}
+{{if or .Brand .Tagline}}<p class="brand">{{.Brand}}{{if and .Brand .Tagline}} · {{end}}{{.Tagline}}</p>{{end}}
 <h1>{{.Title}}</h1>
 <p class="meta">Geteiltes Moodboard</p>
 </header>

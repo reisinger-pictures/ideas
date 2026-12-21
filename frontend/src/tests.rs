@@ -649,7 +649,10 @@ fn branding_status_loads_before_it_reports_an_empty_organisation() {
     assert!(rt.find("branding-name").is_none());
 
     // An empty answer is a valid loaded state, and only then shows the note.
-    assert!(rt.state.apply_branding(1, Ok(OrganisationBranding::default())));
+    assert!(
+        rt.state
+            .apply_branding(1, Ok(OrganisationBranding::default()))
+    );
     rt.invalidate();
     rt.frame(0.0);
     let status = element(&rt, "branding-status");
@@ -1987,8 +1990,10 @@ fn the_print_buttons_name_their_action() {
 
     // "A4"/"A5" alone would not say what the buttons do.
     assert_eq!(element_label(&rt, "print-a4"), "Druck A4");
+    assert_eq!(element_label(&rt, "print-a4-quer"), "Druck A4 quer");
     assert_eq!(element_label(&rt, "print-a5"), "Druck A5");
     assert_eq!(element_label(&rt, "print-a5-quer"), "Druck A5 quer");
+    assert_eq!(element_label(&rt, "print-letter"), "Druck Letter");
 }
 
 #[test]

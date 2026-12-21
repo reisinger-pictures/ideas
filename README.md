@@ -37,7 +37,7 @@ umgesetzt.
 | Bildnotizen | Pro Bild drei Felder: Übernehmen, Ändern, Vermeiden | API und Editor im Ideendetail im Baum; Retry, Transkript-Zuordnung und gespeicherte KI-Ergebnisse offen (#47) |
 | Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Bedienung im Ideendetail im Baum (#33); Transkription über `IDEAS_TRANSCRIBE_CMD`, Zuordnung zu Bildnotizen offen (#47) |
 | KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter, Jobs, KI-Karte und Variantenvergleich/-übernahme im Ideendetail im Baum (#44); Hans-Anbindung offen mangels Spezifikation (I10) |
-| Moodboards | Automatische Boards in Rune mit drei Vorlagen | Boards, Kapitel, Blöcke und die drei Vorlagen (Leitbild, Bildpaare, Ruhige Serie) im Baum (I11) |
+| Moodboards | Automatische Boards in Rune mit vier Vorlagen | Boards, Kapitel, Blöcke und die vier Vorlagen (Leitbild, Bildpaare, Ruhige Serie, Mosaik) im Baum (I11) |
 | Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Backend: Vergabe, Widerruf und schreibgeschützte Leseransicht im Baum (I12); Verwaltungsoberfläche offen (#48) |
 | Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Eigentümer-Vorschau (HTML/PDF), Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` und persönliche Einladungen `/i/` (I13) |
 | PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Im Baum, Download aus App und Gastseite; Layoutreihenfolge, Absätze und Bildumbrüche getestet (I14) |
