@@ -64,3 +64,40 @@ func TestCollectionsAreOwnerScoped(t *testing.T) {
 		t.Fatalf("deleted collection = %v", err)
 	}
 }
+
+// TestCollectionAssetMustBelongToTheCollectionsIdea: the membership invariant
+// is the idea itself, not only the owner. An asset of another idea of the same
+// owner is refused like a foreign one.
+func TestCollectionAssetMustBelongToTheCollectionsIdea(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	alice := testUser(t, st, "alice@example.test")
+	first, err := st.CreateIdea(ctx, alice.ID, "Erste", "", "")
+	if err != nil {
+		t.Fatalf("first idea: %v", err)
+	}
+	second, err := st.CreateIdea(ctx, alice.ID, "Zweite", "", "")
+	if err != nil {
+		t.Fatalf("second idea: %v", err)
+	}
+	c, err := st.CreateCollection(ctx, alice.ID, first.ID, "Import")
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	other := portalAsset(t, st, alice.ID, second.ID, "asset_other_idea")
+	if err := st.AddCollectionAsset(ctx, alice.ID, c.ID, other.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("asset of another idea = %v, want ErrNotFound", err)
+	}
+	// The import provenance is stored per membership and read back.
+	sameIdea := portalAsset(t, st, alice.ID, first.ID, "asset_same_idea")
+	if err := st.AddImportedCollectionAsset(ctx, alice.ID, c.ID, sameIdea.ID); err != nil {
+		t.Fatalf("add imported member: %v", err)
+	}
+	imported, err := st.CollectionImportedAssetIDs(ctx, alice.ID, c.ID)
+	if err != nil || !imported[sameIdea.ID] || imported[other.ID] {
+		t.Fatalf("imported members = %v err=%v", imported, err)
+	}
+	if err := st.AddCollectionAsset(ctx, alice.ID, c.ID, other.ID); err == nil {
+		t.Fatal("foreign idea asset was linked")
+	}
+}

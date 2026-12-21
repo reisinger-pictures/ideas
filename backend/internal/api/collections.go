@@ -122,17 +122,25 @@ func (s *Server) createCollection(w http.ResponseWriter, r *http.Request) {
 
 	assets := make([]store.Asset, 0, len(imported.Items))
 	for i, item := range imported.Items {
-		asset, _, err := s.storeImportedAsset(r.Context(), user.ID, ideaID, item.Result)
+		asset, created, err := s.storeImportedAsset(r.Context(), user.ID, ideaID, item.Result)
 		if err != nil {
 			s.discardImports(imported.Items[i:])
 			_, _ = s.store.DeleteCollection(r.Context(), user.ID, collection.ID)
 			s.internal(w, r, err)
 			return
 		}
-		if err := s.store.AddCollectionAsset(r.Context(), user.ID, collection.ID, asset.ID); err != nil {
+		// Only an asset this import created is tied to the collection. A
+		// reused upload keeps its own provenance and survives a later delete.
+		var linkErr error
+		if created {
+			linkErr = s.store.AddImportedCollectionAsset(r.Context(), user.ID, collection.ID, asset.ID)
+		} else {
+			linkErr = s.store.AddCollectionAsset(r.Context(), user.ID, collection.ID, asset.ID)
+		}
+		if linkErr != nil {
 			s.discardImports(imported.Items[i+1:])
 			_, _ = s.store.DeleteCollection(r.Context(), user.ID, collection.ID)
-			s.internal(w, r, err)
+			s.internal(w, r, linkErr)
 			return
 		}
 		assets = append(assets, asset)
@@ -175,10 +183,11 @@ func (s *Server) listCollections(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"collections": collections})
 }
 
-// deleteCollection removes one owned collection and its member files. Assets
-// that a publication, a board block or a share selection still needs are kept
-// (their files too); everything else is deleted with its original, preview and
-// optional object-storage copy.
+// deleteCollection removes one owned collection and the member files its
+// import created. Assets that another collection, a publication, a board block
+// or a share selection still needs are kept (their files too), and so is every
+// member the import did not create. Everything else is deleted with its
+// original, preview and optional object-storage copy.
 func (s *Server) deleteCollection(w http.ResponseWriter, r *http.Request) {
 	user := session(r).User
 	collection, err := s.store.Collection(r.Context(), user.ID, r.PathValue("id"))
@@ -191,9 +200,20 @@ func (s *Server) deleteCollection(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
+	imported, err := s.store.CollectionImportedAssetIDs(r.Context(), user.ID, collection.ID)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
 	deleted, kept := 0, 0
 	for _, asset := range assets {
-		refs, err := s.store.AssetProtectedRefs(r.Context(), asset.ID)
+		// A reused upload or a later added member is not owned by this
+		// import, so its collection delete must never remove it.
+		if !imported[asset.ID] {
+			kept++
+			continue
+		}
+		refs, err := s.store.AssetProtectedRefs(r.Context(), asset.ID, collection.ID)
 		if err != nil {
 			s.internal(w, r, err)
 			return

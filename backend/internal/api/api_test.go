@@ -1154,6 +1154,56 @@ func TestCollaborationPermissionMatrix(t *testing.T) {
 	}
 }
 
+// TestEditGrantCannotChangeOwnerLifecycleFlags: an edit grant covers content
+// and status, but favorite and archived stay with the owner.
+func TestEditGrantCannotChangeOwnerLifecycleFlags(t *testing.T) {
+	a := newTestApp(t)
+	owner := a.login("owner@example.test")
+	editor := a.login("editor@example.test")
+	ideaID := a.createIdea(owner, "Lebenszyklus")["id"].(string)
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants",
+		map[string]string{"email": editor.email, "capability": "edit"}); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant edit = %d", resp.StatusCode)
+	}
+
+	for _, payload := range []map[string]any{{"favorite": true}, {"archived": true}} {
+		resp := a.jsonRequest(editor, http.MethodPatch, "/api/ideas/"+ideaID, payload)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("editor lifecycle %v = %d, want 403", payload, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	// A normal editor save echoes the unchanged flags and must pass.
+	if resp := a.jsonRequest(editor, http.MethodPatch, "/api/ideas/"+ideaID,
+		map[string]any{"title": "Mit Flags", "favorite": false, "archived": false}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("editor save with unchanged flags = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	// Content and status stay editable with the same grant.
+	if resp := a.jsonRequest(editor, http.MethodPatch, "/api/ideas/"+ideaID,
+		map[string]any{"title": "Neu", "status": "developed"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("editor content = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	detail := decode(t, a.jsonRequest(owner, http.MethodGet, "/api/ideas/"+ideaID, nil))["idea"].(map[string]any)
+	if detail["favorite"] != false || detail["archived"] != false {
+		t.Fatalf("editor changed lifecycle flags: %+v", detail)
+	}
+	// The owner still sets both.
+	if resp := a.jsonRequest(owner, http.MethodPatch, "/api/ideas/"+ideaID,
+		map[string]any{"favorite": true, "archived": true}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner lifecycle = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	detail = decode(t, a.jsonRequest(owner, http.MethodGet, "/api/ideas/"+ideaID, nil))["idea"].(map[string]any)
+	if detail["favorite"] != true || detail["archived"] != true {
+		t.Fatalf("owner lifecycle not stored: %+v", detail)
+	}
+}
+
 func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) map[string]any {
 	a.t.Helper()
 	resp := a.jsonRequest(u, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})

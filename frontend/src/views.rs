@@ -506,14 +506,13 @@ fn busy_action(
     key: &str,
     label: &str,
     accessible: &str,
-    enabled: bool,
     busy: bool,
     primary: bool,
     t: Theme,
     dark: bool,
 ) -> El {
-    action_surface(key, label, accessible, enabled, primary, t, dark)
-        .aria_disabled(!enabled)
+    action_surface(key, label, accessible, !busy, primary, t, dark)
+        .aria_disabled(busy)
         .busy(busy)
         .focusable(true)
         .press_on_return()
@@ -3603,7 +3602,6 @@ fn idea_comments_section(
                 "idea-comment-send",
                 "Kommentar senden",
                 "Kommentar senden",
-                false,
                 true,
                 true,
                 t,
@@ -3985,7 +3983,6 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
             "shooting-add",
             "Wird verknüpft …",
             "Shooting verknüpfen",
-            false,
             true,
             true,
             t,
@@ -4049,7 +4046,6 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 &format!("finished-{}", asset.id),
                 if finished { "Fertig ✓" } else { "Als fertig" },
                 &accessible,
-                false,
                 true,
                 finished,
                 t,
@@ -4100,7 +4096,6 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 &format!("handoff-{target}"),
                 "Wird vorbereitet …",
                 &accessible,
-                false,
                 true,
                 false,
                 t,
@@ -4165,7 +4160,6 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                     &format!("handoff-deliver-{}", handoff.id),
                     "Wird übergeben …",
                     &accessible,
-                    false,
                     true,
                     true,
                     t,

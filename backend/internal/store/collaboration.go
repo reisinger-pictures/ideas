@@ -129,6 +129,8 @@ func (s *Store) IdeaComments(ctx context.Context, userID, ideaID string) ([]Idea
 }
 
 // AddIdeaComment stores one comment for a caller with at least comment access.
+// The comment and the refreshed search row are written in one transaction, so
+// a fresh comment body is searchable immediately.
 func (s *Store) AddIdeaComment(ctx context.Context, userID, ideaID, body string) (IdeaComment, error) {
 	if _, _, err := s.RequireIdeaCapability(ctx, userID, ideaID, CapabilityComment); err != nil {
 		return IdeaComment{}, err
@@ -139,14 +141,25 @@ func (s *Store) AddIdeaComment(ctx context.Context, userID, ideaID, body string)
 		Body:      body,
 		CreatedAt: Now(),
 	}
-	if _, err := s.DB.ExecContext(ctx, `
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return IdeaComment{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO idea_comments (id, idea_id, author_id, body, created_at)
 		VALUES (?, ?, ?, ?, ?)`,
 		comment.ID, ideaID, userID, body, comment.CreatedAt); err != nil {
 		return IdeaComment{}, err
 	}
-	if err := s.DB.QueryRowContext(ctx, `SELECT email FROM users WHERE id = ?`, userID).
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = ?`, userID).
 		Scan(&comment.AuthorEmail); err != nil {
+		return IdeaComment{}, err
+	}
+	if err := reindexIdeaTx(ctx, tx, ideaID); err != nil {
+		return IdeaComment{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return IdeaComment{}, err
 	}
 	return comment, nil

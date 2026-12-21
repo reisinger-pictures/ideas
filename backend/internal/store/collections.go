@@ -76,25 +76,41 @@ func (s *Store) Collections(ctx context.Context, ownerID, ideaID string) ([]Coll
 }
 
 // AddCollectionAsset links an owned asset to an owned collection. Repeating
-// the call is harmless; a foreign collection or asset is ErrNotFound.
+// the call is harmless; a foreign collection or asset is ErrNotFound. The
+// asset must belong to the same idea as the collection.
 func (s *Store) AddCollectionAsset(ctx context.Context, ownerID, collectionID, assetID string) error {
-	if _, err := s.Collection(ctx, ownerID, collectionID); err != nil {
+	return s.addCollectionAsset(ctx, ownerID, collectionID, assetID, false)
+}
+
+// AddImportedCollectionAsset links an asset that this collection's import
+// created. Only such a membership may be deleted together with the collection;
+// see api.deleteCollection.
+func (s *Store) AddImportedCollectionAsset(ctx context.Context, ownerID, collectionID, assetID string) error {
+	return s.addCollectionAsset(ctx, ownerID, collectionID, assetID, true)
+}
+
+func (s *Store) addCollectionAsset(ctx context.Context, ownerID, collectionID, assetID string, imported bool) error {
+	collection, err := s.Collection(ctx, ownerID, collectionID)
+	if err != nil {
 		return err
 	}
 	res, err := s.DB.ExecContext(ctx, `
-		INSERT INTO collection_assets (collection_id, asset_id, created_at)
-		SELECT ?, ?, ?
-		WHERE EXISTS (SELECT 1 FROM assets WHERE id = ? AND owner_id = ?)
+		INSERT INTO collection_assets (collection_id, asset_id, created_at, imported)
+		SELECT ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM assets WHERE id = ? AND owner_id = ? AND idea_id = ?)
 		ON CONFLICT (collection_id, asset_id) DO NOTHING`,
-		collectionID, assetID, Now(), assetID, ownerID)
+		collectionID, assetID, Now(), imported, assetID, ownerID, collection.IdeaID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		var exists int
-		if err := s.DB.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM collection_assets WHERE collection_id = ? AND asset_id = ?`,
-			collectionID, assetID).Scan(&exists); err != nil {
+		if err := s.DB.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM collection_assets ca
+			JOIN assets a ON a.id = ca.asset_id
+			WHERE ca.collection_id = ? AND ca.asset_id = ?
+			  AND a.owner_id = ? AND a.idea_id = ?`,
+			collectionID, assetID, ownerID, collection.IdeaID).Scan(&exists); err != nil {
 			return err
 		}
 		if exists == 0 {
@@ -134,15 +150,45 @@ func (s *Store) DeleteCollection(ctx context.Context, ownerID, id string) (Colle
 	return c, nil
 }
 
-// AssetProtectedRefs counts references that must keep an asset and its file:
-// frozen publications, board blocks and share selections. The plain idea link
-// is not counted: deleting an asset removes it.
-func (s *Store) AssetProtectedRefs(ctx context.Context, assetID string) (int, error) {
+// CollectionImportedAssetIDs reports which members of one owned collection
+// were created by its import. Only those may be deleted with the collection.
+func (s *Store) CollectionImportedAssetIDs(ctx context.Context, ownerID, collectionID string) (map[string]bool, error) {
+	if _, err := s.Collection(ctx, ownerID, collectionID); err != nil {
+		return nil, err
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT ca.asset_id FROM collection_assets ca
+		JOIN assets a ON a.id = ca.asset_id
+		WHERE ca.collection_id = ? AND ca.imported = 1 AND a.owner_id = ?`,
+		collectionID, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// AssetProtectedRefs counts references that must keep an asset and its file
+// when its collection exceptCollectionID is deleted: memberships in other
+// collections, frozen publications, board blocks, share selections and the
+// finished material of a handoff. The plain idea link is not counted: deleting
+// an asset removes it.
+func (s *Store) AssetProtectedRefs(ctx context.Context, assetID, exceptCollectionID string) (int, error) {
 	var n int
 	err := s.DB.QueryRowContext(ctx, `
-		SELECT (SELECT COUNT(*) FROM publication_assets WHERE asset_id = ?)
+		SELECT (SELECT COUNT(*) FROM collection_assets WHERE asset_id = ? AND collection_id <> ?)
+		     + (SELECT COUNT(*) FROM publication_assets WHERE asset_id = ?)
 		     + (SELECT COUNT(*) FROM blocks WHERE asset_id = ?)
-		     + (SELECT COUNT(*) FROM selections WHERE asset_id = ?)`,
-		assetID, assetID, assetID).Scan(&n)
+		     + (SELECT COUNT(*) FROM selections WHERE asset_id = ?)
+		     + (SELECT COUNT(*) FROM idea_finished_assets WHERE asset_id = ?)`,
+		assetID, exceptCollectionID, assetID, assetID, assetID, assetID).Scan(&n)
 	return n, err
 }

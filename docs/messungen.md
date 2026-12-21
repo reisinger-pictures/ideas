@@ -37,7 +37,7 @@ Entwicklungs-Host, Image `ideas:local` aus `main` (`f31fa4f`).
 
 | Pfad | Eigentümer | Leser (Grant) | Gast (Token) | Fremdes Konto | Nachweis |
 | --- | --- | --- | --- | --- | --- |
-| Idee lesen/ändern/löschen | ja | lesen; ändern mit `edit` | nein | 404 | `TestCrossAccountDenial`, `TestGrantListingAndRevocation`, `TestCollaborationPermissionMatrix` |
+| Idee lesen/ändern/löschen | ja | lesen; ändern mit `edit` (Favorit/Archiv nur Eigentümer) | nein | 404 | `TestCrossAccountDenial`, `TestGrantListingAndRevocation`, `TestCollaborationPermissionMatrix` |
 | Zusammenarbeits-Kommentare | ja | lesen; schreiben mit `comment` | nein | 404 | `TestCollaborationPermissionMatrix`, `TestCollaborationCapabilityMatrix` |
 | Suche | ja | nein | nein | kein Treffer | `TestCrossAccountDenial` |
 | Original-Vorschau | ja | nur freigegebene | nur veröffentlicht | 404 | `TestCrossAccountDenial`, E2E `03-isolation`, `05-privacy` |

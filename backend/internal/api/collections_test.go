@@ -3,6 +3,7 @@ package api_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -209,6 +210,80 @@ func TestCollectionDeleteKeepsPublishedAssets(t *testing.T) {
 		t.Fatalf("collection list = %d", resp.StatusCode)
 	} else if collections := decode(t, resp)["collections"].([]any); len(collections) != 0 {
 		t.Fatalf("collection survived: %+v", collections)
+	}
+}
+
+// TestCollectionDeleteKeepsSharedAndPreexistingAssets is the data-loss guard:
+// deleting one collection only drops assets its own import created. An asset
+// shared with a second collection and an upload that existed before the import
+// stay, with their files.
+func TestCollectionDeleteKeepsSharedAndPreexistingAssets(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Geteilt")["id"].(string)
+
+	up := a.upload(alice, ideaID, "vorher.jpg", testJPEG(t))
+	if up.StatusCode != http.StatusCreated {
+		t.Fatalf("pre-existing upload = %d", up.StatusCode)
+	}
+	preExistingID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+
+	// The archive repeats the pre-existing upload and adds one new image.
+	archive := zipBytes(t,
+		zipEntry{"vorher.jpg", testJPEG(t)},
+		zipEntry{"import.jpg", testJPEGVariant(t, 30)},
+	)
+	resp := a.uploadCollection(alice, ideaID, "import.zip", archive, "Import")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("collection import = %d: %s", resp.StatusCode, body(t, resp))
+	}
+	created := decode(t, resp)
+	collectionID := created["collection"].(map[string]any)["id"].(string)
+	var importedID string
+	for _, entry := range created["assets"].([]any) {
+		if id := entry.(map[string]any)["id"].(string); id != preExistingID {
+			importedID = id
+		}
+	}
+	if importedID == "" {
+		t.Fatalf("imported assets = %+v", created["assets"])
+	}
+
+	// A second collection shares the imported asset; the pre-existing upload
+	// is only a member of the first one and carries no import provenance.
+	second, err := a.store.CreateCollection(context.Background(), alice.id, ideaID, "Zweite")
+	if err != nil {
+		t.Fatalf("second collection: %v", err)
+	}
+	if err := a.store.AddCollectionAsset(context.Background(), alice.id, second.ID, importedID); err != nil {
+		t.Fatalf("share imported asset: %v", err)
+	}
+
+	resp = a.jsonRequest(alice, http.MethodDelete, "/api/collections/"+collectionID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete collection = %d", resp.StatusCode)
+	}
+	summary := decode(t, resp)
+	if summary["deleted_assets"].(float64) != 0 || summary["kept_assets"].(float64) != 2 {
+		t.Fatalf("delete summary = %+v", summary)
+	}
+	for _, id := range []string{importedID, preExistingID} {
+		if resp := a.do(alice.client, http.MethodGet, "/api/assets/"+id+"/preview", nil, nil, ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("asset %s did not survive: %d", id, resp.StatusCode)
+		} else {
+			resp.Body.Close()
+		}
+	}
+	var stored string
+	if err := a.store.DB.QueryRow(`SELECT stored_name FROM assets WHERE id = ?`, preExistingID).Scan(&stored); err != nil {
+		t.Fatalf("stored name: %v", err)
+	}
+	if _, err := os.Stat(media.OriginalPath(a.dataDir, stored)); err != nil {
+		t.Fatalf("pre-existing original was removed: %v", err)
+	}
+	// The second collection still owns its shared member.
+	if members, err := a.store.CollectionAssets(context.Background(), alice.id, second.ID); err != nil || len(members) != 1 || members[0].ID != importedID {
+		t.Fatalf("second collection members = %+v err=%v", members, err)
 	}
 }
 

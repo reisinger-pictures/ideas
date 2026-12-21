@@ -122,7 +122,8 @@ func (s *Store) GetIdeaReadable(ctx context.Context, userID, id string) (Idea, b
 }
 
 // UpdateIdea stores one revision. The owner and an editor grant may edit; any
-// other caller gets ErrNotFound. userID is the author of the revision.
+// other caller gets ErrNotFound. userID is the author of the revision. An edit
+// grant never changes the owner's favorite or archived flags.
 func (s *Store) UpdateIdea(ctx context.Context, userID, id, title, body, status string, favorite, archived bool) (Idea, error) {
 	now := Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -152,6 +153,12 @@ func (s *Store) UpdateIdea(ctx context.Context, userID, id, title, body, status 
 		capability, ok := ParseCapability(stored)
 		if !ok || !capability.Allows(CapabilityEdit) {
 			return Idea{}, ErrNotFound
+		}
+		// Lifecycle flags belong to the owner: an edit grant may change
+		// content and status, never favorite or archived.
+		if err := tx.QueryRowContext(ctx,
+			`SELECT favorite, archived FROM ideas WHERE id = ?`, id).Scan(&favorite, &archived); err != nil {
+			return Idea{}, err
 		}
 	}
 	res, err := tx.ExecContext(ctx, `

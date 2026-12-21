@@ -65,7 +65,7 @@ zu sichern und zu debuggen. *Status: Dienst mit getrennten Paketen im Baum.*
 WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
 die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
 transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
-(`store.Open`, `migrations/0001_init.sql` bis `migrations/0018_visual_index.sql`).*
+(`store.Open`, `migrations/0001_init.sql` bis `migrations/0020_collection_asset_origin.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
 Der Webserver liefert nur ausdrücklich erzeugte, bereinigte Ableitungen aus. Die einzige
@@ -99,7 +99,8 @@ Datensätze; nach dem Neustart läuft die Arbeit weiter. *Status: im Baum (`jobs
 Jedes private Objekt trägt `owner_id`; jede Abfrage filtert darauf und prüft auch bei erratenen
 IDs. Interne Freigaben sind explizite, personengebundene Zeilen in `idea_grants`, keine
 Eigentumsübertragung. Jede Zeile trägt eine Fähigkeit (`capability`): `read` < `comment` <
-`edit`; der Eigentümer hat immer `edit`. Ein privater Personenvermerk (`person_links`) erzeugt
+`edit`; der Eigentümer hat immer `edit`. `edit` umfasst Inhalt und Status, nicht die
+Eigentümer-Flags `favorite` und `archived`. Ein privater Personenvermerk (`person_links`) erzeugt
 nie Zugriff.
 *Status: serverseitig durchgesetzt (`store.RequireIdeaCapability` in Detail, Bearbeiten,
 Bildnotizen und Zusammenarbeits-Kommentaren; eigentümergebundene Abfragen für alles Weitere).
@@ -195,6 +196,8 @@ Tabellen hängen über `owner_id` an `users`.
 | `shootings`, `idea_shootings` | privater Shooting-Kontext einer Idee; die Verknüpfung gewährt niemandem Zugriff | `owner_id` |
 | `idea_finished_assets` | als fertig markierte Bilder einer Idee | über `idea_id`, `asset_id` |
 | `handoffs`, `handoff_assets` | geprüfte Übergabe an Auswahl/Website/Instagram mit Audit-Spur; die Materialzeile behält die Asset-ID ohne Fremdschlüssel | `owner_id` |
+| `collections`, `collection_assets` | explizite Offline-Sammlung eines Archiv-Imports; die Mitgliedschaft merkt sich, ob das Bild aus diesem Import stammt | `owner_id`, `idea_id` |
+| `visual_index` | wahrnehmungsbasierter Fingerabdruck teilbarer Bilder für Ähnlichkeit und Duplikate | `owner_id`, `idea_id`, `asset_id` |
 | `jobs` | persistente Hintergrundarbeit mit Lease, Versuchen, Fehler | `owner_id` |
 | `ai_results` | KI-Ausgabe, gebunden an Ideen-Revision und Art | über `idea_id` |
 | `sessions` | serverseitige Sitzungen mit CSRF-Token und Ablauf | `user_id` |
@@ -213,7 +216,11 @@ eingeladenem Empfänger und legt `share_recipients` an: zwei Gäste desselben St
 einander nie.
 `0016_portal_handoffs.sql` legt Shootings, fertige Bilder und Übergaben an; `handoff_assets`
 behält die Asset-ID bewusst ohne Fremdschlüssel, damit ein gelöschtes Bild die Übergabe weiter
-blockiert statt sie zu verstecken.
+blockiert statt sie zu verstecken. `0017_collections.sql` legt die Offline-Sammlungen an;
+`0018_visual_index.sql` legt den wahrnehmungsbasierten Bildindex an; er enthält nur teilbare
+Bilder und wird bei jeder Mark-Änderung mitgepflegt. `0020_collection_asset_origin.sql` merkt je
+Sammlungs-Mitglied, ob der Import das Bild selbst angelegt hat, damit das Löschen einer Sammlung
+keine geteilten oder vorher hochgeladenen Dateien entfernt.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -229,6 +236,8 @@ registrierten Pfade:
 | Anmeldung | Login-Start, `/auth/callback`, Logout, Test-Login | Browser; Test-Login nur Loopback im Testmodus |
 | Ideen | Anlegen, Lesen, Ändern, Löschen, Status, Archiv, Tags, Favoriten, Suche | angemeldetes Konto, eigentümergebunden |
 | Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen, Gelb-Freigabe | Eigentümer; Leser nur freigegebene Felder |
+| Sammlungen | Archiv importieren, Sammlungen auflisten und löschen (`/api/ideas/{id}/collections`, `/api/collections/{id}`) | Eigentümer |
+| Visuelle Recherche | Bildindex, Textsuche mit Bildtreffern, ähnliche Bilder, Duplikatvorschläge (`/api/visual-index`, `/api/visual-search`, `/api/duplicates`) | Eigentümer; der Index enthält nur teilbare Bilder |
 | Linkimport | Link abrufen, Status, Bildkandidaten ansehen, auswählen, verwerfen | Eigentümer |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
@@ -249,7 +258,7 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0018_visual_index.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  (`0001_init.sql` bis `0020_collection_asset_origin.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
   Sessions, Benutzer, Linkkandidaten, Portal-Übergaben und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.

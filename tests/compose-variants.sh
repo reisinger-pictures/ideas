@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Compose variants of the optional object storage.
 #
-#   1. The default stack resolves without any IDEAS_OBJECT_STORAGE_* setting:
-#      local operation is unchanged.
+#   1. The default stack resolves without an enabled object storage: local
+#      operation is unchanged. Region and prefix defaults alone do not enable
+#      it (config.ObjectStorage.Enabled); .env.example sets exactly those.
 #   2. The object-storage overlay resolves with the settings and the test
 #      profile still parses.
 #
@@ -17,8 +18,23 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 0
 fi
 
+# Object storage is enabled by a target or credential, not by the region and
+# prefix defaults. Keep this in sync with config.ObjectStorage.Enabled.
+object_storage_configured() {
+  local config=$1 field value
+  for field in ENDPOINT BUCKET ACCESS_KEY SECRET_KEY; do
+    value=$(awk -v key="IDEAS_OBJECT_STORAGE_$field:" '$1 == key {
+      sub(/^[^:]*:[[:space:]]*/, ""); gsub(/"/, ""); print; exit
+    }' <<<"$config")
+    if [ -n "$value" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 default_config=$(docker compose --profile test config)
-if grep -q 'IDEAS_OBJECT_STORAGE' <<<"$default_config"; then
+if object_storage_configured "$default_config"; then
   echo "FAIL: the default stack must not configure object storage"
   exit 1
 fi

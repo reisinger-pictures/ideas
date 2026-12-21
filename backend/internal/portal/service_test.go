@@ -3,7 +3,9 @@ package portal
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
@@ -49,6 +51,21 @@ func (r *recordingTarget) Deliver(_ context.Context, pkg Package) error {
 	return r.err
 }
 
+// blockingTarget stops inside Deliver until the test releases it, so a second
+// delivery request definitely overlaps the first one.
+type blockingTarget struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   int32
+}
+
+func (b *blockingTarget) Deliver(_ context.Context, _ Package) error {
+	atomic.AddInt32(&b.calls, 1)
+	b.entered <- struct{}{}
+	<-b.release
+	return nil
+}
+
 func TestPrepareAndDeliverEachTarget(t *testing.T) {
 	for _, target := range TargetNames {
 		t.Run(target, func(t *testing.T) {
@@ -89,6 +106,49 @@ func TestPrepareAndDeliverEachTarget(t *testing.T) {
 				t.Fatalf("a second delivery reached the target: %+v", rec.calls)
 			}
 		})
+	}
+}
+
+// TestConcurrentDeliverReachesTargetOnce: the prepared row is claimed before
+// the target runs, so a second request cannot hand the same package over twice.
+func TestConcurrentDeliverReachesTargetOnce(t *testing.T) {
+	ctx := context.Background()
+	st, owner, idea := portalStore(t)
+	portalAsset(t, st, owner.ID, idea.ID, "asset_once")
+	target := &blockingTarget{entered: make(chan struct{}, 2), release: make(chan struct{})}
+	svc := &Service{Store: st, Targets: map[string]Target{TargetWebsite: target}}
+	pkg, err := svc.Prepare(ctx, owner.ID, idea.ID, TargetWebsite, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := svc.Deliver(ctx, owner.ID, pkg.Handoff.ID)
+		first <- err
+	}()
+	<-target.entered // the first delivery owns the handoff and is inside the target
+
+	second := make(chan error, 1)
+	go func() {
+		_, err := svc.Deliver(ctx, owner.ID, pkg.Handoff.ID)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if !errors.Is(err, ErrNotPrepared) {
+			t.Fatalf("second deliver = %v, want ErrNotPrepared", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(target.release)
+		t.Fatal("second delivery reached the target")
+	}
+	close(target.release)
+	if err := <-first; err != nil {
+		t.Fatalf("first deliver: %v", err)
+	}
+	if calls := atomic.LoadInt32(&target.calls); calls != 1 {
+		t.Fatalf("target calls = %d, want 1", calls)
 	}
 }
 

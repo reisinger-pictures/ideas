@@ -289,13 +289,22 @@ func (s *Server) patchIdea(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
-	current, _, err := s.store.GetIdeaReadable(r.Context(), user.ID, id)
+	current, owner, err := s.store.GetIdeaReadable(r.Context(), user.ID, id)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
 	}
 	var req updateIdeaRequest
 	if !s.decode(w, r, &req) {
+		return
+	}
+	// favorite and archived are the owner's lifecycle flags. An edit grant
+	// covers the content and the status, not the owner's filing. The editor
+	// UI echoes the current flags on every save; unchanged values stay fine.
+	if !owner &&
+		((req.Favorite != nil && *req.Favorite != current.Favorite) ||
+			(req.Archived != nil && *req.Archived != current.Archived)) {
+		s.fail(w, r, http.StatusForbidden, "owner_only", "only the owner may change favorite or archived")
 		return
 	}
 	title, body, status := current.Title, current.Body, current.Status

@@ -368,6 +368,30 @@ func (s *Store) SetHandoffStatus(ctx context.Context, ownerID, id, status, reaso
 	return h, err
 }
 
+// ClaimHandoff atomically takes one prepared handoff for delivery: the
+// conditional update moves it to delivered before the target runs, so only one
+// of two concurrent delivery requests can win. It reports false when the row
+// was no longer prepared.
+func (s *Store) ClaimHandoff(ctx context.Context, ownerID, id string) (bool, error) {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE handoffs SET status = 'delivered', updated_at = ?
+		WHERE id = ? AND owner_id = ? AND status = 'prepared'`, Now(), id, ownerID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ReleaseHandoff returns a claimed handoff to prepared after the target
+// refused the package, so the owner can retry the delivery.
+func (s *Store) ReleaseHandoff(ctx context.Context, ownerID, id string) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE handoffs SET status = 'prepared', updated_at = ?
+		WHERE id = ? AND owner_id = ? AND status = 'delivered'`, Now(), id, ownerID)
+	return err
+}
+
 // HandoffBlocked reports whether the frozen material may no longer be handed
 // over: an asset was deleted, moved, or is now red or unapproved yellow. It is
 // repeated right before delivery, so a later block is caught again.

@@ -62,6 +62,16 @@ func TestShootingLinksAreOwnerPrivate(t *testing.T) {
 	if err := st.LinkShooting(ctx, alice.ID, aliceIdea.ID, bobShooting.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("link foreign owner shooting = %v, want ErrNotFound", err)
 	}
+	// Unlink checks both sides too and keeps the link on a failed attempt.
+	if err := st.UnlinkShooting(ctx, bob.ID, aliceIdea.ID, aliceShooting.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign unlink = %v, want ErrNotFound", err)
+	}
+	if err := st.UnlinkShooting(ctx, alice.ID, aliceIdea.ID, bobShooting.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unlink foreign shooting = %v, want ErrNotFound", err)
+	}
+	if got, err := st.IdeaShootings(ctx, alice.ID, aliceIdea.ID); err != nil || len(got) != 1 {
+		t.Fatalf("failed unlink changed links = %+v err=%v", got, err)
+	}
 	// Deleting the shooting removes the private link.
 	if err := st.DeleteShooting(ctx, alice.ID, aliceShooting.ID); err != nil {
 		t.Fatalf("delete shooting: %v", err)

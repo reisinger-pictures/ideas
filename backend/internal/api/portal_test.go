@@ -75,6 +75,24 @@ func TestPortalLinksAreOwnerOnly(t *testing.T) {
 	if resp := a.jsonRequest(bob, http.MethodDelete, "/api/shootings/"+shootingID, nil); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("foreign delete = %d, want 404", resp.StatusCode)
 	}
+	// Unlink checks both the idea and the shooting owner; a failed attempt
+	// keeps the link.
+	bobShootingID := a.createShooting(bob, "Winter")
+	if resp := a.jsonRequest(bob, http.MethodDelete, "/api/ideas/"+ideaID+"/shootings/"+shootingID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign unlink = %d, want 404", resp.StatusCode)
+	}
+	if resp := a.jsonRequest(alice, http.MethodDelete, "/api/ideas/"+ideaID+"/shootings/"+bobShootingID, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unlink foreign shooting = %d, want 404", resp.StatusCode)
+	}
+	if shootings := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas/"+ideaID, nil))["shootings"].([]any); len(shootings) != 1 {
+		t.Fatalf("failed unlink changed shootings = %+v", shootings)
+	}
+	if resp := a.jsonRequest(alice, http.MethodDelete, "/api/ideas/"+ideaID+"/shootings/"+shootingID, nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("owner unlink = %d, want 204", resp.StatusCode)
+	}
+	if shootings, ok := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas/"+ideaID, nil))["shootings"].([]any); ok && len(shootings) != 0 {
+		t.Fatalf("shootings after unlink = %+v", shootings)
+	}
 	if resp := a.do(a.newClient(), http.MethodGet, "/api/shootings", nil, nil, ""); resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("anonymous shootings = %d, want 401", resp.StatusCode)
 	}
@@ -105,6 +123,13 @@ func TestHandoffAPIRechecksAtDelivery(t *testing.T) {
 		t.Fatalf("prepare = %d", resp.StatusCode)
 	}
 	handoffID := decode(t, resp)["handoff"].(map[string]any)["id"].(string)
+
+	// The handoff list is owner-only, like the handoff itself.
+	if resp := a.jsonRequest(bob, http.MethodGet, "/api/ideas/"+ideaID+"/handoffs", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign handoff list = %d, want 404", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
 
 	// A mark that lands after the preparation is checked again.
 	if _, err := a.store.DB.Exec(`UPDATE assets SET red = 1 WHERE id = ?`, assetID); err != nil {

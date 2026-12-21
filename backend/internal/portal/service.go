@@ -172,7 +172,10 @@ func (s *Service) Prepare(ctx context.Context, ownerID, ideaID, target string, a
 }
 
 // Deliver checks the handoff again and only then hands it to its target. A
-// blocked asset marks the handoff rejected and reaches no target.
+// blocked asset marks the handoff rejected and reaches no target. The prepared
+// row is claimed with a conditional update before the target runs, so a second
+// concurrent delivery cannot hand the same package over twice; a target error
+// releases the claim for a retry.
 func (s *Service) Deliver(ctx context.Context, ownerID, handoffID string) (Package, error) {
 	h, err := s.Store.Handoff(ctx, ownerID, handoffID)
 	if err != nil {
@@ -208,8 +211,26 @@ func (s *Service) Deliver(ctx context.Context, ownerID, handoffID string) (Packa
 	if !ok {
 		return Package{}, ErrUnknownTarget
 	}
+	// Claim the prepared row before the target runs: the conditional update
+	// lets exactly one of two concurrent delivery requests through.
+	claimed, err := s.Store.ClaimHandoff(ctx, ownerID, h.ID)
+	if err != nil {
+		return Package{}, err
+	}
+	if !claimed {
+		current, err := s.Store.Handoff(ctx, ownerID, h.ID)
+		if err != nil {
+			return Package{}, err
+		}
+		return Package{Handoff: current}, ErrNotPrepared
+	}
 	pkg := Package{Handoff: h, Idea: idea, Shootings: shootings, Assets: assets}
 	if err := target.Deliver(ctx, pkg); err != nil {
+		// The target did not confirm the package: give the handoff back so
+		// the owner can retry the delivery.
+		if releaseErr := s.Store.ReleaseHandoff(ctx, ownerID, h.ID); releaseErr != nil {
+			return pkg, fmt.Errorf("deliver handoff: %w (release: %v)", err, releaseErr)
+		}
 		return pkg, fmt.Errorf("deliver handoff: %w", err)
 	}
 	h, err = s.Store.SetHandoffStatus(ctx, ownerID, h.ID, "delivered", "")
