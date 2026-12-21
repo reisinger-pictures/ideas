@@ -68,9 +68,10 @@ transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Ba
 (`store.Open`, `migrations/0001_init.sql` bis `migrations/0005_yellow_approval.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
-Der Webserver kann nur ausdrücklich erzeugte, bereinigte Ableitungen ausliefern. Originale,
-private Kommentare und Metadaten bleiben unerreichbar. *Status: im Baum (`media.Importer`,
-Ablage unter `media/orig` und `media/preview`).*
+Der Webserver liefert nur ausdrücklich erzeugte, bereinigte Ableitungen aus. Die einzige
+Ausnahme ist das Original an seinen Eigentümer über `GET /api/assets/{id}/original`;
+Leser und Gäste erhalten es nie. Private Kommentare und Metadaten bleiben unerreichbar.
+*Status: im Baum (`media.Importer`, Ablage unter `media/orig` und `media/preview`).*
 
 **E5 · Ein `compose.yaml` für alles.**
 App, Volume und Healthcheck in einer Datei; TLS macht der bestehende Reverse Proxy. Kein zweiter

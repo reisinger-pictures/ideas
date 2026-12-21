@@ -190,6 +190,15 @@ impl Idea {
             .find(|line| !line.trim().is_empty())
             .unwrap_or("")
     }
+
+    /// Drops a removed asset from the card: the cover falls back to the next
+    /// visible image, or empty when none is left.
+    pub fn forget_asset(&mut self, asset_id: &str) {
+        self.image_asset_ids.retain(|id| id != asset_id);
+        if self.cover_asset_id == asset_id {
+            self.cover_asset_id = self.image_asset_ids.first().cloned().unwrap_or_default();
+        }
+    }
 }
 
 impl FromJson for Idea {
@@ -259,6 +268,28 @@ impl Asset {
             "Datei"
         } else {
             &self.original_name
+        }
+    }
+
+    /// An image opens through the cleaned preview; every other kind opens as
+    /// the original, which only its owner may see.
+    pub fn opens_preview(&self) -> bool {
+        self.kind == "image"
+    }
+
+    /// Whether a mark keeps this asset away from readers: a red mark always,
+    /// a yellow one until the owner approved its anonymized preview.
+    pub fn blocked(&self) -> bool {
+        self.red || (self.yellow && !self.yellow_approved)
+    }
+
+    /// The URL of the detail's open action: the cleaned preview for an image,
+    /// the owner-only original for every other kind.
+    pub fn open_path(&self) -> String {
+        if self.opens_preview() {
+            format!("/api/assets/{}/preview", self.id)
+        } else {
+            format!("/api/assets/{}/original", self.id)
         }
     }
 
@@ -1413,6 +1444,51 @@ mod tests {
         assert_eq!(asset.mark_label(), Some("Gelb markiert"));
         asset.red = true;
         assert_eq!(asset.mark_label(), Some("Rot markiert"));
+    }
+
+    #[test]
+    fn only_images_open_the_cleaned_preview() {
+        let image = Asset {
+            id: "asset_1".to_owned(),
+            kind: "image".to_owned(),
+            ..Asset::default()
+        };
+        assert!(image.opens_preview());
+        assert_eq!(image.open_path(), "/api/assets/asset_1/preview");
+        for kind in ["audio", "file", "video"] {
+            let asset = Asset {
+                id: "asset_1".to_owned(),
+                kind: kind.to_owned(),
+                ..Asset::default()
+            };
+            assert!(!asset.opens_preview(), "{kind} must open its original");
+            assert_eq!(asset.open_path(), "/api/assets/asset_1/original");
+        }
+    }
+
+    #[test]
+    fn forgetting_an_asset_updates_the_card_cover() {
+        let mut card = Idea {
+            cover_asset_id: "asset_1".to_owned(),
+            image_asset_ids: vec!["asset_1".to_owned(), "asset_2".to_owned()],
+            ..Idea::default()
+        };
+        card.forget_asset("asset_1");
+        assert_eq!(card.cover_asset_id, "asset_2");
+        assert_eq!(card.image_asset_ids, ["asset_2"]);
+
+        // The last image leaves no cover behind.
+        card.forget_asset("asset_2");
+        assert!(card.cover_asset_id.is_empty());
+        assert!(card.image_asset_ids.is_empty());
+
+        // An unrelated asset changes nothing.
+        let mut other = Idea {
+            cover_asset_id: "asset_9".to_owned(),
+            ..Idea::default()
+        };
+        other.forget_asset("asset_1");
+        assert_eq!(other.cover_asset_id, "asset_9");
     }
 
     #[test]

@@ -60,8 +60,8 @@ func TestValidateRequiresHTTPSOutsideTestMode(t *testing.T) {
 }
 
 // The AI base URL may only leave the machine over TLS: plain http is allowed
-// for loopback or private hosts in the explicit test mode, and the URL never
-// carries credentials of its own.
+// for loopback or private IP addresses in the explicit test mode, and the URL
+// never carries credentials of its own.
 func TestValidateAIBaseURL(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -77,11 +77,18 @@ func TestValidateAIBaseURL(t *testing.T) {
 		{"http loopback outside test mode", "http://127.0.0.1:8080/v1", false, "https"},
 		{"http loopback in test mode", "http://127.0.0.1:8080/v1", true, ""},
 		{"http localhost in test mode", "http://localhost:8080/v1", true, ""},
+		{"http localhost with trailing dot in test mode", "http://localhost.:8080/v1", true, ""},
+		{"http loopback with trailing dot in test mode", "http://127.0.0.1.:8080/v1", true, ""},
 		{"http ipv6 loopback in test mode", "http://[::1]:8080/v1", true, ""},
+		{"http private ipv6 in test mode", "http://[fd00::1]:8080/v1", true, ""},
+		{"http ipv4-mapped loopback in test mode", "http://[::ffff:127.0.0.1]:8080/v1", true, ""},
 		{"http private in test mode", "http://192.168.1.10:8080/v1", true, ""},
 		{"http private outside test mode", "http://192.168.1.10:8080/v1", false, "https"},
 		{"http localhost lookalike", "http://localhost.evil.test/v1", true, "https"},
 		{"http loopback lookalike", "http://127.0.0.1.evil.test/v1", true, "https"},
+		{"https without host", "https://:8080/v1", false, "absolute"},
+		{"http without host", "http://", false, "absolute"},
+		{"upper-case https scheme", "HTTPS://ai.example.test/v1", false, ""},
 		{"userinfo with password", "https://user:pass@ai.example.test/v1", false, "credentials"},
 		{"userinfo without password", "https://user@ai.example.test/v1", false, "credentials"},
 		{"userinfo on loopback in test mode", "http://user:pass@127.0.0.1/v1", true, "credentials"},

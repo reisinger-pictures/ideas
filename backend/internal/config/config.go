@@ -179,12 +179,14 @@ func (c Config) Validate() error {
 }
 
 // validateAIBaseURL keeps idea text and the API key off plaintext links: the
-// AI endpoint must be https, except for loopback or private hosts in the
-// explicit test mode. Credentials never belong in the URL; the API key has its
-// own field. The raw URL is never echoed because it could carry a secret.
+// AI endpoint must be https, except for loopback or private IP addresses (and
+// localhost) in the explicit test mode. Host names are deliberately not
+// resolved: a DNS answer could change between the check and the request
+// (TOCTOU). Credentials never belong in the URL; the API key has its own
+// field. The raw URL is never echoed because it could carry a secret.
 func validateAIBaseURL(raw string, testMode bool) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
 		return errors.New("IDEAS_AI_BASE_URL must be an absolute URL")
 	}
 	if u.User != nil {
@@ -199,15 +201,19 @@ func validateAIBaseURL(raw string, testMode bool) error {
 	if strings.EqualFold(u.Scheme, "https") {
 		return nil
 	}
-	if strings.EqualFold(u.Scheme, "http") && testMode && localHost(u.Hostname()) {
+	// A trailing dot is the fully qualified form of the same host, so trim it
+	// before classifying.
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	if strings.EqualFold(u.Scheme, "http") && testMode && localHost(host) {
 		return nil
 	}
-	return errors.New("IDEAS_AI_BASE_URL must use https (plain http is only allowed for loopback or private hosts in test mode)")
+	return errors.New("IDEAS_AI_BASE_URL must use https (plain http is only allowed for loopback or private IP addresses in test mode)")
 }
 
-// localHost reports loopback or private-network hosts: the only places where
-// plain http cannot leak idea text beyond the machine or the local network. A
-// hostname that merely looks like one is not enough.
+// localHost reports loopback or private IP addresses (and localhost): the only
+// places where plain http cannot leak idea text beyond the machine or the local
+// network. Host names are deliberately not resolved (TOCTOU), and one that
+// merely looks like such a host is not enough.
 func localHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true

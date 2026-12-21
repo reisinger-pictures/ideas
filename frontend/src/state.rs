@@ -376,6 +376,17 @@ pub struct State {
     pub yellow_busy: Option<String>,
     pub yellow_error: Option<String>,
     pub yellow_seq: u64,
+    /// The asset whose "Entfernen" press is armed: the next press deletes it.
+    pub remove_armed: Option<String>,
+    /// The asset whose delete request is in flight.
+    pub remove_busy: Option<String>,
+    /// The failed delete: the asset id and the server message.
+    pub remove_error: Option<(String, String)>,
+    /// Last successful removal, announced by the status region.
+    pub remove_notice: Option<String>,
+    /// Control that takes focus once a removal is on screen.
+    pub remove_focus: Option<String>,
+    pub remove_seq: u64,
     /// Email input of the grant form and its request state.
     pub grant_email: TextEdit,
     pub grant_busy: bool,
@@ -553,6 +564,12 @@ impl Default for State {
             yellow_busy: None,
             yellow_error: None,
             yellow_seq: 0,
+            remove_armed: None,
+            remove_busy: None,
+            remove_error: None,
+            remove_notice: None,
+            remove_focus: None,
+            remove_seq: 0,
             grant_email: TextEdit::new(""),
             grant_busy: false,
             grant_error: None,
@@ -787,6 +804,12 @@ impl State {
         self.detail_tags_busy = false;
         self.yellow_busy = None;
         self.yellow_seq = self.yellow_seq.wrapping_add(1);
+        self.remove_armed = None;
+        self.remove_busy = None;
+        self.remove_error = None;
+        self.remove_notice = None;
+        self.remove_focus = None;
+        self.remove_seq = self.remove_seq.wrapping_add(1);
         self.grant_busy = false;
         self.grant_seq = self.grant_seq.wrapping_add(1);
         self.grant_revoke_busy = None;
@@ -1485,6 +1508,12 @@ impl State {
         self.yellow_busy = None;
         self.yellow_error = None;
         self.yellow_seq = Self::next(&mut self.yellow_seq);
+        self.remove_armed = None;
+        self.remove_busy = None;
+        self.remove_error = None;
+        self.remove_notice = None;
+        self.remove_focus = None;
+        self.remove_seq = Self::next(&mut self.remove_seq);
         self.grant_email.clear();
         self.grant_busy = false;
         self.grant_error = None;
@@ -2158,6 +2187,155 @@ impl State {
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.yellow_error = Some(err.message()),
+        }
+        true
+    }
+
+    // --- stored asset removal --------------------------------------------
+
+    /// Two-step removal of one stored asset: the first press only arms the
+    /// action, the second sends the delete. Only the idea's owner may remove,
+    /// and a press while a request runs is ignored.
+    pub fn remove_asset(&mut self, asset_id: &str) {
+        if self.remove_busy.is_some() {
+            return;
+        }
+        let Some(detail) = self.detail.ready() else {
+            return;
+        };
+        if !detail.is_owner() || !detail.assets.iter().any(|asset| asset.id == asset_id) {
+            return;
+        }
+        if self.remove_armed.as_deref() != Some(asset_id) {
+            self.remove_armed = Some(asset_id.to_owned());
+            self.remove_error = None;
+            self.remove_notice = None;
+            self.remove_focus = None;
+            return;
+        }
+        self.remove_armed = None;
+        self.remove_busy = Some(asset_id.to_owned());
+        self.remove_error = None;
+        self.remove_notice = None;
+        self.remove_seq = Self::next(&mut self.remove_seq);
+        api::delete_asset(self, asset_id);
+    }
+
+    /// Disarms a confirmed removal without deleting anything.
+    pub fn cancel_remove(&mut self, asset_id: &str) {
+        if self.remove_armed.as_deref() == Some(asset_id) {
+            self.remove_armed = None;
+            self.remove_notice = Some("Entfernen abgebrochen.".to_owned());
+        }
+    }
+
+    /// The control that should take focus after `asset_id` is removed: the
+    /// nearest remaining asset that still shows an action, else the files
+    /// heading when the section is on screen. Only keys this state actually
+    /// renders are returned.
+    pub(crate) fn asset_focus_after(&self, asset_id: &str) -> Option<String> {
+        let detail = self.detail.ready()?;
+        let index = detail
+            .assets
+            .iter()
+            .position(|asset| asset.id == asset_id)?;
+        let owner = detail.is_owner();
+        let target = |asset: &Asset| -> Option<String> {
+            if owner {
+                Some(format!("asset-remove-{}", asset.id))
+            } else if asset.opens_preview() && !asset.blocked() {
+                Some(format!("asset-open-{}", asset.id))
+            } else {
+                None
+            }
+        };
+        for asset in detail.assets[index + 1..]
+            .iter()
+            .chain(detail.assets[..index].iter().rev())
+        {
+            if let Some(key) = target(asset) {
+                return Some(key);
+            }
+        }
+        // The files section shows for the owner or while files remain.
+        (owner || detail.assets.len() > 1).then(|| "assets-heading".to_owned())
+    }
+
+    /// Takes the focus request of a finished removal, if any.
+    pub fn take_remove_focus(&mut self) -> Option<String> {
+        self.remove_focus.take()
+    }
+
+    /// Applies the answer of one delete: on success the detail, the inbox card
+    /// and the drafts are refreshed in place; on failure the server message is
+    /// attributed to the asset and the asset remains.
+    pub fn apply_asset_removed(
+        &mut self,
+        seq: u64,
+        asset_id: &str,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.remove_seq {
+            return false;
+        }
+        self.remove_busy = None;
+        match result {
+            Ok(()) => {
+                let focus = self.asset_focus_after(asset_id);
+                let mut idea_id = String::new();
+                let mut removed_name = String::new();
+                if let Load::Ready(detail) = &mut self.detail {
+                    idea_id = detail.idea.id.clone();
+                    if let Some(asset) = detail.assets.iter().find(|asset| asset.id == asset_id) {
+                        removed_name = asset.original_name.trim().to_owned();
+                    }
+                    detail.assets.retain(|asset| asset.id != asset_id);
+                    detail.comments.remove(asset_id);
+                    detail.idea.forget_asset(asset_id);
+                }
+                // The list card carries the cover and the image ids too: a
+                // removed cover must not stay as a broken thumbnail.
+                if !idea_id.is_empty() {
+                    if let Load::Ready(ideas) = &mut self.inbox {
+                        for idea in ideas.iter_mut().filter(|idea| idea.id == idea_id) {
+                            idea.forget_asset(asset_id);
+                        }
+                    }
+                    for idea in &mut self.selected_snapshots {
+                        if idea.id == idea_id {
+                            idea.forget_asset(asset_id);
+                        }
+                    }
+                }
+                self.comment_drafts.retain(|(id, _)| id != asset_id);
+                if self.dictation_target_asset() == Some(asset_id) {
+                    self.dictation_target = DictationTarget::Idea;
+                }
+                if self.dictation_asset_id.as_deref() == Some(asset_id) {
+                    self.dictation_asset_id = None;
+                    self.dictation = if self.dictation_transcript.is_some() {
+                        DictationPhase::Ready
+                    } else {
+                        DictationPhase::Idle
+                    };
+                }
+                if self.yellow_busy.as_deref() == Some(asset_id) {
+                    self.yellow_busy = None;
+                }
+                self.remove_error = None;
+                self.remove_notice = Some(if removed_name.is_empty() {
+                    "Datei entfernt.".to_owned()
+                } else {
+                    format!("Datei {removed_name} entfernt.")
+                });
+                self.remove_focus = focus;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.remove_notice = None;
+                self.remove_focus = None;
+                self.remove_error = Some((asset_id.to_owned(), err.message()));
+            }
         }
         true
     }
