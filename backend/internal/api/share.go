@@ -24,8 +24,11 @@ import (
 // IndexedDB queue the service worker uses. Stashes expire after an hour.
 const (
 	shareStashLimit = 20 << 20
-	shareStashTTL   = time.Hour
-	maxShareFiles   = 10
+	// The whole pending area is capped: unauthenticated share posts must not
+	// fill the volume that also holds the database and the originals.
+	sharePendingLimit = 2 << 30
+	shareStashTTL     = time.Hour
+	maxShareFiles     = 10
 )
 
 var shareIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
@@ -73,6 +76,57 @@ func (s *Server) cleanupPending() {
 	}
 }
 
+// pendingBytes sums the size of all stashes waiting to be picked up.
+func (s *Server) pendingBytes() int64 {
+	var total int64
+	root := filepath.Join(s.cfg.DataDir, "pending")
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// liveShare returns the metadata of a stash that still exists and has not
+// outlived its TTL. Expiry is enforced on access, not only when the next share
+// arrives: an abandoned stash must not stay readable on a quiet instance.
+func (s *Server) liveShare(id string) (shareMeta, bool) {
+	dir := s.shareDir(id)
+	info, err := os.Stat(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return shareMeta{}, false
+	}
+	if time.Since(info.ModTime()) >= shareStashTTL {
+		_ = os.RemoveAll(dir)
+		return shareMeta{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return shareMeta{}, false
+	}
+	var meta shareMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return shareMeta{}, false
+	}
+	return meta, true
+}
+
+// shareAllowed keeps a stash bound to the account that posted it. The id stays
+// the capability for anonymous shares and for resumes without a session (see
+// the resume page), but a different logged-in account never sees it.
+func shareAllowed(r *http.Request, meta shareMeta) bool {
+	if meta.OwnerID == "" {
+		return true
+	}
+	sess, ok := auth.From(r.Context())
+	return !ok || sess.User.ID == meta.OwnerID
+}
+
 // shareTarget is the PWA share-target fallback: the payload is parked for the
 // resume page instead of being dropped.
 func (s *Server) shareTarget(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +148,11 @@ func (s *Server) shareTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(files) > maxShareFiles {
 		s.fail(w, r, http.StatusBadRequest, "too_many_files", "too many shared files")
+		return
+	}
+	s.cleanupPending()
+	if s.pendingBytes() >= sharePendingLimit {
+		s.fail(w, r, http.StatusInsufficientStorage, "storage_full", "shared storage full")
 		return
 	}
 	raw := make([]byte, 32)
@@ -154,7 +213,6 @@ func (s *Server) shareTarget(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	s.cleanupPending()
 	http.Redirect(w, r, "/share/resume/"+id, http.StatusSeeOther)
 }
 
@@ -173,9 +231,14 @@ func (s *Server) sharePendingMeta(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(s.shareDir(id), "meta.json"))
-	if err != nil {
+	meta, ok := s.liveShare(id)
+	if !ok || !shareAllowed(r, meta) {
 		s.notFound(w, r)
+		return
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		s.internal(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -190,13 +253,8 @@ func (s *Server) sharePendingFile(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(s.shareDir(id), "meta.json"))
-	if err != nil {
-		s.notFound(w, r)
-		return
-	}
-	var meta shareMeta
-	if err := json.Unmarshal(raw, &meta); err != nil || index >= len(meta.Files) {
+	meta, ok := s.liveShare(id)
+	if !ok || index >= len(meta.Files) || !shareAllowed(r, meta) {
 		s.notFound(w, r)
 		return
 	}
@@ -211,14 +269,20 @@ func (s *Server) sharePendingFile(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
+	// Only the types the share target is meant for are served inline under
+	// the app's origin; everything else is a download.
 	file := meta.Files[index]
-	contentType := "application/octet-stream"
-	if parsed, _, err := mime.ParseMediaType(file.Type); err == nil && parsed != "" {
-		contentType = parsed
+	contentType, disposition := "application/octet-stream", "attachment"
+	if parsed, _, err := mime.ParseMediaType(file.Type); err == nil {
+		switch parsed {
+		case "image/jpeg", "image/png", "image/gif", "image/webp",
+			"audio/mpeg", "audio/ogg", "audio/wav", "text/plain":
+			contentType, disposition = parsed, "inline"
+		}
 	}
 	// The name is client-supplied: only the sanitized media type form is used.
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": file.Name}))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": file.Name}))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, file.Name, info.ModTime(), f)
@@ -231,6 +295,10 @@ func (s *Server) sharePendingDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The id is the capability; deleting an unknown stash is not an error.
+	if meta, ok := s.liveShare(id); ok && !shareAllowed(r, meta) {
+		s.notFound(w, r)
+		return
+	}
 	if err := os.RemoveAll(s.shareDir(id)); err != nil {
 		s.internal(w, r, err)
 		return

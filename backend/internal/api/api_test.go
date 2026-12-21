@@ -1533,6 +1533,82 @@ func TestShareTargetBindsTheStashOwner(t *testing.T) {
 	}
 }
 
+func TestShareTargetStashExpiresOnAccess(t *testing.T) {
+	a := newTestApp(t)
+	c := a.newClient()
+	form := url.Values{"title": {"Alt"}}
+	resp := a.do(c, http.MethodPost, "/share", strings.NewReader(form.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share target = %d", resp.StatusCode)
+	}
+	id := strings.TrimPrefix(resp.Header.Get("Location"), "/share/resume/")
+	resp.Body.Close()
+	dir := filepath.Join(a.store.DataDir, "pending", id)
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "meta.json"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if resp := a.do(c, http.MethodGet, "/share/pending/"+id+"/meta", nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired stash meta = %d, want 404", resp.StatusCode)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expired stash must be removed from disk, stat = %v", err)
+	}
+}
+
+func TestShareTargetStashDeniedToAnotherAccount(t *testing.T) {
+	a := newTestApp(t)
+	owner := a.login("owner@example.test")
+	other := a.login("other@example.test")
+	form := url.Values{"title": {"Privat"}}
+	resp := a.do(owner.client, http.MethodPost, "/share", strings.NewReader(form.Encode()), owner, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share target = %d", resp.StatusCode)
+	}
+	id := strings.TrimPrefix(resp.Header.Get("Location"), "/share/resume/")
+	resp.Body.Close()
+	for _, tc := range []struct {
+		name string
+		user *testUser
+		want int
+	}{
+		{"owner", owner, http.StatusOK},
+		{"other account", other, http.StatusNotFound},
+		{"no session (capability)", nil, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := owner.client
+			if tc.user != nil {
+				client = tc.user.client
+			}
+			resp := a.do(client, http.MethodGet, "/share/pending/"+id+"/meta", nil, tc.user, "")
+			if resp.StatusCode != tc.want {
+				t.Fatalf("stash meta = %d, want %d", resp.StatusCode, tc.want)
+			}
+			resp.Body.Close()
+		})
+	}
+}
+
+// TestGrantToAmbiguousEmailIsRejected: email is not unique, so a grant by
+// address must never silently pick one of several accounts.
+func TestGrantToAmbiguousEmailIsRejected(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+	ideaID := a.createIdea(alice, "Teilen")["id"].(string)
+	if _, err := a.store.DB.Exec(
+		`INSERT INTO users (id, issuer, subject, email, display_name, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		"user_duplicate", "dup-issuer", "dup-subject", bob.email, "Bob zweit", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": bob.email})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("grant to ambiguous email = %d, want 409", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
 func TestShareTargetStashRoundTrip(t *testing.T) {
 	a := newTestApp(t)
 	c := a.newClient()

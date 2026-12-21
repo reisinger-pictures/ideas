@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/xml"
 	"strings"
 )
 
@@ -91,34 +92,112 @@ func tiffOrientation(t []byte) int {
 	return 0
 }
 
-// xmpLabel scans raw image bytes for an XMP xmp:Label value. It accepts both
-// the attribute form (xmp:Label="Rot") and the element form
-// (<xmp:Label>Rot</xmp:Label>) and never trusts lengths from the file.
-func xmpLabel(data []byte) string {
-	const maxScan = 4 << 20
-	if len(data) > maxScan {
-		data = data[:maxScan]
+// xmpLabels returns every value of an XMP Label property in the file. Metadata
+// may sit anywhere in the file (also after the image data), use any namespace
+// prefix and either the attribute or the element form, so every xmpmeta packet
+// is parsed with a forgiving XML decoder and the whole data is scanned instead
+// of a fixed prefix. A marker that is not recognised fails open: the caller
+// treats an unknown label as unmarked, therefore this errs on the side of
+// collecting too many labels, never too few.
+func xmpLabels(data []byte) []string {
+	var labels []string
+	seen := make(map[string]bool)
+	add := func(v string) {
+		v = cleanLabel([]byte(v))
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		labels = append(labels, v)
 	}
-	if !bytes.Contains(data, []byte("xmpmeta")) && !bytes.Contains(data, []byte("xmp:Label")) {
-		return ""
-	}
-	for _, key := range [][]byte{[]byte("xmp:Label=\""), []byte("xmp:Label='")} {
-		if i := bytes.Index(data, key); i >= 0 {
-			rest := data[i+len(key):]
-			quote := key[len(key)-1]
-			if end := bytes.IndexByte(rest, quote); end >= 0 {
-				return cleanLabel(rest[:end])
+	for rest := data; ; {
+		i := bytes.Index(rest, []byte("<x:xmpmeta"))
+		if i < 0 {
+			break
+		}
+		rest = rest[i:]
+		dec := xml.NewDecoder(bytes.NewReader(rest))
+		dec.Strict = false
+		inLabel := false
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				break
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				inLabel = t.Name.Local == "Label"
+				for _, a := range t.Attr {
+					if a.Name.Local == "Label" {
+						add(a.Value)
+					}
+				}
+			case xml.CharData:
+				if inLabel {
+					add(string(t))
+				}
+			case xml.EndElement:
+				if t.Name.Local == "Label" {
+					inLabel = false
+				}
 			}
 		}
-	}
-	open := []byte("<xmp:Label>")
-	if i := bytes.Index(data, open); i >= 0 {
-		rest := data[i+len(open):]
-		if end := bytes.Index(rest, []byte("</xmp:Label>")); end >= 0 {
-			return cleanLabel(rest[:end])
+		j := bytes.Index(rest, []byte("</x:xmpmeta>"))
+		if j < 0 {
+			break
 		}
+		rest = rest[j+len("</x:xmpmeta>"):]
 	}
-	return ""
+	// Packets without the x:xmpmeta wrapper (or split over several segments)
+	// still carry the property; this literal scan accepts any prefix and
+	// whitespace around the assignment.
+	literalLabels(data, add)
+	return labels
+}
+
+// literalLabels finds Label="…", Label='…' and <…:Label>…</…:Label> anywhere in
+// data and reports each value. It is a safety net, not a parser.
+func literalLabels(data []byte, add func(string)) {
+	const name = "Label"
+	for off := 0; ; {
+		i := bytes.Index(data[off:], []byte(name))
+		if i < 0 {
+			return
+		}
+		start := off + i
+		p := start + len(name)
+		// Skip the closing tag </…:Label>.
+		if start > 0 && data[start-1] == '/' {
+			off = p
+			continue
+		}
+		q := p
+		for q < len(data) && isXMLSpace(data[q]) {
+			q++
+		}
+		switch {
+		case q < len(data) && data[q] == '=':
+			q++
+			for q < len(data) && isXMLSpace(data[q]) {
+				q++
+			}
+			if q < len(data) && (data[q] == '"' || data[q] == '\'') {
+				quote := data[q]
+				if end := bytes.IndexByte(data[q+1:], quote); end >= 0 {
+					add(string(data[q+1 : q+1+end]))
+				}
+			}
+		case q < len(data) && data[q] == '>':
+			if end := bytes.Index(data[q+1:], []byte("</")); end >= 0 {
+				add(string(data[q+1 : q+1+end]))
+			}
+		}
+		off = p
+	}
+}
+
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 func cleanLabel(raw []byte) string {

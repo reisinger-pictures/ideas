@@ -3,6 +3,8 @@ package api_test
 import (
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -36,6 +38,35 @@ func (a *testApp) publishBoardID(u *testUser, boardID, password string) map[stri
 
 // TestPreviewMatchesPublishedPage shows the owner the exact guest page before
 // anything is persisted, and proves it equals the page after publishing.
+// TestDeletingABoardRemovesPublicationDerivatives pins the retention side of a
+// board delete: the database rows cascade, the rendered images must not stay.
+func TestDeletingABoardRemovesPublicationDerivatives(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Aufräumen")["id"].(string)
+	up := a.upload(alice, ideaID, "strand.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	boardID := a.newBoard(alice, ideaID)
+	a.putBoard(alice, boardID, []map[string]any{{
+		"title": "Kapitel", "kind": "gallery",
+		"blocks": []map[string]any{{"kind": "image", "asset_id": assetID}},
+	}})
+	pub := a.publishBoardID(alice, boardID, "")
+	pubID := pub["publication"].(map[string]any)["id"].(string)
+	dir := filepath.Join(a.store.DataDir, "media", "pub", pubID)
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("publication derivatives missing before delete: %v", err)
+	}
+	resp := a.jsonRequest(alice, http.MethodDelete, "/api/boards/"+boardID, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("publication derivatives left behind: %v", err)
+	}
+}
+
 func TestPreviewMatchesPublishedPage(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")
