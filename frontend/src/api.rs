@@ -52,6 +52,12 @@ impl ApiError {
                 "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
                 "not_yellow" => "Nur ein gelb markiertes Bild braucht eine Freigabe.".to_owned(),
                 "unknown_user" => "Zu dieser E-Mail-Adresse gibt es kein Konto.".to_owned(),
+                "invalid_accent" => {
+                    "Die Akzentfarbe muss ein Hexwert wie #AABBCC sein.".to_owned()
+                }
+                "no_organisation" => {
+                    "Diesem Konto ist keine Organisation zugeordnet.".to_owned()
+                }
                 "invalid_input" => "Die Eingabe ist ungültig. Bitte prüfe die Angaben.".to_owned(),
                 "not_found" => {
                     "Der Eintrag wurde nicht gefunden oder ist nicht mehr verfügbar.".to_owned()

@@ -61,10 +61,14 @@ type pageView struct {
 	Template string
 	// Brand, Tagline and Accent come from the organisation mark frozen in the
 	// snapshot; empty fields render nothing.
-	Brand    string
-	Tagline  string
-	Accent   string
-	Intro    string
+	Brand   string
+	Tagline string
+	// Accent stays available for non-text decoration. AccentCSS holds the
+	// contrast-checked text colours per colour scheme, so a light accent is
+	// never used as ink where it would be unreadable.
+	Accent    string
+	AccentCSS template.CSS
+	Intro     string
 	Outro    string
 	PDFURL   string
 	Sections []sectionView
@@ -148,6 +152,7 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 		view.Tagline = snap.Branding.Tagline
 		if accentPattern.MatchString(snap.Branding.Accent) {
 			view.Accent = snap.Branding.Accent
+			view.AccentCSS = accentCSS(snap.Branding.Accent)
 		}
 	}
 	images := 0

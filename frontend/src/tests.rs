@@ -20,7 +20,7 @@ use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
     AiPhase, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState, State,
 };
-use crate::views::{date_only, section_count_label, short_account, view};
+use crate::views::{accent_valid, date_only, section_count_label, short_account, view};
 
 const SIZE: (f32, f32) = (390.0, 760.0);
 
@@ -626,6 +626,120 @@ fn the_branding_card_saves_an_organisation_change() {
     rt.frame(0.0);
     press(&mut rt, "branding-save");
     assert!(rt.state.branding_busy);
+}
+
+#[test]
+fn branding_status_loads_before_it_reports_an_empty_organisation() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Before the GET resolves the card must not claim that no organisation
+    // exists.
+    let status = element(&rt, "branding-status");
+    assert_eq!(status.role, "status");
+    assert!(status.busy);
+    assert_eq!(
+        element(&rt, "branding-status-text").text.as_deref(),
+        Some("Branding wird geladen …")
+    );
+    assert!(rt.find("branding-name").is_none());
+
+    // An empty answer is a valid loaded state, and only then shows the note.
+    assert!(rt.state.apply_branding(1, Ok(OrganisationBranding::default())));
+    rt.invalidate();
+    rt.frame(0.0);
+    let status = element(&rt, "branding-status");
+    assert!(!status.busy);
+    assert_eq!(
+        element(&rt, "branding-status-text").text.as_deref(),
+        Some("Keine Organisation zugeordnet – Gastseiten und PDF bleiben neutral.")
+    );
+}
+
+#[test]
+fn the_branding_save_button_stays_focusable_while_it_saves() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    state.branding_tagline = TextEdit::new("Neu");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "branding-save");
+    assert!(rt.state.branding_busy);
+    rt.frame(0.0);
+
+    let save = element(&rt, "branding-save");
+    assert_eq!(save.role, "button");
+    assert!(save.focusable, "the save button must keep focus while busy");
+    assert!(save.busy);
+    assert!(save.disabled, "aria-disabled reports the pending state");
+
+    // A second press starts no new request while the first one runs.
+    let seq = rt.state.branding_seq;
+    press(&mut rt, "branding-save");
+    assert_eq!(rt.state.branding_seq, seq);
+    assert!(rt.state.branding_busy);
+}
+
+#[test]
+fn the_branding_card_title_is_a_heading() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let heading = element(&rt, "branding-heading");
+    assert_eq!(heading.role, "heading");
+    assert_eq!(heading.level, Some(2));
+}
+
+#[test]
+fn an_accent_is_hex_or_empty() {
+    assert!(accent_valid(""));
+    assert!(accent_valid("#AABBCC"));
+    assert!(accent_valid("#aabbcc"));
+    assert!(!accent_valid("#12345"));
+    assert!(!accent_valid("AABBCC"));
+    assert!(!accent_valid("#GGGGGG"));
+}
+
+#[test]
+fn a_branding_error_is_an_alert_tied_to_its_field() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    state.branding_accent = TextEdit::new("#12345");
+    state.branding_error = Some("Die Akzentfarbe muss ein Hexwert wie #AABBCC sein.".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(element(&rt, "branding-error").role, "alert");
+    assert!(element(&rt, "branding-accent").label.is_some());
+}
+
+#[test]
+fn branding_api_errors_read_german() {
+    let invalid_accent = ApiError::Client {
+        code: "invalid_accent".to_owned(),
+        message: "accent must be #RRGGBB".to_owned(),
+    };
+    assert!(invalid_accent.message().contains("Akzentfarbe"));
+    let no_organisation = ApiError::Client {
+        code: "no_organisation".to_owned(),
+        message: "this account has no organisation".to_owned(),
+    };
+    assert!(no_organisation.message().contains("Organisation"));
 }
 
 #[test]
@@ -1854,6 +1968,27 @@ fn board_publish_shows_links_and_revoke_hides_them() {
     assert!(rt.state.apply_revoked(1, Ok(())));
     assert!(rt.state.publication.is_none());
     assert!(rt.state.publication_revoked);
+}
+
+#[test]
+fn the_print_buttons_name_their_action() {
+    let mut state = board_state();
+    state.publication = Some(Published {
+        publication: Publication {
+            id: "pub_1".to_owned(),
+            board_id: "board_1".to_owned(),
+            ..Publication::default()
+        },
+        token: "tok".to_owned(),
+        url: "https://example.test/p/tok".to_owned(),
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // "A4"/"A5" alone would not say what the buttons do.
+    assert_eq!(element_label(&rt, "print-a4"), "Druck A4");
+    assert_eq!(element_label(&rt, "print-a5"), "Druck A5");
+    assert_eq!(element_label(&rt, "print-a5-quer"), "Druck A5 quer");
 }
 
 #[test]

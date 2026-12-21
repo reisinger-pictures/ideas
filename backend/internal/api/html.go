@@ -9,8 +9,8 @@ const sharedCSS = `
 html, body { margin: 0; padding: 0; }
 body { background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
 main { width: 100%; max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; }
-header h1 { font-size: clamp(1.5rem, 4vw, 2.2rem); margin: 0 0 4px; color: var(--accent, inherit); }
-header .brand { color: var(--accent, var(--muted)); margin: 0 0 6px; font-size: 0.9rem; font-weight: 600; letter-spacing: 0.03em; }
+header h1 { font-size: clamp(1.5rem, 4vw, 2.2rem); margin: 0 0 4px; color: var(--accent-heading, inherit); }
+header .brand { color: var(--accent-brand, var(--muted)); margin: 0 0 6px; font-size: 0.9rem; font-weight: 600; letter-spacing: 0.03em; }
 header .meta { color: var(--muted); margin: 0 0 28px; font-size: 0.9rem; }
 section { margin: 0 0 32px; }
 section h2 { font-size: 1.15rem; margin: 0 0 12px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
@@ -86,7 +86,7 @@ const publicPageHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>{{.Title}} – Ideen</title>
-<style>` + sharedCSS + `</style>
+<style>` + sharedCSS + `{{.AccentCSS}}</style>
 </head>
 <body class="template-{{.Template}}"{{if .Accent}} style="--accent: {{.Accent}}"{{end}}>
 <main>
