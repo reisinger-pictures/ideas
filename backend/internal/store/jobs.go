@@ -77,6 +77,46 @@ func (s *Store) jobByDedupe(ctx context.Context, ownerID, key string) (Job, erro
 		FROM jobs WHERE dedupe_key = ? AND owner_id = ?`, key, ownerID))
 }
 
+// OpenJobByDedupe returns the pending or running job for a dedupe key. A
+// caller uses it to answer a repeated request without starting new work.
+func (s *Store) OpenJobByDedupe(ctx context.Context, ownerID, key string) (Job, error) {
+	return scanJob(s.DB.QueryRowContext(ctx, `
+		SELECT id, owner_id, kind, payload, status, attempts, max_attempts, run_after,
+		       COALESCE(lease_until, ''), last_error, created_at, updated_at
+		FROM jobs WHERE dedupe_key = ? AND owner_id = ? AND status IN ('pending', 'running')`, key, ownerID))
+}
+
+// CountOpenJobs counts the pending or running jobs of one kind for an owner.
+func (s *Store) CountOpenJobs(ctx context.Context, ownerID, kind string) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM jobs
+		WHERE owner_id = ? AND kind = ? AND status IN ('pending', 'running')`, ownerID, kind).Scan(&n)
+	return n, err
+}
+
+// CountJobsSince counts the jobs of one kind an owner created since a point
+// in time and returns the oldest creation time among them (zero if none), so
+// the caller can answer with a useful retry hint.
+func (s *Store) CountJobsSince(ctx context.Context, ownerID, kind string, since time.Time) (int, time.Time, error) {
+	var n int
+	var oldest sql.NullString
+	if err := s.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*), MIN(created_at) FROM jobs
+		WHERE owner_id = ? AND kind = ? AND created_at >= ?`,
+		ownerID, kind, FormatTime(since)).Scan(&n, &oldest); err != nil {
+		return 0, time.Time{}, err
+	}
+	if !oldest.Valid {
+		return n, time.Time{}, nil
+	}
+	created, err := time.Parse(TimeFormat, oldest.String)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	return n, created, nil
+}
+
 func (s *Store) Job(ctx context.Context, ownerID, id string) (Job, error) {
 	return scanJob(s.DB.QueryRowContext(ctx, `
 		SELECT id, owner_id, kind, payload, status, attempts, max_attempts, run_after,

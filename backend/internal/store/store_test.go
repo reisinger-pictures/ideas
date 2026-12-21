@@ -481,6 +481,98 @@ func TestJobDedupeAndLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestJobCountsArePerOwnerAndKind(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	alice := testUser(t, st, "counts-alice@example.test")
+	bob := testUser(t, st, "counts-bob@example.test")
+
+	first, err := st.EnqueueJob(ctx, alice.ID, "ai-variant", "count-a1", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	second, err := st.EnqueueJob(ctx, alice.ID, "ai-variant", "count-a2", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, err := st.EnqueueJob(ctx, bob.ID, "ai-variant", "count-b1", map[string]string{}); err != nil {
+		t.Fatalf("enqueue bob: %v", err)
+	}
+	if _, err := st.EnqueueJob(ctx, alice.ID, "link-import", "count-a3", map[string]string{}); err != nil {
+		t.Fatalf("enqueue other kind: %v", err)
+	}
+
+	if n, err := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); err != nil || n != 2 {
+		t.Fatalf("alice open = %d err=%v, want 2", n, err)
+	}
+	if n, err := st.CountOpenJobs(ctx, bob.ID, "ai-variant"); err != nil || n != 1 {
+		t.Fatalf("bob open = %d err=%v, want 1", n, err)
+	}
+
+	// Running jobs stay open, finished ones leave.
+	if _, err := st.DB.Exec(`UPDATE jobs SET status = 'running' WHERE id = ?`, first.ID); err != nil {
+		t.Fatalf("run job: %v", err)
+	}
+	if n, _ := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); n != 2 {
+		t.Fatalf("a running job must count as open, got %d", n)
+	}
+	if err := st.CompleteJob(ctx, second.ID); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if n, _ := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); n != 1 {
+		t.Fatalf("after completion open = %d, want 1", n)
+	}
+
+	// The window counts every status by creation time and names the oldest.
+	since := time.Now().Add(-time.Hour)
+	n, oldest, err := st.CountJobsSince(ctx, alice.ID, "ai-variant", since)
+	if err != nil || n != 2 {
+		t.Fatalf("alice in window = %d err=%v, want 2", n, err)
+	}
+	if oldest.IsZero() || !oldest.After(since) {
+		t.Fatalf("oldest = %v, want inside the window", oldest)
+	}
+	if _, err := st.DB.Exec(`UPDATE jobs SET created_at = ? WHERE id = ?`,
+		FormatTime(time.Now().Add(-2*time.Hour)), first.ID); err != nil {
+		t.Fatalf("age job: %v", err)
+	}
+	n, _, err = st.CountJobsSince(ctx, alice.ID, "ai-variant", since)
+	if err != nil || n != 1 {
+		t.Fatalf("after ageing = %d err=%v, want 1", n, err)
+	}
+	// Bob's job never counts into Alice's window and vice versa.
+	if n, _, err := st.CountJobsSince(ctx, bob.ID, "ai-variant", since); err != nil || n != 1 {
+		t.Fatalf("bob in window = %d err=%v, want 1", n, err)
+	}
+}
+
+func TestOpenJobByDedupe(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "open-owner@example.test")
+	other := testUser(t, st, "open-other@example.test")
+
+	job, err := st.EnqueueJob(ctx, owner.ID, "ai-variant", "open-key", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	open, err := st.OpenJobByDedupe(ctx, owner.ID, "open-key")
+	if err != nil || open.ID != job.ID {
+		t.Fatalf("open by dedupe = %+v err=%v", open, err)
+	}
+	// A dedupe key is owner-scoped.
+	if _, err := st.OpenJobByDedupe(ctx, other.ID, "open-key"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign dedupe key = %v, want ErrNotFound", err)
+	}
+	// Only pending or running jobs are open.
+	if err := st.CompleteJob(ctx, job.ID); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if _, err := st.OpenJobByDedupe(ctx, owner.ID, "open-key"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("finished job = %v, want ErrNotFound", err)
+	}
+}
+
 func TestGrantRevokeRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	st := openTest(t)

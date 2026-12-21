@@ -103,6 +103,8 @@ Pflichtfelder werden beim Start geprüft.
 | `IDEAS_AI_BASE_URL` | – | nein | Basis-URL des OpenAI-kompatiblen Text-Adapters. KI ist nur aktiv, wenn auch `IDEAS_AI_MODEL` gesetzt ist. |
 | `IDEAS_AI_API_KEY` | – | nein | API-Schlüssel für den Text-Adapter. Geheim halten. |
 | `IDEAS_AI_MODEL` | – | nein | Modellname für Titel, Tags, Zusammenfassungen und Varianten. |
+| `IDEAS_AI_MAX_PENDING_PER_USER` | `3` | nein | Maximale Zahl gleichzeitig offener KI-Jobs pro Konto; darüber HTTP 429 mit `Retry-After`. `0` deaktiviert die Grenze. |
+| `IDEAS_AI_REQUESTS_PER_HOUR` | `30` | nein | Maximale Zahl gestarteter KI-Jobs pro Konto und Stunde; darüber HTTP 429 mit `Retry-After`. `0` deaktiviert die Grenze. |
 | `IDEAS_TRANSCRIBE_CMD` | – | nein | Kommandozeile der lokalen Transkription; `{input}` und `{output}` werden ersetzt. Ohne Eintrag ist Diktat deaktiviert. |
 | `IDEAS_WHISPER_MODEL` | `/data/models/ggml-base.bin` | nein | Pfad zum lokalen Whisper-Modell. Das Modell wird **nicht** mitgeliefert. |
 

@@ -1,13 +1,19 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/ai"
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
 
 func aiApp(t *testing.T) *testApp {
@@ -15,6 +21,23 @@ func aiApp(t *testing.T) *testApp {
 	return newTestAppWith(t, func(c *config.Config) {
 		c.AI = config.AI{BaseURL: "http://ai.example.test", Model: "test-model"}
 	})
+}
+
+// aiAppWithLimits configures the AI adapter with explicit per-account limits;
+// zero disables the respective limit.
+func aiAppWithLimits(t *testing.T, pending, perHour int) *testApp {
+	t.Helper()
+	return newTestAppWith(t, func(c *config.Config) {
+		c.AI = config.AI{
+			BaseURL: "http://ai.example.test", Model: "test-model",
+			MaxPendingPerUser: pending, RequestsPerHour: perHour,
+		}
+	})
+}
+
+func requestAIFor(t *testing.T, a *testApp, u *testUser, ideaID, kind string) *http.Response {
+	t.Helper()
+	return a.jsonRequest(u, http.MethodPost, "/api/ideas/"+ideaID+"/ai", map[string]string{"kind": kind})
 }
 
 func TestAIRequestNeedsConfiguration(t *testing.T) {
@@ -110,4 +133,143 @@ func TestAIRequestIsOwnerBoundAndRevisionBound(t *testing.T) {
 	if next["id"] == jobID {
 		t.Fatalf("a finished job was reused instead of starting a new AI call")
 	}
+}
+
+func TestAIQuotaPerAccountKeepsOtherAccountsServed(t *testing.T) {
+	a := aiAppWithLimits(t, 2, 0)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+	aliceIdea := a.createIdea(alice, "Alice")["id"].(string)
+	aliceSecond := a.createIdea(alice, "Alice zwei")["id"].(string)
+	bobIdea := a.createIdea(bob, "Bob")["id"].(string)
+
+	first := decode(t, requestAIFor(t, a, alice, aliceIdea, "variants"))["job"].(map[string]any)
+	second := decode(t, requestAIFor(t, a, alice, aliceSecond, "title"))["job"].(map[string]any)
+	if second["id"] == first["id"] {
+		t.Fatalf("two kinds created one job")
+	}
+
+	// A repeat of queued work is idempotent and needs no free slot.
+	repeat := decode(t, requestAIFor(t, a, alice, aliceIdea, "variants"))["job"].(map[string]any)
+	if repeat["id"] != first["id"] {
+		t.Fatalf("repeat at the quota created a new job: %v != %v", repeat["id"], first["id"])
+	}
+
+	resp := requestAIFor(t, a, alice, aliceIdea, "summary")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("third open job = %d, want 429", resp.StatusCode)
+	}
+	retry, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil || retry < 1 {
+		t.Fatalf("429 Retry-After = %q", resp.Header.Get("Retry-After"))
+	}
+	if out := decode(t, resp); out["error"] != "ai_quota_exceeded" {
+		t.Fatalf("quota error code = %v", out["error"])
+	}
+
+	// Alice's quota never leaks to Bob.
+	if resp := requestAIFor(t, a, bob, bobIdea, "variants"); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("bob after alice hit her quota = %d, want 202", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Finishing a job frees the slot. The old dedupe key then leads to the
+	// :again_ path, which passes the same quota.
+	if err := a.store.CompleteJob(context.Background(), first["id"].(string)); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	again := decode(t, requestAIFor(t, a, alice, aliceIdea, "variants"))["job"].(map[string]any)
+	if again["id"] == first["id"] {
+		t.Fatalf("a finished job was reused")
+	}
+	if resp := requestAIFor(t, a, alice, aliceIdea, "summary"); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("after the again job = %d, want 429", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+}
+
+func TestAIHourlyQuotaResetsWithTheWindow(t *testing.T) {
+	a := aiAppWithLimits(t, 0, 2)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Fenster")["id"].(string)
+
+	for _, kind := range []string{"variants", "title"} {
+		if resp := requestAIFor(t, a, alice, ideaID, kind); resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s = %d, want 202", kind, resp.StatusCode)
+		} else {
+			resp.Body.Close()
+		}
+	}
+	resp := requestAIFor(t, a, alice, ideaID, "summary")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("third request in the hour = %d, want 429", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("429 answer misses Retry-After")
+	}
+	resp.Body.Close()
+
+	// Age the requests beyond the window: the account is served again. The
+	// open-job limit is off here, so no slot bookkeeping is involved.
+	if _, err := a.store.DB.Exec(`UPDATE jobs SET created_at = ? WHERE owner_id = ?`,
+		store.FormatTime(time.Now().Add(-2*time.Hour)), alice.id); err != nil {
+		t.Fatalf("age jobs: %v", err)
+	}
+	if resp := requestAIFor(t, a, alice, ideaID, "summary"); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("after the window = %d, want 202", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+}
+
+func TestAIAcceptedRequestWritesOneAuditEntry(t *testing.T) {
+	var logged bytes.Buffer
+	a := newTestAppLogged(t, func(c *config.Config) {
+		c.AI = config.AI{BaseURL: "http://ai.example.test", Model: "test-model", MaxPendingPerUser: 1}
+	}, slog.New(slog.NewJSONHandler(&logged, nil)))
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Audit-Titel")["id"].(string)
+
+	job := decode(t, requestAIFor(t, a, alice, ideaID, "variants"))["job"].(map[string]any)
+	if resp := requestAIFor(t, a, alice, ideaID, "title"); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second open job = %d, want 429", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	entries := auditEntries(t, logged.String())
+	if len(entries) != 1 {
+		t.Fatalf("audit entries = %d, want exactly one per accepted request: %v", len(entries), entries)
+	}
+	entry := entries[0]
+	if entry["owner_id"] != alice.id || entry["job_id"] != job["id"] || entry["kind"] != "variants" {
+		t.Fatalf("audit entry = %v", entry)
+	}
+	// The log carries identifiers only, never the idea text.
+	for _, secret := range []string{"Audit-Titel", "Geheimer Text"} {
+		if strings.Contains(logged.String(), secret) {
+			t.Fatalf("log leaks idea text %q: %s", secret, logged.String())
+		}
+	}
+}
+
+// auditEntries filters the JSON log for accepted AI requests.
+func auditEntries(t *testing.T, raw string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		if entry["msg"] == "ai job accepted" {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
