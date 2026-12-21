@@ -44,7 +44,7 @@ Entwicklungs-Host, Image `ideas:local` aus `main` (`f31fa4f`).
 | Rot | nur Vorschau | nein | nein | nein | E2E `05-privacy`, `TestPublishRaceRedMark` |
 | Kommentare, Tags, Grants, Person-Links | ja | nein | nein | 404 | `TestCrossAccountDenial` |
 | Board/öffentliche Seite/PDF | ja | nein | mit Token | 404 | `TestCrossAccountDenial`, `publication_test.go` |
-| KI-Aufruf | ja, nur zulässige Assets | nein | nein | nein | `backend/internal/ai` Tests |
+| KI-Aufruf | ja, nur Text (Titel, Notiz, Tags) | nein | nein | nein | `backend/internal/ai` Tests, `TestAIRequestIsOwnerBoundAndRevisionBound` |
 | Logs | keine Dateinamen, kein GPS | | | | `media` Tests, `TestCrossAccountDenial` ohne Leck |
 
 Der Leser-Blick enthält bewusst weder `original_name`, `sha256`,
