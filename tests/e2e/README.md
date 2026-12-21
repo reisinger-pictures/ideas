@@ -109,9 +109,9 @@ around by changing the app:
   or retrying a failed import. Additionally the SSRF guard only dials public
   addresses, so a local fixture page cannot be imported by the compose test
   profile. Left out.
-- **AI variants**: the backend has only the background `ai-variant` handler --
-  no request route and no mirrored variants or not-configured state. Left out;
-  no real provider is called.
+- **AI variants**: the request route `POST /api/ideas/{id}/ai` exists, but
+  there is no E2E test for it: no mirrored variants or not-configured state,
+  and no real provider is called. Left out.
 - **Dictation**: recording needs a real microphone. The target is chosen
   implicitly (`dictation_note_target`: first image, else the first non-audio
   asset) and there are no target chips to switch between idea and asset. `10`

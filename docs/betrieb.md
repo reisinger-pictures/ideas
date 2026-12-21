@@ -241,7 +241,7 @@ Job und soll Anfragen kurz halten.
 - Gelbe Bilder nur als anonymisierte Vorschau weitergeben, und erst nachdem der Eigentümer diese
   Vorschau ausdrücklich freigegeben hat (ohne Freigabe gelten sie wie gesperrt).
 - Gastseiten zeigen ausschließlich den veröffentlichten Stand; keine Fremdtracker.
-- Ein konfigurierter KI-Adapter ist ein externer Dienst: Texte und zulässige Bilder werden dorthin übertragen. Betreiberin oder Betreiber entscheidet über die Nutzung; Rot-markierte Assets sind ausgeschlossen.
+- Ein konfigurierter KI-Adapter ist ein externer Dienst. Übertragen werden ausschließlich Text: Titel (maximal 300 Zeichen), Notiztext (maximal 4000 Zeichen) und Tags der Idee. Bilder, Dateien, Kommentare und Quellen gehen nicht an den Adapter. Betreiberin oder Betreiber entscheidet über die Nutzung.
 - Backups und Logs wie private Daten behandeln.
 
 ## Fehlerbehebung
