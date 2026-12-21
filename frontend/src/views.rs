@@ -1396,7 +1396,9 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     // access-checked preview endpoint. Only this head opens the idea; the
     // footer keeps its own controls.
     let head_id = id.clone();
-    let mut head = row()
+    // The head is a column so a cover can sit above the text: the photo is the
+    // main actor of a card, the title and meta follow it.
+    let mut head = col()
         .key(format!("idea-{id}"))
         .role("button")
         .label(if selecting {
@@ -1416,7 +1418,6 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
         .focusable(true)
         .w_full()
         .gap(10.0)
-        .center_y()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if s.selecting {
                 s.toggle_idea_selected(&head_id);
@@ -1428,19 +1429,21 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     if !idea.cover_asset_id.is_empty()
         && let Some(cache) = state.images.as_ref()
     {
+        // Only the width is set: the height follows the photo's aspect ratio.
         let preview = cache.url(
             &format!("/api/assets/{}/preview", idea.cover_asset_id),
-            56.0,
+            900.0,
             scale,
         );
-        head = head.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+        head = head.child(el().w_full().radius(10.0).pixels(preview.pixels()));
     }
-    head = head.child(content);
+    let mut text_row = row().w_full().gap(10.0).center_y().child(content);
     if !selecting {
         // The card opens the detail view; the chevron makes that affordance
         // visible.
-        head = head.child(text("›").font(type_::TITLE).color(t.text_secondary));
+        text_row = text_row.child(text("›").font(type_::TITLE).color(t.text_secondary));
     }
+    head = head.child(text_row);
 
     let mut card = col()
         .key(format!("idea-card-{id}"))
