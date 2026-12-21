@@ -220,6 +220,7 @@ Container lauscht der Server immer auf `:8080`.
 | `IDEAS_AI_REQUESTS_PER_HOUR` | App | maximal gestartete KI-Jobs pro Konto und Stunde (Standard 30); darüber HTTP 429 mit `Retry-After` |
 | `IDEAS_JOB_SLOTS` | App | parallel laufende Hintergrund-Jobs (Standard 3, erlaubt 1–16) |
 | `IDEAS_JOB_PER_OWNER` | App | gleichzeitige Jobs eines Kontos (Standard 1, erlaubt 1–`IDEAS_JOB_SLOTS`); hält ein Konto davon ab, alle Slots zu belegen |
+| `IDEAS_JOB_RETENTION` | App | Aufbewahrung erledigter und fehlgeschlagener Jobs (Standard `168h`); der Worker löscht ältere Zeilen, offene Jobs bleiben immer erhalten. `0` hebt die Aufbewahrung auf |
 | Body-Limit des Proxys | Caddy | mindestens Upload-Limit plus Multipart-Overhead |
 | Lese-/Schreib-Timeouts | Caddy | großzügig für große Bilder und PDF; lange Arbeit läuft als Job |
 
@@ -240,6 +241,8 @@ Job und soll Anfragen kurz halten.
 - Kein Metrik- oder Tracing-Endpunkt in v0.1.0. Zu beobachten sind: Container-Status, freier
   Plattenplatz (Medien wachsen), Größe der SQLite-Datei, Job-Fehler in der Datenbank
   (`SELECT status, COUNT(*) FROM jobs GROUP BY status;`).
+- Erledigte und fehlgeschlagene Jobs löscht der Worker nach `IDEAS_JOB_RETENTION`
+  (Standard 7 Tage); wartende und laufende Jobs bleiben immer erhalten.
 
 ## Datenschutz im Betrieb
 

@@ -120,7 +120,7 @@ func (s *Server) createIdea(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := s.store.EnqueueJob(r.Context(), user.ID, "link-import",
 			"link-import:"+sourceID, linkimport.JobPayload{IdeaID: idea.ID, URL: sourceURL}); err != nil {
-			s.internal(w, r, err)
+			s.failStore(w, r, err)
 			return
 		}
 	}

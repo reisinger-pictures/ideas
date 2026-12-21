@@ -122,9 +122,9 @@ func (s *Server) transcribeAsset(w http.ResponseWriter, r *http.Request) {
 		// fresh one; the handler still stores each transcript only once.
 		key += ":" + store.NewID("try_")
 	}
-	job, err := s.store.EnqueueJob(r.Context(), user.ID, "transcribe", key, transcribe.JobPayload{AssetID: assetID})
+	job, err := s.store.EnqueueJob(r.Context(), user.ID, "transcribe", key, transcribe.JobPayload{AssetID: assetID, IdeaID: ideaID})
 	if err != nil {
-		s.internal(w, r, err)
+		s.failStore(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})

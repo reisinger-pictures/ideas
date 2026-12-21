@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateRequiresRealPublicOriginOutsideTestMode(t *testing.T) {
@@ -210,6 +211,7 @@ func TestValidateRejectsOutOfRangeJobConfig(t *testing.T) {
 		{"too many slots", Jobs{Slots: 17, PerOwner: 1}},
 		{"zero per owner", Jobs{Slots: 3, PerOwner: 0}},
 		{"more per owner than slots", Jobs{Slots: 2, PerOwner: 3}},
+		{"negative retention", Jobs{Slots: 3, PerOwner: 1, Retention: -time.Hour}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

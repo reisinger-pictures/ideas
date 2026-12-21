@@ -84,7 +84,7 @@ func (s *Server) startLinkImport(w http.ResponseWriter, r *http.Request) {
 	job, err := s.store.RequeueJob(r.Context(), user.ID, "link-import",
 		"link-import:"+sourceID, linkimport.JobPayload{IdeaID: ideaID, URL: sourceURL})
 	if err != nil {
-		s.internal(w, r, err)
+		s.failStore(w, r, err)
 		return
 	}
 	// A still running fetch keeps its own status.

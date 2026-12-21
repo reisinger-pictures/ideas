@@ -554,3 +554,44 @@ func TestRunClaimsAndCompletesJob(t *testing.T) {
 	}
 	t.Fatal("job was not marked done")
 }
+
+// The worker sweeps finished jobs older than its retention and never touches
+// an open job that still holds a lease.
+func TestWorkerDeletesFinishedJobsAfterRetention(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	u := workerUser(t, st, "retention-worker@example.test")
+	finished, err := st.EnqueueJob(ctx, u.ID, "work", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue finished: %v", err)
+	}
+	if _, err := st.DB.Exec(`UPDATE jobs SET status = 'done', updated_at = ? WHERE id = ?`,
+		store.FormatTime(time.Now().Add(-time.Hour)), finished.ID); err != nil {
+		t.Fatalf("seed finished job: %v", err)
+	}
+	open, err := st.EnqueueJob(ctx, u.ID, "work", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue open: %v", err)
+	}
+	if _, err := st.DB.Exec(`UPDATE jobs SET status = 'running', lease_until = ? WHERE id = ?`,
+		store.FormatTime(time.Now().Add(time.Hour)), open.ID); err != nil {
+		t.Fatalf("seed open job: %v", err)
+	}
+
+	runWorker(t, &Worker{Store: st, Poll: 5 * time.Millisecond, Retention: 100 * time.Millisecond})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE id = ?`, finished.ID).Scan(&n); err != nil {
+			t.Fatalf("count finished job: %v", err)
+		}
+		if n == 0 {
+			if _, err := st.Job(ctx, u.ID, open.ID); err != nil {
+				t.Fatalf("open job was deleted by the retention: %v", err)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("finished job was not deleted by the retention")
+}

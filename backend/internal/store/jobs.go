@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/reisinger-pictures/ideas/backend/internal/redact"
 )
 
@@ -25,22 +27,71 @@ type Job struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+// jobIdeaID is the idea a payload belongs to. Jobs without an idea (a
+// transcription keyed by asset, or an internal kind) leave the column NULL.
+func jobIdeaID(raw []byte) string {
+	var p struct {
+		IdeaID string `json:"idea_id"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return ""
+	}
+	return p.IdeaID
+}
+
+// checkJobIdea keeps a job from being bound to an idea the owner cannot see.
+// The foreign key alone only proves that the idea exists, not that it belongs
+// to the job's owner.
+func (s *Store) checkJobIdea(ctx context.Context, ownerID, ideaID string) error {
+	if ideaID == "" {
+		return nil
+	}
+	var n int
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ideas WHERE id = ? AND owner_id = ?`, ideaID, ownerID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("job idea %s: %w", ideaID, ErrNotFound)
+	}
+	return nil
+}
+
+// jobIdeaError turns a foreign key failure of the idea binding into a clean
+// not-found: the idea was deleted between the ownership check and the insert.
+func jobIdeaError(err error, ideaID string) error {
+	if ideaID == "" {
+		return err
+	}
+	var se sqlite3.Error
+	if errors.As(err, &se) && se.ExtendedCode == sqlite3.ErrConstraintForeignKey {
+		return fmt.Errorf("job idea %s: %w: %w", ideaID, ErrNotFound, err)
+	}
+	return err
+}
+
 // EnqueueJob is idempotent per owner when dedupeKey is set: a retried request
 // returns the existing job of that owner instead of creating a second one.
+// A payload with an idea_id binds the job to that idea: the row is deleted
+// with the idea and can never point at one that does not exist.
 func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string, payload any) (Job, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return Job{}, err
 	}
+	ideaID := jobIdeaID(raw)
+	if err := s.checkJobIdea(ctx, ownerID, ideaID); err != nil {
+		return Job{}, err
+	}
 	now := Now()
 	id := NewID("job_")
 	_, err = s.DB.ExecContext(ctx, `
-		INSERT INTO jobs (id, owner_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
+		INSERT INTO jobs (id, owner_id, idea_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
+		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
 		ON CONFLICT (owner_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
-		id, ownerID, kind, dedupeKey, string(raw), now, now, now)
+		id, ownerID, ideaID, kind, dedupeKey, string(raw), now, now, now)
 	if err != nil {
-		return Job{}, err
+		return Job{}, jobIdeaError(err, ideaID)
 	}
 	if dedupeKey != "" {
 		return s.jobByDedupe(ctx, ownerID, dedupeKey)
@@ -57,18 +108,22 @@ func (s *Store) RequeueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 	if err != nil {
 		return Job{}, err
 	}
+	ideaID := jobIdeaID(raw)
+	if err := s.checkJobIdea(ctx, ownerID, ideaID); err != nil {
+		return Job{}, err
+	}
 	now := Now()
 	_, err = s.DB.ExecContext(ctx, `
-		INSERT INTO jobs (id, owner_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
+		INSERT INTO jobs (id, owner_id, idea_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
+		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
 		ON CONFLICT (owner_id, dedupe_key) WHERE dedupe_key <> '' DO UPDATE SET
 			status = 'pending', attempts = 0, run_after = excluded.run_after,
 			lease_until = NULL, last_error = '', payload = excluded.payload,
-			updated_at = excluded.updated_at
+			idea_id = excluded.idea_id, updated_at = excluded.updated_at
 		WHERE jobs.status IN ('done', 'failed')`,
-		NewID("job_"), ownerID, kind, dedupeKey, string(raw), now, now, now)
+		NewID("job_"), ownerID, ideaID, kind, dedupeKey, string(raw), now, now, now)
 	if err != nil {
-		return Job{}, err
+		return Job{}, jobIdeaError(err, ideaID)
 	}
 	return s.jobByDedupe(ctx, ownerID, dedupeKey)
 }
@@ -118,6 +173,18 @@ func (s *Store) CountJobsSince(ctx context.Context, ownerID, kind string, since 
 		return 0, time.Time{}, err
 	}
 	return n, created, nil
+}
+
+// DeleteFinishedJobs removes done and failed jobs that were last updated
+// before the cutoff. Pending and running jobs are never touched: an open
+// attempt keeps its row and its lease.
+func (s *Store) DeleteFinishedJobs(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.DB.ExecContext(ctx, `
+		DELETE FROM jobs WHERE status IN ('done', 'failed') AND updated_at < ?`, FormatTime(before))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) Job(ctx context.Context, ownerID, id string) (Job, error) {
@@ -243,7 +310,13 @@ func (s *Store) fencedJob(ctx context.Context, query string, args ...any) error 
 // overwrite the state of a newer one.
 func (s *Store) FailJob(ctx context.Context, id string, attempts int, message string) error {
 	var max int
-	if err := s.DB.QueryRowContext(ctx, `SELECT max_attempts FROM jobs WHERE id = ?`, id).Scan(&max); err != nil {
+	err := s.DB.QueryRowContext(ctx, `SELECT max_attempts FROM jobs WHERE id = ?`, id).Scan(&max)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The job was deleted with its idea while the attempt ran: the
+		// attempt is stale, not an infrastructure error.
+		return ErrLeaseLost
+	}
+	if err != nil {
 		return err
 	}
 	message = redact.String(message)

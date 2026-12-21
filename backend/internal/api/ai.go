@@ -77,7 +77,7 @@ func (s *Server) requestAI(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.store.EnqueueJob(r.Context(), user.ID, aiJobKind, key, payload)
 	if err != nil {
-		s.internal(w, r, err)
+		s.failStore(w, r, err)
 		return
 	}
 	// A finished or failed job keeps its dedupe key; a new request must run
@@ -86,7 +86,7 @@ func (s *Server) requestAI(w http.ResponseWriter, r *http.Request) {
 	if job.Status == "done" || job.Status == "failed" {
 		job, err = s.store.EnqueueJob(r.Context(), user.ID, aiJobKind, key+":"+store.NewID("again_"), payload)
 		if err != nil {
-			s.internal(w, r, err)
+			s.failStore(w, r, err)
 			return
 		}
 	}
