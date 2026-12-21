@@ -1634,7 +1634,8 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                     .child(assets_section(state, detail, cx, t, dark))
                     .child(ai_results_section(detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
-                    .child(sources_section(detail, t, dark)),
+                    .child(sources_section(detail, t, dark))
+                    .child(takeaways_section(detail, t)),
             );
         }
     }
@@ -3057,6 +3058,65 @@ fn comment_editor(
                 .on_press(move |s: &mut State| s.save_comment(&id)),
             ),
     )
+}
+
+/// What the owner noted about the idea's pictures: keep, change, avoid.
+/// Stored per asset comment, shown here as one quiet page section.
+fn takeaways_section(detail: &crate::models::IdeaDetail, t: Theme) -> El {
+    if detail.comments.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col().key("takeaways").w_full().gap(6.0).py(6.0).child(
+        text("Was nehme ich daraus mit?")
+            .font(type_::TITLE)
+            .color(t.text),
+    );
+    // Comments arrive as a map: sort the asset ids so the page order is
+    // stable between renders.
+    let mut ids: Vec<&String> = detail.comments.keys().collect();
+    ids.sort();
+    for id in ids {
+        let comment = &detail.comments[id];
+        let mut card = col()
+            .key(format!("takeaway-{id}"))
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(10.0)
+            .fill(t.card);
+        if !comment.raw.trim().is_empty() {
+            card = card.child(
+                text(comment.raw.clone())
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap(),
+            );
+        }
+        let mut columns = row().w_full().gap(10.0).flex_wrap();
+        for (label, value) in [
+            ("Übernehmen", &comment.take),
+            ("Ändern", &comment.change),
+            ("Vermeiden", &comment.avoid),
+        ] {
+            if value.trim().is_empty() {
+                continue;
+            }
+            columns = columns.child(
+                col()
+                    .min_w(140.0)
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(
+                        text(label.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(text(value.clone()).font(type_::LABEL).color(t.text).wrap()),
+            );
+        }
+        section = section.child(card.child(columns));
+    }
+    section
 }
 
 fn ai_results_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {

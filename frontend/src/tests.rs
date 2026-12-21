@@ -816,6 +816,14 @@ fn ai_tag_suggestions_can_be_taken_over() {
 }
 
 #[test]
+fn takeaways_show_the_asset_comments() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("takeaways").is_some());
+    assert!(rt.find("takeaway-asset_1").is_some());
+}
+
+#[test]
 fn archiving_saves_the_flag_and_the_archived_filter_lists_it() {
     let mut rt = runtime(detail_state());
     rt.frame(0.0);
