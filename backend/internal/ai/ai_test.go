@@ -150,7 +150,7 @@ func TestHandlerUnconfiguredFailsClearly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idea: %v", err)
 	}
-	rev, err := st.IdeaRevision(ctx, idea.ID)
+	rev, err := st.IdeaRevision(ctx, u.ID, idea.ID)
 	if err != nil {
 		t.Fatalf("revision: %v", err)
 	}

@@ -53,9 +53,9 @@ func (s *Server) requestAI(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
-	revision, err := s.store.IdeaRevision(r.Context(), ideaID)
+	revision, err := s.store.IdeaRevision(r.Context(), user.ID, ideaID)
 	if err != nil {
-		s.internal(w, r, err)
+		s.failStore(w, r, err)
 		return
 	}
 	payload := ai.JobPayload{IdeaID: ideaID, Revision: revision, Kind: req.Kind}

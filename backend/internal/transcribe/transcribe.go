@@ -187,11 +187,11 @@ func Handler(t *Transcriber, st *store.Store) jobs.Handler {
 		if err != nil {
 			return err
 		}
-		rev, err := st.IdeaRevision(ctx, a.IdeaID)
+		rev, err := st.IdeaRevision(ctx, j.OwnerID, a.IdeaID)
 		if err != nil {
 			return err
 		}
-		if err := st.SaveAIResultOnce(ctx, a.IdeaID, rev, "transcript", text); err != nil {
+		if err := st.SaveAIResultOnce(ctx, j.OwnerID, a.IdeaID, rev, "transcript", text); err != nil {
 			return err
 		}
 		return st.ReindexIdea(ctx, a.IdeaID)

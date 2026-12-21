@@ -322,7 +322,7 @@ func Handler(c *Client, st *store.Store) jobs.Handler {
 		if err != nil {
 			return fmt.Errorf("ai-variant idea: %w", err)
 		}
-		current, err := st.IdeaRevision(ctx, p.IdeaID)
+		current, err := st.IdeaRevision(ctx, j.OwnerID, p.IdeaID)
 		if err != nil {
 			return err
 		}
@@ -342,6 +342,6 @@ func Handler(c *Client, st *store.Store) jobs.Handler {
 		if err != nil {
 			return err
 		}
-		return st.SaveAIResultOnce(ctx, p.IdeaID, current, kind, string(content))
+		return st.SaveAIResultOnce(ctx, j.OwnerID, p.IdeaID, current, kind, string(content))
 	}
 }
