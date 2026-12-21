@@ -159,6 +159,15 @@ Der Negativfall wurde temporär nachgewiesen: eine Datei mit einem `TODO`-Marker
 `ratchet check` mit `FAIL todo-markers 1 > 0` und Exit 1 scheitern; nach Entfernen war der Lauf
 wieder grün (9/9 Gates). Pauschale Ausnahmen gibt es nicht.
 
+**E14 · Portal-Verknüpfungen sind privat, Übergaben werden erneut geprüft.**
+Shootings, als fertig markierte Bilder und Übergaben hängen am Eigentümer; Leser einer
+geteilten Idee erhalten sie nie. Eine Übergabe an Auswahl, Website oder Instagram-Planer wird
+beim Vorbereiten und beim Ausführen erneut auf Eigentum, Rot und nicht freigegebenes Gelb
+geprüft; ein nachträglich gesperrtes oder gelöschtes Bild lehnt sie ab. Es gibt keinen
+automatischen Upload: das Ziel erhält nur das geprüfte Paket. *Status: im Baum
+(`backend/internal/portal`, `store/portal.go`); die Zielsysteme sind in dieser Fassung nicht
+angebunden.*
+
 ## Datenmodell
 
 Alle IDs sind zufällige, präfixierte Text-IDs; Zeitstempel sind RFC-3339-Strings in UTC. Private
@@ -183,6 +192,9 @@ Tabellen hängen über `owner_id` an `users`.
 | `share_links` | Links; gespeichert wird nur der Token-Hash | über `publication_id` |
 | `share_recipients` | persönliche Einladungen; gespeichert wird nur der Token-Hash und die Bezeichnung des Gasts | `publication_id` |
 | `selections` | Favoriten und Notizen je eingeladenem Empfänger | `recipient_id` (gehört zu genau einer Veröffentlichung) |
+| `shootings`, `idea_shootings` | privater Shooting-Kontext einer Idee; die Verknüpfung gewährt niemandem Zugriff | `owner_id` |
+| `idea_finished_assets` | als fertig markierte Bilder einer Idee | über `idea_id`, `asset_id` |
+| `handoffs`, `handoff_assets` | geprüfte Übergabe an Auswahl/Website/Instagram mit Audit-Spur; die Materialzeile behält die Asset-ID ohne Fremdschlüssel | `owner_id` |
 | `jobs` | persistente Hintergrundarbeit mit Lease, Versuchen, Fehler | `owner_id` |
 | `ai_results` | KI-Ausgabe, gebunden an Ideen-Revision und Art | über `idea_id` |
 | `sessions` | serverseitige Sitzungen mit CSRF-Token und Ablauf | `user_id` |
@@ -199,6 +211,9 @@ nichts auf der Platte hinterlässt) und ergänzt Status und Fehlerhinweis an `so
 `0013_invitations.sql` ersetzt die nie beschriebene `selections`-Tabelle durch eine Fassung je
 eingeladenem Empfänger und legt `share_recipients` an: zwei Gäste desselben Stands überschreiben
 einander nie.
+`0016_portal_handoffs.sql` legt Shootings, fertige Bilder und Übergaben an; `handoff_assets`
+behält die Asset-ID bewusst ohne Fremdschlüssel, damit ein gelöschtes Bild die Übergabe weiter
+blockiert statt sie zu verstecken.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -221,6 +236,7 @@ registrierten Pfade:
 | Interne Freigabe | Rechte vergeben/ändern, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`); Zusammenarbeits-Kommentare (`/api/ideas/{id}/comments`) | Eigentümer vergibt; Leser liest; Kommentieren/Bearbeiten nur mit passender Fähigkeit |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | Persönliche Einladung | Einladungen anlegen (`/api/publications/{id}/invitations`), Rückmeldungen lesen (`/api/publications/{id}/feedback`) | Eigentümer; Gast über seinen Einladungs-Token |
+| Portal | Shootings anlegen/verknüpfen, fertige Bilder markieren, Übergabe vorbereiten und ausführen (`/api/ideas/{id}/handoffs`, `/api/handoffs/{id}/deliver`) | Eigentümer; Leser sehen nichts davon |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
 | Persönliche Gastseite | Stand mit eigener Auswahl (`/i/{token}`), Bildvarianten, Favoriten/Notizen speichern | Einladungs-Token (optional Passwort) |
@@ -233,8 +249,8 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0013_invitations.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
-  Sessions, Benutzer, Linkkandidaten und Extras.
+  (`0001_init.sql` bis `0018_visual_index.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  Sessions, Benutzer, Linkkandidaten, Portal-Übergaben und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.
 - `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
@@ -242,12 +258,13 @@ Vorhanden:
 - `backend/internal/api` – HTTP-Router (`cmd/server`), eigentümergebundene Endpunkte für Ideen,
   Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/` und `/i/`, PDF und
   Share-Target-Fallback.
-- `backend/internal/publication`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` – unveränderliche
-  Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer
-  Linkimport und der Lease-basierte Job-Runner.
-- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen und
-  Linkimport-Auswahl, Moodboards, Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und
-  Anbindung an die API.
+- `backend/internal/publication`, `portal`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` –
+  unveränderliche Veröffentlichungen, die erneut geprüfte Übergabe an Folgeprozesse,
+  PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer Linkimport und der
+  Lease-basierte Job-Runner.
+- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen,
+  Linkimport-Auswahl und Portal-Übergabe, Moodboards, Freigeben/Widerrufen, PDF) mit nativen
+  Headless-Tests und Anbindung an die API.
 - `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger

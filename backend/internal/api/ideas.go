@@ -140,6 +140,11 @@ type ideaDetail struct {
 	AIResults    []map[string]any    `json:"ai_results,omitempty"`
 	Grants       []map[string]string `json:"grants,omitempty"`
 	PersonLinks  []store.PersonLink  `json:"person_links,omitempty"`
+	// The portal context is owner-only. A reader never receives these
+	// fields, and the shooting links grant nobody access.
+	Shootings        []store.Shooting `json:"shootings,omitempty"`
+	FinishedAssetIDs []string         `json:"finished_asset_ids,omitempty"`
+	Handoffs         []store.Handoff  `json:"handoffs,omitempty"`
 }
 
 // setCover names the first shareable image of the idea, so the detail page
@@ -250,6 +255,18 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if detail.PersonLinks, err = s.store.PersonLinks(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if detail.Shootings, err = s.store.IdeaShootings(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if detail.FinishedAssetIDs, err = s.store.FinishedAssetIDs(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	if detail.Handoffs, err = s.store.IdeaHandoffs(r.Context(), user.ID, id); err != nil {
 		s.internal(w, r, err)
 		return
 	}

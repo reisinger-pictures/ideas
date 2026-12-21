@@ -12,9 +12,9 @@ use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection,
-    INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, Invitation, InvitationFeedback, Invited,
-    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published,
-    Route, Section, Session, Source, User, split_tags,
+    Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, Invitation, InvitationFeedback,
+    Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication,
+    Published, Route, Section, Session, Shooting, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -630,6 +630,9 @@ fn detail_state() -> State {
         idea_comments: Vec::new(),
         ai_results: Vec::new(),
         grants: Vec::new(),
+        shootings: Vec::new(),
+        finished_asset_ids: Vec::new(),
+        handoffs: Vec::new(),
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
@@ -1763,6 +1766,137 @@ fn a_missing_idea_reports_a_german_grant_error() {
         state.grant_error.as_deref(),
         Some("Die Idee wurde nicht gefunden.")
     );
+}
+
+#[test]
+fn portal_links_and_handoffs_update_the_detail() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("portal").is_some());
+    assert!(rt.find("shooting-title").is_some());
+    assert!(rt.find("handoff-website").is_some());
+
+    // An empty title is refused without a request.
+    let seq = rt.state.portal_seq;
+    rt.state.add_shooting();
+    assert!(rt.state.portal_error.is_some());
+    assert_eq!(rt.state.portal_seq, seq);
+    assert!(rt.state.portal_busy.is_none());
+
+    rt.state.shooting_title.replace_text(" Strand ");
+    rt.state.add_shooting();
+    assert_eq!(rt.state.portal_busy.as_deref(), Some("shooting"));
+    let seq = rt.state.portal_seq;
+    // A late answer of an older request is dropped.
+    assert!(
+        !rt.state
+            .apply_shooting_added(seq - 1, Ok(Shooting::default()))
+    );
+    assert!(rt.state.apply_shooting_added(
+        seq,
+        Ok(Shooting {
+            id: "shoot_1".to_owned(),
+            title: "Strand".to_owned(),
+            shot_on: "2026-06-01".to_owned(),
+        })
+    ));
+    assert!(rt.state.portal_busy.is_none());
+    assert!(rt.state.shooting_title.text.is_empty());
+    assert_eq!(rt.state.detail.ready().expect("detail").shootings.len(), 1);
+
+    // A failed handoff keeps the error, the retry adds the handoff.
+    rt.state.prepare_handoff("website");
+    assert_eq!(rt.state.portal_busy.as_deref(), Some("handoff:website"));
+    let seq = rt.state.portal_seq;
+    assert!(rt.state.apply_handoff_prepared(seq, Err(ApiError::Network)));
+    assert!(rt.state.portal_error.is_some());
+    assert!(rt.state.detail.ready().expect("detail").handoffs.is_empty());
+
+    rt.state.prepare_handoff("website");
+    let seq = rt.state.portal_seq;
+    let prepared = Handoff {
+        id: "handoff_1".to_owned(),
+        target: "website".to_owned(),
+        status: "prepared".to_owned(),
+        ..Handoff::default()
+    };
+    assert!(rt.state.apply_handoff_prepared(seq, Ok(prepared)));
+    assert_eq!(rt.state.detail.ready().expect("detail").handoffs.len(), 1);
+
+    rt.state.deliver_handoff("handoff_1");
+    assert_eq!(rt.state.portal_busy.as_deref(), Some("deliver:handoff_1"));
+    let seq = rt.state.portal_seq;
+    let delivered = Handoff {
+        id: "handoff_1".to_owned(),
+        target: "website".to_owned(),
+        status: "delivered".to_owned(),
+        ..Handoff::default()
+    };
+    assert!(
+        rt.state
+            .apply_handoff_delivered(seq, "handoff_1", Ok(delivered))
+    );
+    let handoff = &rt.state.detail.ready().expect("detail").handoffs[0];
+    assert_eq!(handoff.status, "delivered");
+    assert!(!handoff.is_prepared());
+
+    rt.state.set_finished_asset("asset_1", true);
+    let seq = rt.state.portal_seq;
+    assert!(
+        rt.state
+            .apply_finished_changed(seq, "asset_1", true, Ok(()))
+    );
+    assert_eq!(
+        rt.state.detail.ready().expect("detail").finished_asset_ids,
+        vec!["asset_1".to_owned()]
+    );
+
+    rt.state.remove_shooting("shoot_1");
+    let seq = rt.state.portal_seq;
+    assert!(rt.state.apply_shooting_removed(seq, "shoot_1", Ok(())));
+    assert!(
+        rt.state
+            .detail
+            .ready()
+            .expect("detail")
+            .shootings
+            .is_empty()
+    );
+}
+
+#[test]
+fn portal_is_hidden_from_readers() {
+    let mut rt = runtime(reader_detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("portal").is_none());
+    assert!(rt.find("handoff-website").is_none());
+}
+
+#[test]
+fn a_blocked_handoff_delivery_marks_the_handoff_rejected() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.handoffs.push(Handoff {
+            id: "handoff_1".to_owned(),
+            target: "website".to_owned(),
+            status: "prepared".to_owned(),
+            ..Handoff::default()
+        });
+    }
+    state.deliver_handoff("handoff_1");
+    let seq = state.portal_seq;
+    assert!(state.apply_handoff_delivered(
+        seq,
+        "handoff_1",
+        Err(ApiError::Client {
+            code: "asset_blocked".to_owned(),
+            message: "blocked".to_owned(),
+        })
+    ));
+    let handoff = &state.detail.ready().expect("detail").handoffs[0];
+    assert_eq!(handoff.status, "rejected");
+    assert!(handoff.blocked_hint().is_some());
+    assert!(state.portal_error.is_some());
 }
 
 #[test]

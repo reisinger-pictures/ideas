@@ -12,11 +12,11 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant, Handoff,
     INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, IdeaFilter, InvitationFeedback, Invited,
     LayoutSettings, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published,
-    Route, SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class, split_tags,
-    status_label,
+    Route, SCREEN_DESKTOP, Section, Session, Shooting, Source, User, expired_at, screen_class,
+    split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -412,6 +412,13 @@ pub struct State {
     pub idea_comment_busy: bool,
     pub idea_comment_error: Option<String>,
     pub idea_comment_seq: u64,
+    /// Title input for a new shooting of the open idea.
+    pub shooting_title: TextEdit,
+    /// The one portal request in flight: "shooting", "shooting-remove:<id>",
+    /// "finished:<asset id>", "handoff:<target>" or "deliver:<handoff id>".
+    pub portal_busy: Option<String>,
+    pub portal_error: Option<String>,
+    pub portal_seq: u64,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
     pub dictation_target: DictationTarget,
@@ -614,6 +621,10 @@ impl Default for State {
             idea_comment_busy: false,
             idea_comment_error: None,
             idea_comment_seq: 0,
+            shooting_title: TextEdit::new(""),
+            portal_busy: None,
+            portal_error: None,
+            portal_seq: 0,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
             dictation_audio: None,
@@ -1572,6 +1583,10 @@ impl State {
         self.idea_comment_busy = false;
         self.idea_comment_error = None;
         self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        self.shooting_title.clear();
+        self.portal_busy = None;
+        self.portal_error = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -1680,6 +1695,10 @@ impl State {
         self.idea_comment_busy = false;
         self.idea_comment_error = None;
         self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        self.shooting_title.clear();
+        self.portal_busy = None;
+        self.portal_error = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -2544,6 +2563,197 @@ impl State {
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.idea_comment_error = Some(err.message()),
+        }
+        true
+    }
+
+    // --- portal -----------------------------------------------------------
+
+    fn start_portal_request(&mut self, busy: String) -> Option<String> {
+        if self.portal_busy.is_some() {
+            return None;
+        }
+        let idea_id = self.current_idea_id().map(str::to_owned)?;
+        self.portal_busy = Some(busy);
+        self.portal_error = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
+        Some(idea_id)
+    }
+
+    /// Creates and links a shooting with the typed title.
+    pub fn add_shooting(&mut self) {
+        let title = self.shooting_title.text.trim().to_owned();
+        if title.is_empty() {
+            self.portal_error = Some("Bitte gib einen Shooting-Titel ein.".to_owned());
+            return;
+        }
+        let Some(idea_id) = self.start_portal_request("shooting".to_owned()) else {
+            return;
+        };
+        api::create_idea_shooting(self, &idea_id, &title);
+    }
+
+    pub fn apply_shooting_added(&mut self, seq: u64, result: Result<Shooting, ApiError>) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(shooting) => {
+                self.shooting_title.clear();
+                if let Load::Ready(detail) = &mut self.detail
+                    && !detail.shootings.iter().any(|s| s.id == shooting.id)
+                {
+                    detail.shootings.push(shooting);
+                }
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.portal_error = Some(err.message()),
+        }
+        true
+    }
+
+    pub fn remove_shooting(&mut self, shooting_id: &str) {
+        let Some(idea_id) = self.start_portal_request(format!("shooting-remove:{shooting_id}"))
+        else {
+            return;
+        };
+        api::unlink_shooting(self, &idea_id, shooting_id);
+    }
+
+    pub fn apply_shooting_removed(
+        &mut self,
+        seq: u64,
+        shooting_id: &str,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(()) => {
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.shootings.retain(|s| s.id != shooting_id);
+                }
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.portal_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Marks one image as finished material or takes the mark back.
+    pub fn set_finished_asset(&mut self, asset_id: &str, finished: bool) {
+        let Some(idea_id) = self.start_portal_request(format!("finished:{asset_id}")) else {
+            return;
+        };
+        api::set_finished_asset(self, &idea_id, asset_id, finished);
+    }
+
+    pub fn apply_finished_changed(
+        &mut self,
+        seq: u64,
+        asset_id: &str,
+        finished: bool,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(()) => {
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.finished_asset_ids.retain(|id| id != asset_id);
+                    if finished {
+                        detail.finished_asset_ids.push(asset_id.to_owned());
+                    }
+                }
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.portal_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Prepares a handoff of the open idea to one target.
+    pub fn prepare_handoff(&mut self, target: &str) {
+        let Some(idea_id) = self.start_portal_request(format!("handoff:{target}")) else {
+            return;
+        };
+        api::prepare_handoff(self, &idea_id, target);
+    }
+
+    pub fn apply_handoff_prepared(&mut self, seq: u64, result: Result<Handoff, ApiError>) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(handoff) => {
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.handoffs.retain(|h| h.id != handoff.id);
+                    detail.handoffs.insert(0, handoff);
+                }
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.portal_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Delivers one prepared handoff after the server checked it again.
+    pub fn deliver_handoff(&mut self, handoff_id: &str) {
+        if self
+            .start_portal_request(format!("deliver:{handoff_id}"))
+            .is_none()
+        {
+            return;
+        }
+        api::deliver_handoff(self, handoff_id);
+    }
+
+    pub fn apply_handoff_delivered(
+        &mut self,
+        seq: u64,
+        handoff_id: &str,
+        result: Result<Handoff, ApiError>,
+    ) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(handoff) => {
+                if let Load::Ready(detail) = &mut self.detail
+                    && let Some(existing) = detail.handoffs.iter_mut().find(|h| h.id == handoff_id)
+                {
+                    *existing = handoff;
+                }
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                // A blocked delivery still changed the stored handoff to
+                // rejected; mirror that locally instead of offering the same
+                // button again.
+                if let ApiError::Client { code, .. } = &err
+                    && (code == "asset_blocked" || code == "not_prepared")
+                    && let Load::Ready(detail) = &mut self.detail
+                    && let Some(existing) = detail.handoffs.iter_mut().find(|h| h.id == handoff_id)
+                {
+                    existing.status = "rejected".to_owned();
+                    if code == "asset_blocked" {
+                        existing.reason = "blocked_asset".to_owned();
+                    }
+                }
+                self.portal_error = Some(err.message());
+            }
         }
         true
     }

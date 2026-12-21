@@ -396,6 +396,118 @@ impl FromJson for IdeaComment {
     }
 }
 
+/// The follow-up targets of a handoff, in display order.
+pub const HANDOFF_TARGETS: [&str; 3] = ["selection", "website", "instagram"];
+
+/// German name of one handoff target.
+pub fn handoff_target_label(target: &str) -> &'static str {
+    match target {
+        "selection" => "Auswahl",
+        "website" => "Website",
+        "instagram" => "Instagram-Planer",
+        _ => "Übergabe",
+    }
+}
+
+/// One private shooting linked to an idea. The link grants nobody access.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shooting {
+    pub id: String,
+    pub title: String,
+    pub shot_on: String,
+}
+
+impl Shooting {
+    /// Title with the shooting day when one is known.
+    pub fn label(&self) -> String {
+        if self.shot_on.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} ({})", self.title, self.shot_on)
+        }
+    }
+}
+
+impl FromJson for Shooting {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            title: string_field(value, "title"),
+            shot_on: string_field(value, "shot_on"),
+        })
+    }
+}
+
+/// One frozen image of a handoff.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandoffAsset {
+    pub asset_id: String,
+    pub derivative_name: String,
+}
+
+impl FromJson for HandoffAsset {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            asset_id: string_field(value, "asset_id"),
+            derivative_name: string_field(value, "derivative_name"),
+        })
+    }
+}
+
+/// One handoff of an idea to a follow-up target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Handoff {
+    pub id: String,
+    pub target: String,
+    pub status: String,
+    pub reason: String,
+    pub created_at: String,
+    pub assets: Vec<HandoffAsset>,
+}
+
+impl Handoff {
+    /// The package passed its first check and can still be delivered.
+    pub fn is_prepared(&self) -> bool {
+        self.status == "prepared"
+    }
+
+    /// German state of the handoff.
+    pub fn status_label(&self) -> &'static str {
+        match self.status.as_str() {
+            "prepared" => "Vorbereitet",
+            "delivered" => "Übergeben",
+            "rejected" => "Abgelehnt",
+            _ => "Unbekannt",
+        }
+    }
+
+    /// Why a handoff was rejected, when the material was blocked.
+    pub fn blocked_hint(&self) -> Option<&'static str> {
+        if self.reason == "blocked_asset" {
+            Some("Ein Bild ist inzwischen gesperrt oder wurde entfernt.")
+        } else {
+            None
+        }
+    }
+}
+
+impl FromJson for Handoff {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            target: string_field(value, "target"),
+            status: string_field(value, "status"),
+            reason: string_field(value, "reason"),
+            created_at: string_field(value, "created_at"),
+            assets: value
+                .get("assets")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
+
 /// A source link of an idea.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Source {
@@ -707,6 +819,12 @@ pub struct IdeaDetail {
     pub ai_results: Vec<AIResult>,
     /// Grants; only the owner receives them.
     pub grants: Vec<Grant>,
+    /// Private shooting context; only the owner receives it.
+    pub shootings: Vec<Shooting>,
+    /// Images the owner marked as finished material.
+    pub finished_asset_ids: Vec<String>,
+    /// Prepared and past handoffs of the idea; owner only.
+    pub handoffs: Vec<Handoff>,
 }
 
 impl IdeaDetail {
@@ -817,6 +935,17 @@ impl FromJson for IdeaDetail {
                 .unwrap_or_default(),
             grants: value
                 .get("grants")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            shootings: value
+                .get("shootings")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            finished_asset_ids: string_array(value, "finished_asset_ids"),
+            handoffs: value
+                .get("handoffs")
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
@@ -2175,5 +2304,52 @@ mod tests {
         assert_eq!(template_label("pairs"), "Bildpaare");
         assert_eq!(template_label("quiet"), "Ruhige Serie");
         assert_eq!(template_label("custom"), "custom");
+    }
+
+    #[test]
+    fn detail_parses_the_private_portal_context() {
+        let raw = r#"{
+            "idea":{"id":"idea_1","title":"Sommer"},
+            "role":"owner",
+            "assets":[],
+            "shootings":[{"id":"shoot_1","title":"Strand","shot_on":"2026-06-01"}],
+            "finished_asset_ids":["asset_1"],
+            "handoffs":[{"id":"handoff_1","target":"website","status":"rejected","reason":"blocked_asset","created_at":"2026-06-02T00:00:00Z","assets":[{"asset_id":"asset_1","derivative_name":"a.jpg"}]}]
+        }"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert_eq!(detail.shootings.len(), 1);
+        assert_eq!(detail.shootings[0].label(), "Strand (2026-06-01)");
+        assert_eq!(detail.finished_asset_ids, vec!["asset_1"]);
+        let handoff = &detail.handoffs[0];
+        assert!(!handoff.is_prepared());
+        assert_eq!(handoff.status_label(), "Abgelehnt");
+        assert!(handoff.blocked_hint().is_some());
+        assert_eq!(handoff.assets[0].derivative_name, "a.jpg");
+    }
+
+    #[test]
+    fn reader_detail_has_no_portal_context() {
+        let raw = r#"{"idea":{"id":"idea_1"},"role":"reader","assets":[]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert!(!detail.is_owner());
+        assert!(detail.shootings.is_empty());
+        assert!(detail.finished_asset_ids.is_empty());
+        assert!(detail.handoffs.is_empty());
+    }
+
+    #[test]
+    fn handoff_labels_are_german() {
+        assert_eq!(handoff_target_label("selection"), "Auswahl");
+        assert_eq!(handoff_target_label("website"), "Website");
+        assert_eq!(handoff_target_label("instagram"), "Instagram-Planer");
+        assert_eq!(handoff_target_label("other"), "Übergabe");
+        assert_eq!(HANDOFF_TARGETS.len(), 3);
+        let prepared = Handoff {
+            status: "prepared".to_owned(),
+            ..Handoff::default()
+        };
+        assert!(prepared.is_prepared());
+        assert_eq!(prepared.status_label(), "Vorbereitet");
+        assert_eq!(prepared.blocked_hint(), None);
     }
 }

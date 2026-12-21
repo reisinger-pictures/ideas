@@ -26,6 +26,7 @@ import (
 	"github.com/reisinger-pictures/ideas/backend/internal/auth"
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/portal"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
@@ -44,12 +45,24 @@ func newTestApp(t *testing.T) *testApp {
 
 func newTestAppWith(t *testing.T, mutate func(*config.Config)) *testApp {
 	t.Helper()
-	return newTestAppLogged(t, mutate, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return newTestAppAll(t, mutate, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
 // newTestAppLogged is newTestAppWith with a caller-provided logger, so a test
 // can inspect the structured server log.
 func newTestAppLogged(t *testing.T, mutate func(*config.Config), logger *slog.Logger) *testApp {
+	t.Helper()
+	return newTestAppAll(t, mutate, nil, logger)
+}
+
+// newTestAppTargets replaces handoff targets with test doubles, so an
+// integration test can prove what reaches a target and what does not.
+func newTestAppTargets(t *testing.T, targets map[string]portal.Target) *testApp {
+	t.Helper()
+	return newTestAppAll(t, nil, targets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func newTestAppAll(t *testing.T, mutate func(*config.Config), targets map[string]portal.Target, logger *slog.Logger) *testApp {
 	t.Helper()
 	dataDir := t.TempDir()
 	webDir := t.TempDir()
@@ -80,7 +93,11 @@ func newTestAppLogged(t *testing.T, mutate func(*config.Config), logger *slog.Lo
 	}
 	im := &media.Importer{DataDir: dataDir, MaxBytes: cfg.MaxUploadBytes, MaxPixels: cfg.MaxPixels}
 	pub := &publication.Service{Store: st, DataDir: dataDir, PublicURL: cfg.PublicURL}
-	srv := httptest.NewServer(api.New(cfg, st, am, im, pub, logger).Routes())
+	pt := portal.New(st)
+	for name, target := range targets {
+		pt.Targets[name] = target
+	}
+	srv := httptest.NewServer(api.New(cfg, st, am, im, pub, pt, logger).Routes())
 	t.Cleanup(srv.Close)
 	return &testApp{t: t, server: srv, store: st, dataDir: dataDir}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/reisinger-pictures/ideas/backend/internal/auth"
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/portal"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
@@ -307,8 +308,9 @@ func newOIDCApp(t *testing.T, idp *testIDP, allow config.Allowlist) *testApp {
 	}
 	im := &media.Importer{DataDir: dataDir, MaxBytes: cfg.MaxUploadBytes, MaxPixels: cfg.MaxPixels}
 	pub := &publication.Service{Store: st, DataDir: dataDir, PublicURL: cfg.PublicURL}
+	pt := portal.New(st)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	routes = api.New(cfg, st, am, im, pub, logger).Routes()
+	routes = api.New(cfg, st, am, im, pub, pt, logger).Routes()
 	return &testApp{t: t, server: srv, store: st}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/reisinger-pictures/ideas/backend/internal/auth"
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/portal"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
@@ -28,6 +29,7 @@ type Server struct {
 	auth   *auth.Manager
 	media  *media.Importer
 	pub    *publication.Service
+	portal *portal.Service
 	logger *slog.Logger
 
 	// Password attempts on guest publications, keyed by publication and
@@ -40,11 +42,11 @@ type Server struct {
 	inviteTmpl *template.Template
 }
 
-func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importer, pub *publication.Service, logger *slog.Logger) *Server {
+func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importer, pub *publication.Service, pt *portal.Service, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Server{cfg: cfg, store: st, auth: am, media: im, pub: pub, logger: logger}
+	s := &Server{cfg: cfg, store: st, auth: am, media: im, pub: pub, portal: pt, logger: logger}
 	s.cleanupPending()
 	var err error
 	s.publicTmpl, err = template.New("public").Parse(publicPageHTML)
@@ -109,6 +111,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/assets/{id}/yellow-approval", s.require(s.approveYellow))
 	mux.HandleFunc("DELETE /api/assets/{id}", s.require(s.deleteAsset))
 	mux.HandleFunc("GET /api/tags", s.require(s.listTags))
+
+	mux.HandleFunc("GET /api/shootings", s.require(s.listShootings))
+	mux.HandleFunc("POST /api/shootings", s.require(s.createShooting))
+	mux.HandleFunc("DELETE /api/shootings/{id}", s.require(s.deleteShooting))
+	mux.HandleFunc("POST /api/ideas/{id}/shootings", s.require(s.linkShooting))
+	mux.HandleFunc("DELETE /api/ideas/{id}/shootings/{shootingID}", s.require(s.unlinkShooting))
+	mux.HandleFunc("POST /api/ideas/{id}/finished-assets", s.require(s.linkFinishedAsset))
+	mux.HandleFunc("DELETE /api/ideas/{id}/finished-assets/{assetID}", s.require(s.unlinkFinishedAsset))
+	mux.HandleFunc("POST /api/ideas/{id}/handoffs", s.require(s.createHandoff))
+	mux.HandleFunc("GET /api/ideas/{id}/handoffs", s.require(s.listHandoffs))
+	mux.HandleFunc("POST /api/handoffs/{id}/deliver", s.require(s.deliverHandoff))
 
 	mux.HandleFunc("GET /api/layout", s.require(s.getLayout))
 	mux.HandleFunc("PUT /api/layout", s.require(s.putLayout))

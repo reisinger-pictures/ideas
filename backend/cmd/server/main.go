@@ -19,6 +19,7 @@ import (
 	"github.com/reisinger-pictures/ideas/backend/internal/jobs"
 	"github.com/reisinger-pictures/ideas/backend/internal/linkimport"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/portal"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 	"github.com/reisinger-pictures/ideas/backend/internal/transcribe"
@@ -54,6 +55,7 @@ func run() error {
 	}
 	importer := &media.Importer{DataDir: cfg.DataDir, MaxBytes: cfg.MaxUploadBytes, MaxPixels: cfg.MaxPixels}
 	pub := &publication.Service{Store: st, DataDir: cfg.DataDir, PublicURL: cfg.PublicURL}
+	pt := portal.New(st)
 
 	aiClient := ai.New(cfg.AI.BaseURL, cfg.AI.APIKey, cfg.AI.Model)
 	transcriber := &transcribe.Transcriber{Command: cfg.Transcribe.Command, ModelPath: cfg.Transcribe.ModelPath}
@@ -97,7 +99,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(cfg, st, authManager, importer, pub, logger).Routes(),
+		Handler:           api.New(cfg, st, authManager, importer, pub, pt, logger).Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      120 * time.Second,

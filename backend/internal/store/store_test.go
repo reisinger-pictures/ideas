@@ -63,11 +63,12 @@ func TestMigrationsCreateSchema(t *testing.T) {
 	// The logical table set is exact; FTS5 keeps its own shadow tables,
 	// which the prefix filter drops.
 	want := []string{
-		"ai_results", "assets", "blocks", "boards", "idea_assets", "idea_comments",
-		"idea_grants", "idea_revisions", "idea_search", "idea_tags", "ideas", "jobs", "layouts",
-		"link_candidates",
-		"person_links", "publication_assets", "publications", "schema_migrations",
-		"sections", "selections", "sessions", "share_links", "share_recipients", "sources", "tags", "users",
+		"ai_results", "assets", "blocks", "boards", "handoff_assets", "handoffs",
+		"idea_assets", "idea_comments", "idea_finished_assets", "idea_grants",
+		"idea_revisions", "idea_search", "idea_shootings", "idea_tags", "ideas", "jobs",
+		"layouts", "link_candidates", "person_links", "publication_assets", "publications",
+		"schema_migrations", "sections", "selections", "sessions", "share_links",
+		"share_recipients", "shootings", "sources", "tags", "users",
 	}
 	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
 	if err != nil {
