@@ -54,6 +54,11 @@ type AI struct {
 	BaseURL string
 	APIKey  string
 	Model   string
+	// MaxPendingPerUser bounds the open (pending or running) AI jobs of one
+	// account; RequestsPerHour bounds how many AI jobs one account may start
+	// in a rolling hour. Zero or negative disables the respective limit.
+	MaxPendingPerUser int
+	RequestsPerHour   int
 }
 
 func (a AI) Enabled() bool { return a.BaseURL != "" && a.Model != "" }
@@ -89,9 +94,11 @@ func Load() (Config, error) {
 			Groups:  splitList(env("IDEAS_ALLOWED_GROUPS", "")),
 		},
 		AI: AI{
-			BaseURL: strings.TrimRight(env("IDEAS_AI_BASE_URL", ""), "/"),
-			APIKey:  env("IDEAS_AI_API_KEY", ""),
-			Model:   env("IDEAS_AI_MODEL", ""),
+			BaseURL:           strings.TrimRight(env("IDEAS_AI_BASE_URL", ""), "/"),
+			APIKey:            env("IDEAS_AI_API_KEY", ""),
+			Model:             env("IDEAS_AI_MODEL", ""),
+			MaxPendingPerUser: envInt("IDEAS_AI_MAX_PENDING_PER_USER", 3),
+			RequestsPerHour:   envInt("IDEAS_AI_REQUESTS_PER_HOUR", 30),
 		},
 		Transcribe: Transcribe{
 			Command:   env("IDEAS_TRANSCRIBE_CMD", ""),

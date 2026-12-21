@@ -208,18 +208,25 @@ Container lauscht der Server immer auf `:8080`.
 | `IDEAS_MAX_UPLOAD_BYTES` | App | maximaler Upload (Standard 50 MiB); Proxy-Limit muss mindestens so groß sein |
 | `IDEAS_MAX_PIXELS` | App | maximale Bildfläche vor der Verarbeitung |
 | `IDEAS_SESSION_TTL` | App | Gültigkeit der Sitzung (Standard 7 Tage) |
+| `IDEAS_AI_MAX_PENDING_PER_USER` | App | maximal gleichzeitig offene KI-Jobs pro Konto (Standard 3); darüber HTTP 429 mit `Retry-After` |
+| `IDEAS_AI_REQUESTS_PER_HOUR` | App | maximal gestartete KI-Jobs pro Konto und Stunde (Standard 30); darüber HTTP 429 mit `Retry-After` |
 | Body-Limit des Proxys | Caddy | mindestens Upload-Limit plus Multipart-Overhead |
 | Lese-/Schreib-Timeouts | Caddy | großzügig für große Bilder und PDF; lange Arbeit läuft als Job |
 
-Es gibt in v0.1.0 kein allgemeines Rate-Limiting in der App; nur Passwortversuche auf Gastseiten
-sind begrenzt (HTTP 429). Der Proxy kann weiteres Rate-Limiting übernehmen. Hintergrundarbeit
-(Links, Transkription, KI, PDF) läuft als Job und soll Anfragen kurz halten.
+Es gibt in v0.1.0 kein allgemeines Rate-Limiting in der App; begrenzt sind Passwortversuche auf
+Gastseiten und KI-Jobs pro Konto (HTTP 429, Fehlercode `ai_quota_exceeded`, `Retry-After` in
+Sekunden). Beide KI-Grenzen zählen nur KI-Jobs des Kontos: `0` deaktiviert die jeweilige Grenze,
+die Standards sind bewusst knapp, weil alle Konten denselben Provider-Key nutzen. Der Proxy kann
+weiteres Rate-Limiting übernehmen. Hintergrundarbeit (Links, Transkription, KI, PDF) läuft als
+Job und soll Anfragen kurz halten.
 
 ## Monitoring und Healthcheck
 
 - `compose.yaml` definiert einen Healthcheck: `wget http://127.0.0.1:8080/healthz`, alle 30 s,
   5 s Timeout, 3 Versuche, 20 s Startphase. `docker compose ps` zeigt `healthy`/`unhealthy`.
 - `docker compose logs -f app` zeigt die Ausgabe.
+- Akzeptierte KI-Anfragen stehen als strukturierte Logzeile `ai job accepted` mit `owner_id`,
+  `job_id` und `kind` im Log; Prompt und Ideentext werden nie geloggt.
 - Kein Metrik- oder Tracing-Endpunkt in v0.1.0. Zu beobachten sind: Container-Status, freier
   Plattenplatz (Medien wachsen), Größe der SQLite-Datei, Job-Fehler in der Datenbank
   (`SELECT status, COUNT(*) FROM jobs GROUP BY status;`).
@@ -249,6 +256,7 @@ sind begrenzt (HTTP 429). Der Proxy kann weiteres Rate-Limiting übernehmen. Hin
 | Upload wird abgewiesen | Datei zu groß, zu viele Pixel, beschädigtes Format | Grenzen prüfen; JPEG/PNG/GIF/WebP werden für Vorschauen unterstützt |
 | Diktat nicht verfügbar | `IDEAS_TRANSCRIBE_CMD` oder Modell fehlt | Kommando und `IDEAS_WHISPER_MODEL` setzen |
 | KI-Vorschläge fehlen | kein Adapter konfiguriert | `IDEAS_AI_BASE_URL` und `IDEAS_AI_MODEL` setzen |
+| KI-Anfrage antwortet 429 | Konto hat das Limit offener oder stündlicher KI-Jobs erreicht | `Retry-After` abwarten; offene Jobs prüfen (`SELECT status, COUNT(*) FROM jobs GROUP BY status;`) oder die `IDEAS_AI_*`-Grenzen bewusst anpassen |
 | Leere oder erklärende Seite statt UI | Browser ohne WebGPU/WebGL2 | unterstützten Browser verwenden |
 | Teilen-Menü fehlt | PWA nicht installiert | Ideas auf Android installieren |
 | „database is locked“ | zweite Instanz oder Sicherung im laufenden Betrieb | nur ein Container; Backup mit `.backup` oder Stopp |

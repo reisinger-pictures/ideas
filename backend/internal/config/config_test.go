@@ -92,3 +92,29 @@ func TestCookiesSecureFollowsPublicOrigin(t *testing.T) {
 		t.Fatalf("the explicit flag must still force Secure cookies")
 	}
 }
+
+// The AI quotas start with finite defaults; an explicit value, including 0
+// for "off", wins.
+func TestLoadAILimits(t *testing.T) {
+	t.Setenv("IDEAS_TEST_MODE", "1")
+	t.Setenv("IDEAS_PUBLIC_URL", "http://127.0.0.1:8080")
+	t.Setenv("IDEAS_AI_MAX_PENDING_PER_USER", "")
+	t.Setenv("IDEAS_AI_REQUESTS_PER_HOUR", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.AI.MaxPendingPerUser != 3 || c.AI.RequestsPerHour != 30 {
+		t.Fatalf("AI limits = %d/%d, want the safe defaults 3/30", c.AI.MaxPendingPerUser, c.AI.RequestsPerHour)
+	}
+
+	t.Setenv("IDEAS_AI_MAX_PENDING_PER_USER", "7")
+	t.Setenv("IDEAS_AI_REQUESTS_PER_HOUR", "0")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.AI.MaxPendingPerUser != 7 || c.AI.RequestsPerHour != 0 {
+		t.Fatalf("AI limits = %d/%d, want 7/0", c.AI.MaxPendingPerUser, c.AI.RequestsPerHour)
+	}
+}

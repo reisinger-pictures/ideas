@@ -44,6 +44,13 @@ func newTestApp(t *testing.T) *testApp {
 
 func newTestAppWith(t *testing.T, mutate func(*config.Config)) *testApp {
 	t.Helper()
+	return newTestAppLogged(t, mutate, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// newTestAppLogged is newTestAppWith with a caller-provided logger, so a test
+// can inspect the structured server log.
+func newTestAppLogged(t *testing.T, mutate func(*config.Config), logger *slog.Logger) *testApp {
+	t.Helper()
 	dataDir := t.TempDir()
 	webDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<html>SPA-INDEX</html>"), 0o600); err != nil {
@@ -67,7 +74,6 @@ func newTestAppWith(t *testing.T, mutate func(*config.Config)) *testApp {
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	am, err := auth.New(context.Background(), cfg, st)
 	if err != nil {
 		t.Fatalf("auth: %v", err)
