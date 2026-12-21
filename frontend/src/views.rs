@@ -64,14 +64,26 @@ fn accent(i: usize, dark: bool) -> Color {
     let c = |s: &str| hex(s).expect("valid design token");
     match i % 6 {
         0 => {
-            if dark { c("#3E6650") } else { c("#365B4A") }
+            if dark {
+                c("#3E6650")
+            } else {
+                c("#365B4A")
+            }
         }
         2 => tok::accent(2, dark),
         3 => {
-            if dark { c("#D69A6B") } else { c("#B85F43") }
+            if dark {
+                c("#D69A6B")
+            } else {
+                c("#B85F43")
+            }
         }
         4 => {
-            if dark { c("#7FA98F") } else { c("#365B4A") }
+            if dark {
+                c("#7FA98F")
+            } else {
+                c("#365B4A")
+            }
         }
         _ => tok::accent(i, dark),
     }
@@ -93,7 +105,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pb(16.0 + bottom)
         .pl(16.0 + left)
         .fill(t.bg)
-        .child(header(state, t));
+        .child(header(state, t, dark));
 
     if cx.network_status().is_offline() {
         page = page.child(notice(
@@ -171,11 +183,35 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .child(page.child(content))
 }
 
-fn header(state: &State, t: Theme) -> El {
+fn header(state: &State, t: Theme, dark: bool) -> El {
     // A long account address must never push the logout button off a narrow
     // screen: the bar wraps instead.
     let mut bar = row().w_full().center_y().gap(8.0).flex_wrap();
-    if !matches!(state.route, Route::Inbox) {
+    if matches!(state.route, Route::Inbox) {
+        // The wordmark carries the app's identity, the nav next to it is the
+        // compact top bar from the design direction instead of page titles.
+        bar = bar.child(text("Ideen").font(type_::TITLE).color(t.text).grow(1.0));
+        if state.user().is_some() {
+            bar = bar
+                .child(
+                    nav_button("nav-ideas", "Meine Ideen", !state.shared_inbox, t, dark)
+                        .on_press(|s: &mut State| s.show_shared_ideas(false)),
+                )
+                .child(
+                    nav_button("nav-shared", "Mit mir geteilt", state.shared_inbox, t, dark)
+                        .on_press(|s: &mut State| s.show_shared_ideas(true)),
+                )
+                .child(
+                    nav_button("open-boards", "Moodboards", false, t, dark).on_press(
+                        |s: &mut State, tx: &mut Tx| {
+                            s.open_boards();
+                            // The list replaces the inbox: focus enters it.
+                            focus_after(tx, "back");
+                        },
+                    ),
+                );
+        }
+    } else {
         bar = bar.child(
             el().key("back")
                 .role("button")
@@ -202,31 +238,11 @@ fn header(state: &State, t: Theme) -> El {
                 })
                 .child(text("‹ Zurück").font(type_::LABEL).color(t.text)),
         );
-    }
-    bar = bar.child(
-        text(state.route_title())
-            .font(type_::TITLE)
-            .color(t.text)
-            .grow(1.0),
-    );
-    // The boards list needs a session: before the login the button would only
-    // promise something that is not reachable yet.
-    if matches!(state.route, Route::Inbox) && state.user().is_some() {
         bar = bar.child(
-            el().key("open-boards")
-                .role("button")
-                .label("Moodboards öffnen")
-                .focusable(true)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.open_boards();
-                    // The list replaces the inbox button: focus enters it.
-                    focus_after(tx, "back");
-                })
-                .child(text("Moodboards").font(type_::LABEL).color(t.text)),
+            text(state.route_title())
+                .font(type_::TITLE)
+                .color(t.text)
+                .grow(1.0),
         );
     }
     if let Some(user) = state.user() {
@@ -254,6 +270,28 @@ fn header(state: &State, t: Theme) -> El {
         );
     }
     bar
+}
+
+/// A quiet top-bar link. The active one is drawn in the accent ink so the
+/// current scope is visible without a second title line.
+fn nav_button(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if active {
+            t.control_track
+        } else {
+            t.control_off
+        })
+        .child(text(label.to_owned()).font(type_::LABEL).color(if active {
+            accent(0, dark)
+        } else {
+            t.text_secondary
+        }))
 }
 
 /// Keeps a long account address from pushing the header past the screen edge.
