@@ -157,8 +157,9 @@ pub enum CaptureOutcome {
     Saved { idea_id: String },
     /// The idea exists, but a file upload failed.
     Partial { idea_id: String, message: String },
-    /// Nothing was stored.
-    Failed(String),
+    /// Nothing was stored. `retryable` is set for a lost connection or a
+    /// server failure, not for a rejected request.
+    Failed { message: String, retryable: bool },
 }
 
 /// How accepting a queued share ended.
@@ -497,7 +498,12 @@ mod web {
             Some(id) => id,
             None => match create_idea(csrf, &submission).await {
                 Ok(idea) => idea.id,
-                Err(err) => return CaptureOutcome::Failed(err.message()),
+                Err(err) => {
+                    return CaptureOutcome::Failed {
+                        retryable: matches!(&err, ApiError::Network | ApiError::Server),
+                        message: err.message(),
+                    };
+                }
             },
         };
         if let Some(file) = file

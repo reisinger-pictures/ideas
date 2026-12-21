@@ -283,10 +283,13 @@ fn capture_keeps_the_draft_until_the_answer_arrives() {
     assert_eq!(rt.state.draft_title.text, "Sonnenuntergang am See");
 
     let seq = rt.state.capture_seq;
-    assert!(
-        rt.state
-            .apply_capture(seq, CaptureOutcome::Failed("Keine Verbindung.".to_owned()))
-    );
+    assert!(rt.state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Keine Verbindung.".to_owned(),
+            retryable: true,
+        }
+    ));
     assert!(!rt.state.capture_busy);
     assert_eq!(rt.state.draft_title.text, "Sonnenuntergang am See");
 
@@ -2913,6 +2916,192 @@ fn an_unrestored_draft_is_not_overwritten_by_typing() {
     );
 }
 
+#[test]
+fn a_saved_capture_keeps_an_unrelated_stored_draft() {
+    let mut state = signed_in();
+    let draft = OfflineDraft::new("user_1", "Alter Entwurf", "", 1_000.0);
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+
+    // A new capture is typed and saved without restoring the stored draft.
+    state.draft_title = TextEdit::new("Neue Idee");
+    state.save_capture();
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Alter Entwurf")
+    );
+}
+
+#[test]
+fn offline_save_keeps_the_submission_pending() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    let draft = state.draft.clone().expect("draft");
+    assert!(draft.is_pending());
+    assert!(!draft.client_id.is_empty());
+    assert_eq!(
+        state.capture_client_id.as_deref(),
+        Some(draft.client_id.as_str())
+    );
+}
+
+#[test]
+fn reconnecting_sends_a_pending_draft_with_its_key() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    let key = state.draft.as_ref().expect("draft").client_id.clone();
+
+    assert!(state.apply_network(true));
+    assert!(state.capture_busy);
+    let sent = state.capture_submitted.clone().expect("submission");
+    assert_eq!(sent.client_id, key);
+    assert_eq!(sent.body, "Offline erfasst");
+
+    // A reconnect during the request does not start a second one.
+    state.apply_network(false);
+    state.apply_network(true);
+    assert!(state.capture_busy);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert!(state.draft.is_none());
+    // Nothing is left to send on the next reconnect.
+    state.apply_network(false);
+    state.apply_network(true);
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_plain_autosave_is_not_sent_on_reconnect() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Nur getippt");
+    assert!(state.autosave_draft());
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn editing_after_an_offline_save_drops_the_pending_send() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Erster Stand");
+    state.save_capture();
+    assert!(state.draft.as_ref().is_some_and(OfflineDraft::is_pending));
+    let key = state.capture_client_id.clone();
+
+    state.draft_title = TextEdit::new("Zweiter Stand");
+    assert!(state.autosave_draft());
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+    // The next send is a new request, not a retry of the old content.
+    assert!(state.capture_client_id.is_none());
+    assert_ne!(state.capture_client_id, key);
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_retryable_failure_keeps_the_pending_draft() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    state.apply_network(true);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Keine Verbindung.".to_owned(),
+            retryable: true,
+        }
+    ));
+    assert!(state.draft.as_ref().is_some_and(OfflineDraft::is_pending));
+
+    state.apply_network(false);
+    assert!(state.apply_network(true));
+    assert!(state.capture_busy);
+}
+
+#[test]
+fn a_rejected_retry_is_not_sent_again_automatically() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    state.apply_network(true);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Die Anfrage wurde abgelehnt.".to_owned(),
+            retryable: false,
+        }
+    ));
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+
+    state.apply_network(false);
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_loaded_pending_draft_is_sent_once() {
+    let mut state = signed_in();
+    let draft =
+        OfflineDraft::new("user_1", "Aus dem Speicher", "", 1_000.0).submitted("cap-stored");
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+    assert!(state.capture_busy);
+    assert_eq!(
+        state
+            .capture_submitted
+            .as_ref()
+            .map(|submission| submission.client_id.as_str()),
+        Some("cap-stored")
+    );
+}
+
+#[test]
+fn a_foreign_or_expired_pending_draft_is_not_sent() {
+    let mut state = signed_in();
+    let foreign = OfflineDraft::new("user_2", "Fremd", "", 1_000.0).submitted("cap-foreign");
+    assert!(!state.apply_draft(Some(foreign), 2_000.0));
+    assert!(!state.capture_busy);
+
+    let old = OfflineDraft::new("user_1", "Alt", "", 1_000.0).submitted("cap-old");
+    assert!(!state.apply_draft(Some(old), 1_000.0 + DRAFT_TTL_MS + 1.0));
+    assert!(!state.capture_busy);
+}
+
 // --- PWA shell -------------------------------------------------------------
 
 fn web_file(name: &str) -> String {
@@ -2942,6 +3131,7 @@ fn manifest_is_installable_and_registers_the_share_target() {
             .to_owned()
     };
     assert_eq!(string(&manifest, "name"), "Ideas");
+    assert_eq!(string(&manifest, "id"), "/");
     assert_eq!(string(&manifest, "start_url"), "/");
     assert_eq!(string(&manifest, "scope"), "/");
     assert_eq!(string(&manifest, "display"), "standalone");
@@ -3009,12 +3199,15 @@ fn service_worker_caches_only_the_public_shell_and_handles_shares() {
         .nth(1)
         .and_then(|rest| rest.split(';').next())
         .expect("private prefixes");
-    for prefix in ["/api/", "/media/", "/p/", "/i/", "/s/", "/share"] {
+    for prefix in ["/api", "/media", "/p", "/s", "/i", "/share", "/auth"] {
         assert!(
             private.contains(&format!("'{prefix}'")),
             "not private: {prefix}"
         );
     }
+    // A personalized answer is never stored, whatever its extension says.
+    assert!(sw.contains("no-store|private"));
+    assert!(sw.contains("has('Set-Cookie')"));
 
     // The share-target POST is parked before the cache rules and only ever
     // lands in IndexedDB, never in a Cache.

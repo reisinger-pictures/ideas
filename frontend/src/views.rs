@@ -117,7 +117,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if cx.network_status().is_offline() {
         page = page.child(notice(
             "offline-banner",
-            "Offline – neue Anfragen sind erst wieder mit Verbindung möglich.",
+            "Offline – Entwürfe bleiben auf diesem Gerät und werden beim nächsten Verbinden gesendet.",
             t.control_track,
             t.text,
         ));

@@ -127,6 +127,13 @@ pub struct OfflineDraft {
     pub url: String,
     /// Milliseconds since the epoch of the last edit.
     pub saved_at: f64,
+    /// The capture was explicitly submitted while offline and waits for the
+    /// next connection instead of only being offered for restore.
+    pub pending: bool,
+    /// Idempotency key of that submission. The server returns the same idea
+    /// for a repeated create with this key, so a retry after a lost answer
+    /// cannot duplicate the capture.
+    pub client_id: String,
 }
 
 impl OfflineDraft {
@@ -136,7 +143,26 @@ impl OfflineDraft {
             title: title.to_owned(),
             url: url.to_owned(),
             saved_at,
+            pending: false,
+            client_id: String::new(),
         }
+    }
+
+    /// Marks the draft as an explicitly submitted capture.
+    pub fn submitted(mut self, client_id: &str) -> Self {
+        self.pending = !client_id.is_empty();
+        self.client_id = client_id.to_owned();
+        self
+    }
+
+    /// Whether the draft still represents a submission to send.
+    pub fn is_pending(&self) -> bool {
+        self.pending && !self.client_id.is_empty()
+    }
+
+    /// Whether `title` and `url` still are exactly the submitted content.
+    pub fn matches(&self, title: &str, url: &str) -> bool {
+        self.title == title && self.url == url
     }
 
     /// Whether there is anything worth restoring.
@@ -291,5 +317,17 @@ mod tests {
         let draft = OfflineDraft::new("user_1", "  ", "", 1_000.0);
         assert!(draft.is_empty());
         assert!(!draft.usable_for("user_1", 1_001.0));
+    }
+
+    #[test]
+    fn a_submitted_draft_carries_its_idempotency_key() {
+        let draft = OfflineDraft::new("user_1", "Strand", "", 1_000.0).submitted("cap-1");
+        assert!(draft.is_pending());
+        assert_eq!(draft.client_id, "cap-1");
+        // A draft without a key is a mere autosave, never a pending send.
+        assert!(!draft.clone().submitted("").is_pending());
+        assert!(!OfflineDraft::new("user_1", "Strand", "", 1_000.0).is_pending());
+        assert!(draft.matches("Strand", ""));
+        assert!(!draft.matches("Strand", "https://example.test"));
     }
 }

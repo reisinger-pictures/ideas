@@ -4,6 +4,7 @@
   "description": "Fotoideen festhalten, ordnen und als Moodboard teilen.",
   "lang": "de",
   "dir": "ltr",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -803,7 +803,17 @@ impl State {
             return;
         }
         self.booted = true;
-        self.load_me();
+        // The network change event only fires on changes: a cold start
+        // without a connection would otherwise look online until the first
+        // failed request.
+        let online = bridge::is_online();
+        self.apply_network(online);
+        if online {
+            self.load_me();
+        } else {
+            self.session =
+                Session::Failed("Keine Verbindung. Bitte prüfe dein Netzwerk.".to_owned());
+        }
     }
 
     pub fn load_me(&mut self) {
@@ -926,6 +936,11 @@ impl State {
         self.draft_saved = None;
         self.draft_title.clear();
         self.draft_url.clear();
+        // A half-started capture belongs to the account that started it.
+        self.capture_busy = false;
+        self.capture_client_id = None;
+        self.capture_idea_id = None;
+        self.capture_submitted = None;
         // The layout belongs to the account that chose it.
         self.reset_layout();
     }
@@ -945,6 +960,11 @@ impl State {
         self.draft_saved = None;
         self.draft_title.clear();
         self.draft_url.clear();
+        // A half-started capture belongs to the account that started it.
+        self.capture_busy = false;
+        self.capture_client_id = None;
+        self.capture_idea_id = None;
+        self.capture_submitted = None;
         // Tags belong to the account that used them.
         self.recent_tags.clear();
         bridge::remember_account(account);
@@ -1478,7 +1498,8 @@ impl State {
             return;
         }
         // Offline nothing can be sent: keep the form as the account's draft
-        // instead of losing it in a failed request.
+        // instead of losing it in a failed request. The draft remembers the
+        // submission, so the next connection can send it exactly once.
         if !self.share_online {
             if self.draft.is_some() && !self.draft_restored {
                 self.capture_error = Some(
@@ -1487,17 +1508,21 @@ impl State {
                 );
                 return;
             }
-            let stored = self.persist_draft();
+            if self.capture_client_id.is_none() {
+                self.capture_client_id = Some(bridge::random_uuid());
+            }
+            let client_id = self.capture_client_id.clone().unwrap_or_default();
+            let stored = self.persist_draft_as(bridge::now_ms(), Some(&client_id));
             if self.picked_file.is_some() {
                 self.capture_error = Some(if stored {
-                    "Keine Verbindung: Text und Quelle sind als Entwurf gespeichert. Dateien werden offline nicht gesichert."
+                    "Keine Verbindung: Text und Quelle sind gespeichert und werden beim nächsten Verbinden gesendet. Dateien werden offline nicht gesichert."
                         .to_owned()
                 } else {
                     "Keine Verbindung: Dateien werden offline nicht gesichert.".to_owned()
                 });
             } else if stored {
                 self.capture_error = Some(
-                    "Keine Verbindung: Text und Quelle sind als Entwurf gespeichert und werden wieder angeboten."
+                    "Keine Verbindung: Text und Quelle sind gespeichert und werden beim nächsten Verbinden gesendet."
                         .to_owned(),
                 );
             }
@@ -1539,7 +1564,16 @@ impl State {
                     }
                 }
                 // The form reached the server: its offline copy is obsolete.
-                self.clear_draft();
+                // A different draft (for example a pending capture the user
+                // did not restore) stays stored and offered.
+                let saved_draft = submitted.as_ref().is_some_and(|submitted| {
+                    self.draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.matches(&submitted.body, &submitted.source_url))
+                });
+                if self.draft.is_none() || saved_draft {
+                    self.clear_draft();
+                }
                 self.capture_client_id = None;
                 self.capture_idea_id = None;
                 self.capture_error = None;
@@ -1556,9 +1590,14 @@ impl State {
             CaptureOutcome::Partial { idea_id, message } => {
                 self.capture_idea_id = Some(idea_id);
                 self.capture_error = Some(message);
+                // The idea exists: a retry would only repeat the file upload.
+                self.settle_pending(false);
             }
-            CaptureOutcome::Failed(message) => {
+            CaptureOutcome::Failed { message, retryable } => {
                 self.capture_error = Some(message);
+                // A lost connection retries on the next one; a rejected
+                // request waits for the user's next explicit attempt.
+                self.settle_pending(retryable);
             }
         }
         true
@@ -4650,8 +4689,14 @@ impl State {
         self.draft_saved = usable
             .as_ref()
             .map(|draft| (draft.title.clone(), draft.url.clone()));
+        let pending = usable.as_ref().is_some_and(OfflineDraft::is_pending);
         self.draft = usable;
         self.draft_restored = false;
+        // A stored submission is sent as soon as its account is known, the
+        // connection is up and the capture screen is visible.
+        if pending {
+            self.retry_pending_draft();
+        }
         true
     }
 
@@ -4694,6 +4739,16 @@ impl State {
 
     /// [`Self::persist_draft`] with an explicit clock, for the headless tests.
     pub fn persist_draft_at(&mut self, now: f64) -> bool {
+        self.persist_draft_as(now, None)
+    }
+
+    /// Persists the form, optionally as an explicitly submitted capture.
+    ///
+    /// A submission carries its idempotency key until it is sent; a plain
+    /// autosave only keeps the pending mark while the form still matches the
+    /// submitted content. Editing a pending draft therefore makes it a new,
+    /// unsent draft instead of silently resending the old key.
+    fn persist_draft_as(&mut self, now: f64, submission: Option<&str>) -> bool {
         let Some(account) = self.share_account.clone() else {
             return false;
         };
@@ -4707,9 +4762,43 @@ impl State {
             return false;
         }
         if self.draft_saved.as_ref() == Some(&(title.clone(), url.clone())) {
-            return false;
+            // The same content is stored, but a submission may still need to
+            // upgrade a mere autosave to a pending send.
+            let upgrade = submission.is_some_and(|id| {
+                self.draft
+                    .as_ref()
+                    .is_none_or(|draft| !draft.is_pending() || draft.client_id != id)
+            });
+            if !upgrade {
+                return false;
+            }
         }
-        let draft = OfflineDraft::new(&account, &title, &url, now);
+        // Editing the content invalidates the identity of the last attempt: a
+        // later send is a new request, not a retry of the old one.
+        if let Some(submitted) = self.capture_submitted.clone()
+            && (submitted.body != title || submitted.source_url != url.trim())
+        {
+            self.capture_client_id = None;
+            self.capture_idea_id = None;
+        }
+        let previous = self.draft.clone();
+        let (pending, client_id) = match submission {
+            Some(id) => (true, id.to_owned()),
+            None => match &previous {
+                Some(draft) if draft.is_pending() && draft.matches(&title, &url) => {
+                    (true, draft.client_id.clone())
+                }
+                Some(draft) if draft.is_pending() => {
+                    // The edited form is no longer the submitted content.
+                    self.capture_client_id = None;
+                    (false, String::new())
+                }
+                _ => (false, String::new()),
+            },
+        };
+        let mut draft = OfflineDraft::new(&account, &title, &url, now);
+        draft.pending = pending;
+        draft.client_id = client_id;
         bridge::save_draft(&account, &draft);
         self.draft_saved = Some((title, url));
         self.draft = Some(draft);
@@ -4745,8 +4834,70 @@ impl State {
         }
     }
 
+    /// Settles the pending mark after an attempt: a retryable failure keeps
+    /// it for the next connection, everything else turns it back into a
+    /// normal draft the user can inspect and resend.
+    fn settle_pending(&mut self, keep: bool) {
+        let Some(account) = self.share_account.clone() else {
+            return;
+        };
+        let Some(mut draft) = self.draft.clone() else {
+            return;
+        };
+        if !draft.pending || keep {
+            return;
+        }
+        draft.pending = false;
+        draft.client_id = String::new();
+        bridge::save_draft(&account, &draft);
+        self.draft = Some(draft);
+    }
+
+    /// Sends the stored pending capture once the connection is back.
+    ///
+    /// The form must be empty or still hold exactly the submitted content, so
+    /// a retry never overwrites what the user is typing. The stored
+    /// idempotency key makes the retry safe even when the first request
+    /// reached the server but its answer was lost.
+    pub fn retry_pending_draft(&mut self) -> bool {
+        if !self.share_online
+            || self.capture_busy
+            || self.capture_idea_id.is_some()
+            || !matches!(self.route, Route::Inbox)
+            || self.shared_inbox
+        {
+            return false;
+        }
+        let Some(account) = self.share_account.clone() else {
+            return false;
+        };
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        if !draft.is_pending() || !draft.usable_for(&account, bridge::now_ms()) {
+            return false;
+        }
+        let empty =
+            self.draft_title.text.trim().is_empty() && self.draft_url.text.trim().is_empty();
+        if !empty && !draft.matches(&self.draft_title.text, &self.draft_url.text) {
+            return false;
+        }
+        if !self.draft_restored {
+            self.draft_title.replace_text(draft.title.clone());
+            self.draft_url.replace_text(draft.url.clone());
+            self.draft_restored = true;
+        }
+        self.capture_client_id = Some(draft.client_id.clone());
+        let Some(submission) = self.start_capture() else {
+            return false;
+        };
+        api::save_capture(self, submission);
+        true
+    }
+
     /// Applies a connectivity report. Losing the connection writes the form
-    /// to the draft store; regaining it keeps the draft offered.
+    /// to the draft store; regaining it refreshes the queues, retries a
+    /// pending capture and reloads what failed while offline.
     pub fn apply_network(&mut self, online: bool) -> bool {
         if self.share_online == online {
             return false;
@@ -4754,7 +4905,21 @@ impl State {
         self.share_online = online;
         if !online {
             self.persist_draft();
+            return true;
         }
+        bridge::load_pending_shares(self);
+        bridge::load_draft(self);
+        if matches!(self.session, Session::Failed(_)) {
+            self.load_me();
+        } else if matches!(self.session, Session::Ready(_)) {
+            if matches!(self.route, Route::Inbox) && matches!(self.inbox, Load::Failed(_)) {
+                self.load_ideas();
+            }
+            if matches!(self.route, Route::Boards) && matches!(self.boards, Load::Failed(_)) {
+                self.load_boards();
+            }
+        }
+        self.retry_pending_draft();
         true
     }
 
