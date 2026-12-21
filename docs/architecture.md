@@ -155,6 +155,14 @@ Der Negativfall wurde temporär nachgewiesen: eine Datei mit einem `TODO`-Marker
 `ratchet check` mit `FAIL todo-markers 1 > 0` und Exit 1 scheitern; nach Entfernen war der Lauf
 wieder grün (9/9 Gates). Pauschale Ausnahmen gibt es nicht.
 
+**E14 · MCP ist lesend und eigentümergebunden.**
+Der MCP-Zugang (`POST /mcp`) nutzt dieselbe Sitzung wie die App, bietet nur die zwei
+Lesewerkzeuge `ideas_list` und `ideas_get` und gibt ausschließlich eine feste Feldliste zurück:
+keine Medien, keine Personenvermerke, keine Kommentare, keine Freigaben, keine Quellen. Jede
+Abfrage filtert auf das angemeldete Konto; eine fremde Idee antwortet wie eine fehlende, ohne
+Inhalt. Schreibwerkzeuge gibt es nicht. *Status: im Baum (`backend/internal/mcp`), Details in
+[mcp.md](mcp.md).*
+
 ## Datenmodell
 
 Alle IDs sind zufällige, präfixierte Text-IDs; Zeitstempel sind RFC-3339-Strings in UTC. Private
@@ -224,6 +232,8 @@ registrierten Pfade:
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
 | Persönliche Gastseite | Stand mit eigener Auswahl (`/i/{token}`), Bildvarianten, Favoriten/Notizen speichern | Einladungs-Token (optional Passwort) |
 | Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal, konto-gebunden und dedupliziert; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) mit Eigentümer-Kennung |
+| MCP | JSON-RPC über HTTP (`POST /mcp`): Ideen auflisten und lesen, nur erlaubte Textfelder | angemeldetes Konto, eigentümergebunden, ohne Schreibwerkzeuge |
+| Schnellerfassung | `/capture` (deutsches Formular) für Browser-Erweiterung und Desktop-Share-Helfer | angemeldetes Konto, CSRF im Formular |
 | Betrieb | `/healthz` | intern (Compose-Healthcheck) |
 
 ## Stand im Baum
@@ -245,6 +255,10 @@ Vorhanden:
   unveränderliche Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, Regiepläne aus
   mehreren Ideen, lokale Transkription, SSRF-sicherer Linkimport und der Lease-basierte
   Job-Runner.
+- `backend/internal/mcp` – lesender MCP-Vertrag (JSON-RPC über HTTP) mit zwei Werkzeugen und
+  expliziter Feldliste; erreichbar über `POST /mcp`.
+- `extension/`, `scripts/ideas-share.mjs` – Manifest-V3-Browser-Erweiterung ohne Host-Rechte und
+  Desktop-Share-Helfer; beide öffnen nur die konto-gebundene Erfassungsseite `/capture`.
 - `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen und
   Linkimport-Auswahl, Moodboards, Regieplan aus der Auswahl, Freigeben/Widerrufen, PDF) mit
   nativen Headless-Tests und Anbindung an die API.

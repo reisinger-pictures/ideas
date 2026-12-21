@@ -61,6 +61,13 @@ Code und Tests englisch.
   PDF-Erzeugung.
 - Web-Shell mit deutschem PWA-Manifest, Share Target (`/share`), Service Worker (nur öffentliche
   App-Shell im Cache, Build-ID für Updates), Offline-Seite und generierten Icons.
+- Lesender MCP-Zugang (`POST /mcp`, `backend/internal/mcp`): zwei Lesewerkzeuge, feste
+  Feldliste ohne Medien, Personenvermerke, Kommentare, Freigaben oder Quellen,
+  eigentümergebundene Abfragen und keine Schreibwerkzeuge; eine fremde Idee liefert keinen
+  Inhalt (`TestMCPContractIsReadOnlyAndOwnerScoped`).
+- Schnellerfassung `/capture` für eine Manifest-V3-Browser-Erweiterung (`extension/`, ohne
+  Host-Rechte) und einen Desktop-Share-Helfer (`scripts/ideas-share.mjs`); beide übertragen
+  nur Text, Titel und Link und speichern über die Sitzung des angemeldeten Kontos.
 - `compose.yaml` mit App- und Testprofil, Healthcheck (`/healthz`), persistentem Volume,
   mehrstufigem Dockerfile und `.env.example`.
 - Backup und Restore des Daten-Volumes: konsistente Sicherung von Datenbank und Medien,
