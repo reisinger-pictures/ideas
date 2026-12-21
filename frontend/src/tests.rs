@@ -460,8 +460,37 @@ fn the_screen_class_follows_the_window_width() {
     assert!(state.apply_screen_width(390.0));
     assert_eq!(state.layout_screen, "mobile");
     assert!(!state.apply_screen_width(420.0), "same class: no change");
-    assert!(state.apply_screen_width(900.0));
+    // The breakpoint itself counts as desktop.
+    assert!(state.apply_screen_width(700.0));
     assert_eq!(state.layout_screen, "desktop");
+    assert!(state.apply_screen_width(699.0));
+    assert_eq!(state.layout_screen, "mobile");
+}
+
+#[test]
+fn a_cached_layout_is_applied_when_switching_back() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layouts.insert(
+        "mobile".to_owned(),
+        LayoutSettings {
+            view: "list".to_owned(),
+            tile: 3,
+        },
+    );
+    assert!(state.apply_screen_width(390.0));
+    assert_eq!(state.layout_screen, "mobile");
+    assert!(state.compact_list, "the cached mobile layout applies");
+    assert_eq!(state.tile, 3);
+}
+
+#[test]
+fn an_expired_session_while_loading_the_layout_logs_out() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layout_seq = 1;
+    assert!(!state.apply_layout(1, "desktop", Err(ApiError::Unauthorized)));
+    assert_eq!(state.session, Session::LoggedOut);
 }
 
 #[test]

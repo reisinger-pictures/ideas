@@ -883,8 +883,15 @@ impl State {
         if seq != self.layout_seq {
             return false;
         }
-        let Ok(settings) = result else {
-            return false;
+        let settings = match result {
+            Ok(settings) => settings,
+            // An expired session is handled like on every other load path;
+            // any other failure leaves the defaults in place.
+            Err(ApiError::Unauthorized) => {
+                self.logged_out();
+                return false;
+            }
+            Err(_) => return false,
         };
         self.layouts.insert(screen.to_owned(), settings);
         if screen != self.layout_screen {

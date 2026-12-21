@@ -356,12 +356,13 @@ mod web {
 
     impl FromJson for LayoutEnvelope {
         fn from_json(value: &Value) -> Result<Self, String> {
+            // A 200 without the layout is not a default layout: treating it as
+            // one would cache the wrong answer until the session changes.
+            let layout = value
+                .get("layout")
+                .ok_or_else(|| "missing layout".to_owned())?;
             Ok(Self {
-                layout: value
-                    .get("layout")
-                    .map(LayoutSettings::from_json)
-                    .transpose()?
-                    .unwrap_or_default(),
+                layout: LayoutSettings::from_json(layout)?,
             })
         }
     }
