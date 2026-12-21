@@ -18,6 +18,10 @@ type Idea struct {
 	Tags      []string `json:"tags"`
 	CreatedAt string   `json:"created_at"`
 	UpdatedAt string   `json:"updated_at"`
+	// Revision is the newest stored revision of the idea. AI results carry
+	// the revision they were produced from, so the client can tell a stale
+	// suggestion from a current one.
+	Revision int `json:"revision"`
 	// CoverAssetID is filled by the list endpoint for the inbox photo card.
 	CoverAssetID string `json:"cover_asset_id,omitempty"`
 	// ImageAssetIDs lists every visible image of the idea, oldest first, so
@@ -25,13 +29,18 @@ type Idea struct {
 	ImageAssetIDs []string `json:"image_asset_ids,omitempty"`
 }
 
-const ideaCols = `id, owner_id, title, body, status, favorite, archived, created_at, updated_at`
+// ideaCols reads every public idea field plus its newest revision. Queries
+// using it must alias the ideas table as i.
+const ideaCols = `i.id, i.owner_id, i.title, i.body, i.status, i.favorite, i.archived,
+	i.created_at, i.updated_at,
+	(SELECT COALESCE(MAX(r.revision), 0) FROM idea_revisions r WHERE r.idea_id = i.id)`
 
 type scanner interface{ Scan(dest ...any) error }
 
 func scanIdea(row scanner) (Idea, error) {
 	var i Idea
-	err := row.Scan(&i.ID, &i.OwnerID, &i.Title, &i.Body, &i.Status, &i.Favorite, &i.Archived, &i.CreatedAt, &i.UpdatedAt)
+	err := row.Scan(&i.ID, &i.OwnerID, &i.Title, &i.Body, &i.Status, &i.Favorite, &i.Archived,
+		&i.CreatedAt, &i.UpdatedAt, &i.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Idea{}, ErrNotFound
 	}
@@ -84,12 +93,12 @@ func (s *Store) CreateIdea(ctx context.Context, ownerID, title, body, clientID s
 
 func (s *Store) ideaByClientID(ctx context.Context, ownerID, clientID string) (Idea, error) {
 	return scanIdea(s.DB.QueryRowContext(ctx,
-		`SELECT `+ideaCols+` FROM ideas WHERE owner_id = ? AND client_id = ?`, ownerID, clientID))
+		`SELECT `+ideaCols+` FROM ideas i WHERE i.owner_id = ? AND i.client_id = ?`, ownerID, clientID))
 }
 
 func (s *Store) GetIdea(ctx context.Context, ownerID, id string) (Idea, error) {
 	i, err := scanIdea(s.DB.QueryRowContext(ctx,
-		`SELECT `+ideaCols+` FROM ideas WHERE id = ? AND owner_id = ?`, id, ownerID))
+		`SELECT `+ideaCols+` FROM ideas i WHERE i.id = ? AND i.owner_id = ?`, id, ownerID))
 	if err != nil {
 		return Idea{}, err
 	}
@@ -100,7 +109,7 @@ func (s *Store) GetIdea(ctx context.Context, ownerID, id string) (Idea, error) {
 // GetIdeaReadable returns an idea the user owns or has an active read grant
 // for. The returned bool reports whether the caller is the owner.
 func (s *Store) GetIdeaReadable(ctx context.Context, userID, id string) (Idea, bool, error) {
-	i, err := scanIdea(s.DB.QueryRowContext(ctx, `SELECT `+ideaCols+` FROM ideas WHERE id = ?`, id))
+	i, err := scanIdea(s.DB.QueryRowContext(ctx, `SELECT `+ideaCols+` FROM ideas i WHERE i.id = ?`, id))
 	if err != nil {
 		return Idea{}, false, err
 	}
@@ -253,12 +262,12 @@ func (s *Store) IdeaImages(ctx context.Context, ownerID string) (map[string][]st
 // access to, newest change first. Revoked grants drop out immediately.
 func (s *Store) ListSharedIdeas(ctx context.Context, userID string) ([]Idea, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT `+ideaCols+` FROM ideas
-		WHERE id IN (
+		SELECT `+ideaCols+` FROM ideas i
+		WHERE i.id IN (
 			SELECT idea_id FROM idea_grants
 			WHERE grantee_user_id = ? AND revoked_at IS NULL
 		)
-		ORDER BY updated_at DESC, id
+		ORDER BY i.updated_at DESC, i.id
 		LIMIT 200`, userID)
 	if err != nil {
 		return nil, err

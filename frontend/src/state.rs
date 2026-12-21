@@ -254,6 +254,9 @@ pub struct AiVariants {
     /// The requested result kind ("title", "variants", "summary", ...).
     pub kind: String,
     pub seq: u64,
+    /// Idea revision the shown result was produced from. An edit creates a
+    /// newer revision, which makes the suggestion stale.
+    pub revision: i32,
     /// Newest result id of the kind before the request; older results are ignored.
     pub baseline: Option<String>,
     pub variants: Vec<String>,
@@ -2992,6 +2995,9 @@ impl State {
                     self.ai.error = Some("Die KI-Antwort war leer oder ungültig.".to_owned());
                     return true;
                 }
+                // The revision travels with the result: an idea edited while
+                // the job ran leaves a suggestion that must not be applied.
+                self.ai.revision = result.revision;
                 if let Load::Ready(detail) = &mut self.detail {
                     detail
                         .ai_results
@@ -3011,6 +3017,21 @@ impl State {
         true
     }
 
+    /// The shown AI suggestion belongs to an older idea revision: the idea was
+    /// edited after the result was produced.
+    pub fn ai_is_stale(&self) -> bool {
+        self.detail
+            .ready()
+            .is_some_and(|detail| self.ai.revision != detail.idea.revision)
+    }
+
+    /// A suggestion may be applied only while it belongs to the current
+    /// revision of the open idea and no unsaved edit is pending: applying it
+    /// would overwrite that edit.
+    pub fn ai_can_apply(&self) -> bool {
+        self.ai.can_apply() && !self.ai_is_stale() && !self.detail_dirty()
+    }
+
     /// Picks one suggestion of the compare view.
     pub fn select_ai_variant(&mut self, index: usize) {
         if self.ai.phase == AiPhase::Ready && index < self.ai.variants.len() {
@@ -3021,7 +3042,7 @@ impl State {
     /// Writes the selected suggestion into the editor and remembers the old
     /// values for undo. The autosave persists it like any other edit.
     pub fn apply_ai_variant(&mut self) {
-        if !self.ai.can_apply() {
+        if !self.ai_can_apply() {
             return;
         }
         let Some(text) = self.ai.selected_text().map(str::to_owned) else {

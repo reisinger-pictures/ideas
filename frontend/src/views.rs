@@ -1996,9 +1996,14 @@ fn tags_editor(
         // that already stand in the input.
         let current = split_tags(&state.detail_tags.text);
         // Tag suggestions from the AI results, offered in place instead of
-        // hiding them further down the page.
+        // hiding them further down the page. Results of an older revision are
+        // left out: the tags may no longer fit the edited idea.
         let mut suggested: Vec<String> = Vec::new();
-        for result in detail.ai_results.iter().filter(|r| r.kind == "tags") {
+        for result in detail
+            .ai_results
+            .iter()
+            .filter(|r| r.kind == "tags" && !detail.is_stale(r))
+        {
             for tag in result.suggestions() {
                 if !current.contains(&tag) && !suggested.contains(&tag) {
                     suggested.push(tag);
@@ -2781,6 +2786,26 @@ fn ai_compare(state: &State, t: Theme, dark: bool) -> El {
                 .child(text(variant.clone()).font(type_::BODY).color(t.text)),
         );
     }
+    if state.ai_is_stale() {
+        // The idea changed after the AI saw it: the suggestion stays readable
+        // but is no longer offered for applying.
+        list = list.child(
+            text(
+                "Die Idee wurde zwischenzeitlich geändert – dieser Vorschlag ist veraltet."
+                    .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+        );
+    } else if state.detail_dirty() {
+        list = list.child(
+            text("Ungespeicherte Änderungen – bitte erst speichern.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
     list.child(
         row()
             .w_full()
@@ -2791,7 +2816,7 @@ fn ai_compare(state: &State, t: Theme, dark: bool) -> El {
                 action(
                     "ai-apply",
                     &ai_apply_label(state),
-                    state.ai.can_apply(),
+                    state.ai_can_apply(),
                     true,
                     t,
                     dark,
@@ -2880,9 +2905,14 @@ fn ai_results_list(detail: &crate::models::IdeaDetail, t: Theme) -> El {
             .fill(t.control_track)
             .child(
                 text(format!(
-                    "{} · Revision {}",
+                    "{} · Revision {}{}",
                     result.kind_label(),
-                    result.revision
+                    result.revision,
+                    if detail.is_stale(result) {
+                        " · veraltet"
+                    } else {
+                        ""
+                    }
                 ))
                 .font(type_::LABEL)
                 .color(t.text_secondary),
@@ -3192,10 +3222,19 @@ fn ai_results_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool)
         );
     for result in &detail.ai_results {
         let mut head = row().w_full().gap(6.0).center_y().child(
-            text(result.kind_label())
-                .font(type_::LABEL)
-                .color(t.text)
-                .grow(1.0),
+            text(format!(
+                "{} · Revision {}{}",
+                result.kind_label(),
+                result.revision,
+                if detail.is_stale(result) {
+                    " · veraltet"
+                } else {
+                    ""
+                }
+            ))
+            .font(type_::LABEL)
+            .color(t.text)
+            .grow(1.0),
         );
         if !result.date_label().is_empty() {
             head = head.child(
