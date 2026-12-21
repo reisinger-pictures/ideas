@@ -390,12 +390,3 @@ func (s *Store) PublicationByToken(ctx context.Context, tokenHash string) (Publi
 	}
 	return p, nil
 }
-
-func (s *Store) UpsertSelection(ctx context.Context, linkID, assetID string, favorite bool, note string) error {
-	_, err := s.DB.ExecContext(ctx, `
-		INSERT INTO selections (id, share_link_id, asset_id, favorite, note, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (share_link_id, asset_id) DO UPDATE SET favorite = excluded.favorite, note = excluded.note`,
-		NewID("sel_"), linkID, assetID, favorite, note, Now())
-	return err
-}

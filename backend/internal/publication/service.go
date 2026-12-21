@@ -242,6 +242,49 @@ func (s *Service) Publish(ctx context.Context, ownerID, boardID, password string
 	}, nil
 }
 
+// Invitation is a personal guest link of one publication. The token is shown
+// once, like the share token; only its hash is stored.
+type Invitation struct {
+	Invitation store.Invitation `json:"invitation"`
+	Token      string           `json:"token"`
+	URL        string           `json:"url"`
+}
+
+// Invite creates a recipient record for a publication the owner owns. The
+// invitation is a server-side identity, not just a copy of the share link:
+// every guest request is resolved through it.
+func (s *Service) Invite(ctx context.Context, ownerID, publicationID, email, name string) (Invitation, error) {
+	p, err := s.Store.Publication(ctx, ownerID, publicationID)
+	if err != nil {
+		return Invitation{}, err
+	}
+	if p.RevokedAt != "" || store.PublicationExpired(p.ExpiresAt, time.Now()) {
+		return Invitation{}, store.ErrNotFound
+	}
+	token, err := NewToken()
+	if err != nil {
+		return Invitation{}, err
+	}
+	inv, err := s.Store.CreateInvitation(ctx, ownerID, publicationID, HashToken(token), email, name)
+	if err != nil {
+		return Invitation{}, err
+	}
+	return Invitation{
+		Invitation: inv,
+		Token:      token,
+		URL:        strings.TrimRight(s.PublicURL, "/") + "/i/" + token,
+	}, nil
+}
+
+// ResolveInvitation verifies a personal invitation token against the stored
+// recipient and the still active stand.
+func (s *Service) ResolveInvitation(ctx context.Context, token string) (store.Invitation, store.Publication, error) {
+	if strings.TrimSpace(token) == "" {
+		return store.Invitation{}, store.Publication{}, store.ErrNotFound
+	}
+	return s.Store.InvitationByToken(ctx, HashToken(token))
+}
+
 // Resolve checks token, revocation, expiry and the current block status
 // (red, or yellow without approval).
 func (s *Service) Resolve(ctx context.Context, token string) (store.Publication, Snapshot, error) {

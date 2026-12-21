@@ -65,7 +65,7 @@ zu sichern und zu debuggen. *Status: Dienst mit getrennten Paketen im Baum.*
 WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
 die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
 transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
-(`store.Open`, `migrations/0001_init.sql` bis `migrations/0005_yellow_approval.sql`).*
+(`store.Open`, `migrations/0001_init.sql` bis `migrations/0013_invitations.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
 Der Webserver liefert nur ausdrücklich erzeugte, bereinigte Ableitungen aus. Die einzige
@@ -117,7 +117,9 @@ Produktivstart ohne OIDC-Konfiguration bricht mit Feldnamen ab. *Status: im Baum
 
 **E11 · Gastseiten sind serverseitiges HTML.**
 Besucher brauchen weder Konto noch WebGPU. Die Seite entsteht aus demselben freigegebenen
-Layoutmodell wie Vorschau und PDF. *Status: im Baum (`backend/internal/api/public.go`, `/p/{token}`).*
+Layoutmodell wie Vorschau und PDF. *Status: im Baum (`backend/internal/api/public.go`,
+`/p/{token}`); persönliche Einladungen unter `/i/{token}` binden Favoriten und Notizen an den
+eingeladenen Empfänger, nicht an den bloßen Share-Link.*
 
 **E12 · KI ist optional und revisionsgebunden.**
 Ergebnisse werden an die Ideen-Revision gebunden, aus der sie entstanden sind; eine verspätete
@@ -173,7 +175,8 @@ Tabellen hängen über `owner_id` an `users`.
 | `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
 | `publication_assets` | bereinigte Ableitungen im Freigabestand | über `publication_id` |
 | `share_links` | Links; gespeichert wird nur der Token-Hash | über `publication_id` |
-| `selections` | Auswahl/Favoriten der Empfänger eines Links | über `share_link_id` |
+| `share_recipients` | persönliche Einladungen; gespeichert wird nur der Token-Hash und die Bezeichnung des Gasts | `publication_id` |
+| `selections` | Favoriten und Notizen je eingeladenem Empfänger | `recipient_id` (gehört zu genau einer Veröffentlichung) |
 | `jobs` | persistente Hintergrundarbeit mit Lease, Versuchen, Fehler | `owner_id` |
 | `ai_results` | KI-Ausgabe, gebunden an Ideen-Revision und Art | über `idea_id` |
 | `sessions` | serverseitige Sitzungen mit CSRF-Token und Ablauf | `user_id` |
@@ -187,6 +190,9 @@ Asset-Lebenszyklus. `0004_asset_identity.sql` macht Uploads idempotent: eindeuti
 `store.CreateAsset` beide Inserts in einer Transaktion ausführt. `0006_link_candidates.sql`
 legt die Kandidaten eines Linkimports ab (Bytes in der Zeile, damit ein verworfener Kandidat
 nichts auf der Platte hinterlässt) und ergänzt Status und Fehlerhinweis an `sources`.
+`0013_invitations.sql` ersetzt die nie beschriebene `selections`-Tabelle durch eine Fassung je
+eingeladenem Empfänger und legt `share_recipients` an: zwei Gäste desselben Stands überschreiben
+einander nie.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -208,8 +214,10 @@ registrierten Pfade:
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
 | Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
+| Persönliche Einladung | Einladungen anlegen (`/api/publications/{id}/invitations`), Rückmeldungen lesen (`/api/publications/{id}/feedback`) | Eigentümer; Gast über seinen Einladungs-Token |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
+| Persönliche Gastseite | Stand mit eigener Auswahl (`/i/{token}`), Bildvarianten, Favoriten/Notizen speichern | Einladungs-Token (optional Passwort) |
 | Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal, konto-gebunden und dedupliziert; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) mit Eigentümer-Kennung |
 | Betrieb | `/healthz` | intern (Compose-Healthcheck) |
 
@@ -219,7 +227,7 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0007_job_owner_index.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  (`0001_init.sql` bis `0013_invitations.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
   Sessions, Benutzer, Linkkandidaten und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.

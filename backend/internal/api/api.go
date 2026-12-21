@@ -37,6 +37,7 @@ type Server struct {
 
 	publicTmpl *template.Template
 	unlockTmpl *template.Template
+	inviteTmpl *template.Template
 }
 
 func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importer, pub *publication.Service, logger *slog.Logger) *Server {
@@ -53,6 +54,10 @@ func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importe
 	s.unlockTmpl, err = template.New("unlock").Parse(unlockPageHTML)
 	if err != nil {
 		logger.Error("parse unlock template", "err", err)
+	}
+	s.inviteTmpl, err = template.New("invite").Parse(invitePageHTML)
+	if err != nil {
+		logger.Error("parse invite template", "err", err)
 	}
 	return s
 }
@@ -117,11 +122,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/boards/{id}/publications", s.require(s.listPublications))
 	mux.HandleFunc("POST /api/publications/{id}/revoke", s.require(s.revokePublication))
 	mux.HandleFunc("GET /api/publications/{id}/pdf", s.require(s.publicationPDF))
+	mux.HandleFunc("POST /api/publications/{id}/invitations", s.require(s.createInvitation))
+	mux.HandleFunc("GET /api/publications/{id}/feedback", s.require(s.publicationFeedback))
 
 	mux.HandleFunc("GET /p/{token}", s.publicPage)
 	mux.HandleFunc("POST /p/{token}/unlock", s.originOnly(s.publicUnlock))
 	mux.HandleFunc("GET /p/{token}/media/{assetID}", s.publicMedia)
 	mux.HandleFunc("GET /p/{token}/pdf", s.publicPDF)
+	mux.HandleFunc("GET /i/{invite}", s.invitedPage)
+	mux.HandleFunc("POST /i/{invite}/unlock", s.originOnly(s.invitedUnlock))
+	mux.HandleFunc("GET /i/{invite}/media/{assetID}", s.invitedMedia)
+	mux.HandleFunc("POST /i/{invite}/selections", s.originOnly(s.saveInvitationSelection))
 	mux.HandleFunc("POST /share", s.originOnly(s.shareTarget))
 	mux.HandleFunc("GET /share/resume/{id}", s.shareResume)
 	mux.HandleFunc("GET /share/pending/{id}/meta", s.sharePendingMeta)
@@ -246,6 +257,10 @@ func redactedPath(p string) string {
 	if len(parts) > 3 && parts[1] == "share" && (parts[2] == "pending" || parts[2] == "resume") && parts[3] != "" {
 		parts[3] = "[token]"
 	}
+	// A personal invitation token is a bearer capability as well.
+	if len(parts) > 2 && parts[1] == "i" && parts[2] != "" {
+		parts[2] = "[token]"
+	}
 	return strings.Join(parts, "/")
 }
 
@@ -325,7 +340,7 @@ func (s *Server) staticHandler() http.Handler {
 }
 
 func reserved(p string) bool {
-	for _, prefix := range []string{"/api", "/auth", "/p", "/healthz", "/share"} {
+	for _, prefix := range []string{"/api", "/auth", "/p", "/i", "/healthz", "/share"} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}

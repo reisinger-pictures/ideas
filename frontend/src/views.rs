@@ -4675,6 +4675,12 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         }
     }
 
+    // Personal invitations belong to one stand: the newest active link (or
+    // the one just published) manages them here.
+    if state.share_publication_id().is_some() {
+        card = card.child(invitation_panel(state, t, dark));
+    }
+
     if published.is_none() || state.publication_more_open {
         card = card
             .child(
@@ -4866,6 +4872,216 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         card = card.child(error_line(error, dark));
     }
     card
+}
+
+/// The invitation block of the share card: create personal links and read
+/// what each guest decided. Two guests are always two entries.
+fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
+    let email_invalid = state.invitation_error.is_some();
+    let feedback_busy = matches!(state.feedback, Load::Loading);
+    let mut panel = col()
+        .key("invitation-panel")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(t.bg)
+        .child(
+            text("Persönliche Einladungen")
+                .key("invitations-heading")
+                .role("heading")
+                .level(3)
+                .font(type_::LABEL)
+                .color(t.text),
+        )
+        .child(
+            text("Jede eingeladene Person bekommt einen eigenen Link. Favoriten und Notizen bleiben pro Person und pro Moodboard getrennt.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .gap(4.0)
+                        .grow(1.0)
+                        .child(caption("E-Mail der eingeladenen Person", t))
+                        .child({
+                            let mut email = field(
+                                &state.invitation_email,
+                                "invite-email",
+                                "E-Mail der eingeladenen Person",
+                                "z. B. anna@example.test",
+                                true,
+                                t,
+                            )
+                            .grow(1.0)
+                            .on_edit(|s: &mut State| &mut s.invitation_email);
+                            if email_invalid {
+                                email = email.invalid(true).described_by("invite-error");
+                            }
+                            email
+                        }),
+                )
+                .child(
+                    action(
+                        "invite",
+                        "Einladen",
+                        !state.invitation_busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.invite_guest()),
+                ),
+        );
+    if let Some(error) = &state.invitation_error {
+        panel = panel.child(error_line(error, dark).key("invite-error"));
+    }
+    if let Some(url) = &state.invitation_url {
+        let copy = url.clone();
+        panel = panel
+            .child(
+                text("Der persönliche Link wird nur jetzt angezeigt:")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            )
+            .child(
+                text(url.clone())
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .w_full()
+                    .wrap_anywhere(),
+            )
+            .child(
+                action(
+                    "copy-invite",
+                    if state.invitation_copied {
+                        "Einladungslink kopiert ✓"
+                    } else {
+                        "Einladungslink kopieren"
+                    },
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.invitation_copied = true;
+                    tx.copy(copy.clone());
+                }),
+            );
+    }
+    // A persistent polite live region: it exists before its text changes, so
+    // link creation, loading and copying are really announced.
+    let (status_text, status_busy) = if state.invitation_copied {
+        ("Einladungslink kopiert ✓".to_owned(), false)
+    } else if feedback_busy {
+        ("Rückmeldungen werden geladen …".to_owned(), true)
+    } else if state.invitation_url.is_some() {
+        (
+            "Einladungslink erstellt. Er wird nur jetzt angezeigt.".to_owned(),
+            false,
+        )
+    } else {
+        (String::new(), false)
+    };
+    let mut status = el()
+        .key("invite-status")
+        .role("status")
+        .w_full()
+        .busy(status_busy);
+    if !status_text.is_empty() {
+        status = status.child(
+            text(status_text)
+                .key("invite-status-text")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    panel = panel.child(status);
+    match &state.feedback {
+        // Loading is announced by the status line above.
+        Load::Idle | Load::Loading => {}
+        Load::Failed(message) => panel = panel.child(error_line(message, dark)),
+        Load::Ready(invitations) => {
+            if invitations.is_empty() {
+                panel = panel.child(
+                    text("Noch keine Einladungen.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+            for entry in invitations {
+                let status = if entry.favorite_count() == 0 {
+                    if entry.has_responded() {
+                        "Notiz ohne Favorit".to_owned()
+                    } else {
+                        "noch keine Rückmeldung".to_owned()
+                    }
+                } else {
+                    format!("{} Favoriten", entry.favorite_count())
+                };
+                let mut decided = col()
+                    .w_full()
+                    .gap(4.0)
+                    .padding(8.0)
+                    .radius(8.0)
+                    .fill(t.card)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(entry.invitation.label())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .grow(1.0)
+                                    .shrink(),
+                            )
+                            .child(text(status).font(type_::LABEL).color(t.text_secondary)),
+                    );
+                for (index, selection) in entry.decisions().enumerate() {
+                    let label = asset_label(state, &selection.asset_id, index + 1);
+                    let line = if selection.note.trim().is_empty() {
+                        format!("{label}: Favorit")
+                    } else {
+                        format!("{label}: {}", selection.note.trim())
+                    };
+                    decided =
+                        decided.child(text(line).font(type_::LABEL).color(t.text_secondary).wrap());
+                }
+                panel = panel.child(decided);
+            }
+        }
+    }
+    panel
+}
+
+/// The caption of an asset inside the open board, for guest feedback. The
+/// feedback only carries asset ids; the owner reads them as picture names.
+/// Without a caption the running number keeps the labels distinct instead of
+/// every line reading "Bild".
+fn asset_label(state: &State, asset_id: &str, number: usize) -> String {
+    if let Load::Ready(board) = &state.board {
+        for section in &board.sections {
+            for block in &section.blocks {
+                if block.asset_id == asset_id {
+                    let caption = block.text.trim();
+                    if !caption.is_empty() {
+                        return caption.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    format!("Bild {number}")
 }
 
 /// The date part of a stored timestamp, for display.

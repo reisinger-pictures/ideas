@@ -13,9 +13,9 @@ use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, LayoutSettings, LinkCandidate, LinkStatus, Load,
-    Me, MoodboardPlan, PendingShare, Published, Route, SCREEN_DESKTOP, Section, Session, Source,
-    User, screen_class, split_tags, status_label,
+    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
+    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route,
+    SCREEN_DESKTOP, Section, Session, Source, User, screen_class, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -476,6 +476,18 @@ pub struct State {
     /// The active share links of the open board, as metadata only.
     pub publications: Load<Vec<ActivePublication>>,
     pub publications_seq: u64,
+    /// Invitation form of the share card: the guest's email label.
+    pub invitation_email: TextEdit,
+    pub invitation_busy: bool,
+    pub invitation_error: Option<String>,
+    /// The personal link just created. Its token is shown once.
+    pub invitation_url: Option<String>,
+    /// The invitation link was copied: the button and the status line confirm it.
+    pub invitation_copied: bool,
+    /// Invitations and guest decisions of the current publication.
+    pub feedback: Load<Vec<InvitationFeedback>>,
+    pub feedback_seq: u64,
+    pub invitation_seq: u64,
     /// The guest link was just copied: the button confirms it in place.
     pub link_copied: bool,
     /// The account the queued shares and the draft below belong to.
@@ -633,6 +645,14 @@ impl Default for State {
             publication_more_open: false,
             publications: Load::Idle,
             publications_seq: 0,
+            invitation_email: TextEdit::new(""),
+            invitation_busy: false,
+            invitation_error: None,
+            invitation_url: None,
+            invitation_copied: false,
+            feedback: Load::Idle,
+            feedback_seq: 0,
+            invitation_seq: 0,
             link_copied: false,
             share_account: None,
             pending_shares: Vec::new(),
@@ -3340,9 +3360,96 @@ impl State {
             return false;
         }
         match result {
-            Ok(publications) => self.publications = Load::Ready(publications),
+            Ok(publications) => {
+                self.publications = Load::Ready(publications);
+                // The newest active link decides whose invitations the share
+                // card manages.
+                self.load_feedback();
+            }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.publications = Load::Failed(err.message()),
+        }
+        true
+    }
+
+    /// The publication whose invitations the share card manages: the one just
+    /// created, else the newest active link.
+    pub fn share_publication_id(&self) -> Option<String> {
+        if let Some(published) = &self.publication {
+            return Some(published.publication.id.clone());
+        }
+        match &self.publications {
+            Load::Ready(list) => list.first().map(|p| p.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Loads the invitations and guest decisions of the current publication.
+    pub fn load_feedback(&mut self) {
+        let Some(id) = self.share_publication_id() else {
+            self.feedback = Load::Idle;
+            return;
+        };
+        self.feedback = Load::Loading;
+        self.feedback_seq = Self::next(&mut self.feedback_seq);
+        let seq = self.feedback_seq;
+        api::load_feedback(self, &id, seq);
+    }
+
+    pub fn apply_feedback(
+        &mut self,
+        seq: u64,
+        result: Result<Vec<InvitationFeedback>, ApiError>,
+    ) -> bool {
+        if seq != self.feedback_seq {
+            return false;
+        }
+        match result {
+            Ok(invitations) => self.feedback = Load::Ready(invitations),
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.feedback = Load::Failed(err.message()),
+        }
+        true
+    }
+
+    /// Sends a personal invitation for the current publication. The email is
+    /// only a label for the owner; access is the invitation token.
+    pub fn invite_guest(&mut self) {
+        if self.invitation_busy {
+            return;
+        }
+        let Some(id) = self.share_publication_id() else {
+            return;
+        };
+        let email = self.invitation_email.text.trim().to_owned();
+        if email.is_empty() {
+            self.invitation_error =
+                Some("Bitte die E-Mail-Adresse der eingeladenen Person eingeben.".to_owned());
+            return;
+        }
+        self.invitation_busy = true;
+        self.invitation_error = None;
+        self.invitation_url = None;
+        self.invitation_copied = false;
+        self.invitation_seq = Self::next(&mut self.invitation_seq);
+        let seq = self.invitation_seq;
+        api::create_invitation(self, &id, &email, seq);
+    }
+
+    pub fn apply_invited(&mut self, seq: u64, result: Result<Invited, ApiError>) -> bool {
+        if seq != self.invitation_seq {
+            return false;
+        }
+        self.invitation_busy = false;
+        match result {
+            Ok(invited) => {
+                self.invitation_url = Some(invited.url);
+                self.invitation_copied = false;
+                self.invitation_email = TextEdit::new("");
+                self.load_feedback();
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.invitation_error = Some(err.message()),
         }
         true
     }
@@ -3368,6 +3475,12 @@ impl State {
         self.publication_more_open = false;
         self.link_copied = false;
         self.publication_revoked = false;
+        self.invitation_email = TextEdit::new("");
+        self.invitation_busy = false;
+        self.invitation_error = None;
+        self.invitation_url = None;
+        self.invitation_copied = false;
+        self.feedback = Load::Idle;
         self.load_publications();
         // The idea picker of the board editor needs the inbox list.
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
@@ -4034,6 +4147,9 @@ impl State {
                 self.publication = Some(published);
                 self.publication_revoked = false;
                 self.link_copied = false;
+                self.invitation_url = None;
+                self.invitation_copied = false;
+                self.load_feedback();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.board_error = Some(err.message()),
@@ -4064,6 +4180,9 @@ impl State {
                 self.publication = None;
                 self.link_copied = false;
                 self.publication_revoked = true;
+                self.invitation_url = None;
+                self.invitation_copied = false;
+                self.feedback = Load::Idle;
                 self.load_publications();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),

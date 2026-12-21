@@ -6,14 +6,15 @@
 use std::collections::HashMap;
 
 use rune::rune_json::{self, Value};
-use rune::{Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEdit, Tx};
+use rune::{ElementInfo, Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEdit, Tx};
 
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, INBOX_PAGE_SIZE, Idea,
-    IdeaDetail, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication,
-    Published, Route, Section, Session, Source, User, split_tags,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection,
+    INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited, LayoutSettings,
+    LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section,
+    Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -171,6 +172,14 @@ fn press_key(rt: &mut Runtime<State>, key: Key) {
         mods: Mods::default(),
     });
     rt.frame(1.0 / 60.0);
+}
+
+/// The presented element keyed `key`, with its ARIA facts.
+fn element(rt: &Runtime<State>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing {key}"))
 }
 
 #[test]
@@ -1765,6 +1774,155 @@ fn board_publish_shows_links_and_revoke_hides_them() {
 }
 
 #[test]
+fn invitation_feedback_stays_with_each_guest() {
+    let mut state = board_state();
+    state.publication = Some(Published {
+        publication: Publication {
+            id: "pub_1".to_owned(),
+            ..Publication::default()
+        },
+        ..Published::default()
+    });
+    state.feedback_seq = 7;
+    let anna = InvitationFeedback {
+        invitation: Invitation {
+            id: "inv_a".to_owned(),
+            email: "anna@example.test".to_owned(),
+            ..Invitation::default()
+        },
+        selections: vec![GuestSelection {
+            asset_id: "asset_1".to_owned(),
+            favorite: true,
+            note: "Warmes Licht".to_owned(),
+            ..GuestSelection::default()
+        }],
+    };
+    let ben = InvitationFeedback {
+        invitation: Invitation {
+            id: "inv_b".to_owned(),
+            email: "ben@example.test".to_owned(),
+            ..Invitation::default()
+        },
+        selections: Vec::new(),
+    };
+    assert!(state.apply_feedback(7, Ok(vec![anna, ben])));
+    // A stale answer never replaces the current one.
+    assert!(!state.apply_feedback(6, Ok(Vec::new())));
+    let Load::Ready(list) = &state.feedback else {
+        panic!("feedback must be ready");
+    };
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].favorite_count(), 1);
+    assert_eq!(list[0].note_for("asset_1"), "Warmes Licht");
+    // The second guest's valid invitation carries none of the first's
+    // decision.
+    assert_eq!(list[1].favorite_count(), 0);
+    assert_eq!(list[1].note_for("asset_1"), "");
+    assert!(!list[1].has_responded());
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("invitation-panel").is_some());
+    assert!(rt.find("invite").is_some());
+}
+
+#[test]
+fn a_created_invitation_shows_its_link_once() {
+    let mut state = ready_state();
+    state.route = Route::Board("board_1".to_owned());
+    state.publication = Some(Published {
+        publication: Publication {
+            id: "pub_1".to_owned(),
+            ..Publication::default()
+        },
+        ..Published::default()
+    });
+    state.invitation_seq = 3;
+    state.invitation_email.replace_text("anna@example.test");
+    assert!(state.apply_invited(
+        3,
+        Ok(Invited {
+            url: "https://example.test/i/tok".to_owned(),
+            ..Invited::default()
+        })
+    ));
+    assert_eq!(
+        state.invitation_url.as_deref(),
+        Some("https://example.test/i/tok")
+    );
+    // The form is cleared and the feedback reloads for the new guest.
+    assert!(state.invitation_email.text.is_empty());
+    assert!(matches!(state.feedback, Load::Loading));
+    // A late answer of an older request is ignored.
+    assert!(!state.apply_invited(2, Ok(Invited::default())));
+}
+
+#[test]
+fn invitation_panel_announces_creation_loading_and_copy() {
+    let mut state = board_state();
+    state.publication = Some(Published {
+        publication: Publication {
+            id: "pub_1".to_owned(),
+            ..Publication::default()
+        },
+        ..Published::default()
+    });
+    state.invitation_url = Some("https://example.test/i/tok".to_owned());
+    state.invitation_error = Some("Die Eingabe ist ungültig.".to_owned());
+    state.feedback = Load::Loading;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // The section is a real heading, not just bold text.
+    let heading = element(&rt, "invitations-heading");
+    assert_eq!(heading.role, "heading");
+    assert_eq!(heading.level, Some(3));
+
+    // Loading is a polite status and marked busy.
+    let status = element(&rt, "invite-status");
+    assert_eq!(status.role, "status");
+    assert!(status.busy);
+    assert_eq!(
+        element(&rt, "invite-status-text").text.as_deref(),
+        Some("Rückmeldungen werden geladen …")
+    );
+
+    // Copying is confirmed in place and in the live region.
+    press(&mut rt, "copy-invite");
+    assert!(rt.state.invitation_copied);
+    rt.frame(0.0);
+    assert!(!element(&rt, "invite-status").busy);
+    assert_eq!(
+        element(&rt, "invite-status-text").text.as_deref(),
+        Some("Einladungslink kopiert ✓")
+    );
+
+    // An error is an alert, tied to the email field by key.
+    assert_eq!(element(&rt, "invite-error").role, "alert");
+    assert!(element(&rt, "invite-email").label.is_some());
+}
+
+#[test]
+fn invitation_api_errors_read_german() {
+    let invalid = ApiError::Client {
+        code: "invalid_input".to_owned(),
+        message: "email or name is required".to_owned(),
+    };
+    assert_eq!(
+        invalid.message(),
+        "Die Eingabe ist ungültig. Bitte prüfe die Angaben."
+    );
+    let missing = ApiError::Client {
+        code: "not_found".to_owned(),
+        message: "not found".to_owned(),
+    };
+    assert_eq!(
+        missing.message(),
+        "Der Eintrag wurde nicht gefunden oder ist nicht mehr verfügbar."
+    );
+}
+
+#[test]
 fn share_settings_stay_with_their_board() {
     let mut state = ready_state();
     state.route = Route::Board("board_a".to_owned());
@@ -2604,7 +2762,7 @@ fn service_worker_caches_only_the_public_shell_and_handles_shares() {
         .nth(1)
         .and_then(|rest| rest.split(';').next())
         .expect("private prefixes");
-    for prefix in ["/api/", "/media/", "/p/", "/s/", "/share"] {
+    for prefix in ["/api/", "/media/", "/p/", "/i/", "/s/", "/share"] {
         assert!(
             private.contains(&format!("'{prefix}'")),
             "not private: {prefix}"

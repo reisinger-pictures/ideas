@@ -32,7 +32,7 @@ const SHELL = [
 ];
 
 // Paths that carry user content and must never be cached by the shell.
-const PRIVATE_PREFIXES = ['/api/', '/media/', '/p/', '/s/', '/share'];
+const PRIVATE_PREFIXES = ['/api/', '/media/', '/p/', '/i/', '/s/', '/share'];
 
 // Runtime caching is limited to static asset types: an HTML answer may be a shared
 // moodboard or a private page, and the extension check keeps those out of the cache.

@@ -1056,6 +1056,148 @@ impl FromJson for Published {
     }
 }
 
+/// One invited guest of a publication (`GET /api/publications/{id}/feedback`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invitation {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub created_at: String,
+    pub revoked_at: String,
+}
+
+impl Invitation {
+    /// Whether the invitation still grants access.
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_empty()
+    }
+
+    /// The guest's name for the owner: name with email, else one of both.
+    pub fn label(&self) -> String {
+        let name = self.name.trim();
+        let email = self.email.trim();
+        if name.is_empty() || name == email {
+            email.to_owned()
+        } else if email.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} ({email})")
+        }
+    }
+}
+
+impl FromJson for Invitation {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            email: string_field(value, "email"),
+            name: string_field(value, "name"),
+            created_at: string_field(value, "created_at"),
+            revoked_at: string_field(value, "revoked_at"),
+        })
+    }
+}
+
+/// One guest's decision on one picture of a stand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestSelection {
+    pub asset_id: String,
+    pub favorite: bool,
+    pub note: String,
+    pub updated_at: String,
+}
+
+impl GuestSelection {
+    /// Whether the guest left anything worth showing.
+    pub fn is_decision(&self) -> bool {
+        self.favorite || !self.note.trim().is_empty()
+    }
+}
+
+impl FromJson for GuestSelection {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            asset_id: string_field(value, "asset_id"),
+            favorite: bool_field(value, "favorite"),
+            note: string_field(value, "note"),
+            updated_at: string_field(value, "updated_at"),
+        })
+    }
+}
+
+/// One invitation together with that guest's decisions. Two entries are
+/// always two guests: their selections never merge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InvitationFeedback {
+    pub invitation: Invitation,
+    pub selections: Vec<GuestSelection>,
+}
+
+impl InvitationFeedback {
+    /// The guest's real decisions, without empty rows.
+    pub fn decisions(&self) -> impl Iterator<Item = &GuestSelection> {
+        self.selections.iter().filter(|sel| sel.is_decision())
+    }
+
+    /// Whether this guest answered at all.
+    pub fn has_responded(&self) -> bool {
+        self.decisions().next().is_some()
+    }
+
+    /// Number of pictures this guest marked as favourite.
+    pub fn favorite_count(&self) -> usize {
+        self.selections.iter().filter(|sel| sel.favorite).count()
+    }
+
+    /// The guest's note for one picture, empty when there is none.
+    pub fn note_for(&self, asset_id: &str) -> &str {
+        self.selections
+            .iter()
+            .find(|sel| sel.asset_id == asset_id)
+            .map(|sel| sel.note.as_str())
+            .unwrap_or("")
+    }
+}
+
+impl FromJson for InvitationFeedback {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            invitation: value
+                .get("invitation")
+                .map(Invitation::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            selections: value
+                .get("selections")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// `POST /api/publications/{id}/invitations`: the personal link, shown once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invited {
+    pub invitation: Invitation,
+    pub token: String,
+    pub url: String,
+}
+
+impl FromJson for Invited {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            invitation: value
+                .get("invitation")
+                .map(Invitation::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            token: string_field(value, "token"),
+            url: string_field(value, "url"),
+        })
+    }
+}
+
 /// One entry of the web share target's IndexedDB queue, as the app shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingShare {
@@ -1679,6 +1821,47 @@ mod tests {
         assert!(job.is_failed());
         assert!(!job.is_done());
         assert_eq!(job.last_error, "AI is not configured");
+    }
+
+    #[test]
+    fn invitation_feedback_keeps_two_guests_apart() {
+        let anna: InvitationFeedback = parse_json(
+            r#"{"invitation":{"id":"inv_a","email":"anna@example.test","name":"Anna"},
+                "selections":[{"asset_id":"asset_1","favorite":true,"note":"Warmes Licht"}]}"#,
+        )
+        .expect("anna feedback");
+        let ben: InvitationFeedback = parse_json(
+            r#"{"invitation":{"id":"inv_b","email":"ben@example.test"},"selections":[]}"#,
+        )
+        .expect("ben feedback");
+
+        assert_eq!(anna.invitation.label(), "Anna (anna@example.test)");
+        assert_eq!(ben.invitation.label(), "ben@example.test");
+        assert_eq!(anna.favorite_count(), 1);
+        assert_eq!(anna.note_for("asset_1"), "Warmes Licht");
+        assert!(anna.has_responded());
+        // Ben's valid invitation carries nothing of Anna's decision.
+        assert_eq!(ben.favorite_count(), 0);
+        assert_eq!(ben.note_for("asset_1"), "");
+        assert!(!ben.has_responded());
+
+        // A note alone is a decision too; an empty row is not.
+        let noted: GuestSelection =
+            parse_json(r#"{"asset_id":"asset_2","favorite":false,"note":"Mehr Hafen"}"#)
+                .expect("selection");
+        assert!(noted.is_decision());
+        let empty: GuestSelection = parse_json(r#"{"asset_id":"asset_3"}"#).expect("selection");
+        assert!(!empty.is_decision());
+    }
+
+    #[test]
+    fn invited_parses_the_personal_link() {
+        let invited: Invited = parse_json(
+            r#"{"invitation":{"id":"inv_1","email":"anna@example.test"},"token":"tok","url":"https://ideas.example/i/tok"}"#,
+        )
+        .expect("invited");
+        assert_eq!(invited.invitation.id, "inv_1");
+        assert_eq!(invited.url, "https://ideas.example/i/tok");
     }
 
     fn moodboard_idea(id: &str, title: &str, status: &str, cover: &str) -> Idea {

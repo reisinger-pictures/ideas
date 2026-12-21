@@ -66,7 +66,7 @@ func TestMigrationsCreateSchema(t *testing.T) {
 		"ai_results", "assets", "blocks", "boards", "idea_assets", "idea_grants",
 		"idea_revisions", "idea_search", "idea_tags", "ideas", "jobs", "layouts", "link_candidates",
 		"person_links", "publication_assets", "publications", "schema_migrations",
-		"sections", "selections", "sessions", "share_links", "sources", "tags", "users",
+		"sections", "selections", "sessions", "share_links", "share_recipients", "sources", "tags", "users",
 	}
 	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
 	if err != nil {
@@ -975,6 +975,119 @@ func TestPublicationBlockedWhenAssetDeleted(t *testing.T) {
 	var n int
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM publication_assets WHERE publication_id = ?`, pub.ID).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("publication dependency = %d, err=%v", n, err)
+	}
+}
+
+func TestInvitationSelectionsStayPerRecipientAndStand(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	alice := testUser(t, st, "alice-invite@example.test")
+	bob := testUser(t, st, "bob-invite@example.test")
+	idea, err := st.CreateIdea(ctx, alice.ID, "Strand", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	asset := Asset{
+		ID: "asset_invite", OwnerID: alice.ID, IdeaID: idea.ID, Kind: "image",
+		OriginalName: "strand.jpg", StoredName: "strand.jpg", Mime: "image/jpeg",
+		Sha256: "invite-sha", CreatedAt: Now(),
+	}
+	if _, _, err := st.CreateAsset(ctx, asset); err != nil {
+		t.Fatalf("asset: %v", err)
+	}
+	board1, err := st.CreateBoard(ctx, alice.ID, "", "Stand eins", "")
+	if err != nil {
+		t.Fatalf("board 1: %v", err)
+	}
+	board2, err := st.CreateBoard(ctx, alice.ID, "", "Stand zwei", "")
+	if err != nil {
+		t.Fatalf("board 2: %v", err)
+	}
+	pub1, err := st.CreatePublication(ctx, "pub_invite_1", alice.ID, board1.ID, `{"title":"eins"}`, "", "",
+		map[string]string{asset.ID: "strand.jpg.jpg"})
+	if err != nil {
+		t.Fatalf("publication 1: %v", err)
+	}
+	pub2, err := st.CreatePublication(ctx, "pub_invite_2", alice.ID, board2.ID, `{"title":"zwei"}`, "", "",
+		map[string]string{asset.ID: "strand.jpg.jpg"})
+	if err != nil {
+		t.Fatalf("publication 2: %v", err)
+	}
+
+	invA, err := st.CreateInvitation(ctx, alice.ID, pub1.ID, tokenHash("invite-a"), "anna@example.test", "Anna")
+	if err != nil {
+		t.Fatalf("invitation A: %v", err)
+	}
+	invB, err := st.CreateInvitation(ctx, alice.ID, pub1.ID, tokenHash("invite-b"), "ben@example.test", "Ben")
+	if err != nil {
+		t.Fatalf("invitation B: %v", err)
+	}
+	invC, err := st.CreateInvitation(ctx, alice.ID, pub2.ID, tokenHash("invite-c"), "clara@example.test", "Clara")
+	if err != nil {
+		t.Fatalf("invitation C: %v", err)
+	}
+	// A publication of another account cannot be invited to.
+	if _, err := st.CreateInvitation(ctx, bob.ID, pub1.ID, tokenHash("invite-foreign"), "", "Fremd"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign invitation = %v, want not found", err)
+	}
+
+	gotA, gotPubA, err := st.InvitationByToken(ctx, tokenHash("invite-a"))
+	if err != nil || gotA.ID != invA.ID || gotPubA.ID != pub1.ID {
+		t.Fatalf("invitation A resolves to %q/%q, err=%v", gotA.ID, gotPubA.ID, err)
+	}
+
+	if err := st.UpsertInvitationSelection(ctx, invA.ID, pub1.ID, asset.ID, true, "Warmes Licht"); err != nil {
+		t.Fatalf("save A: %v", err)
+	}
+	// The same asset on another stand is not part of A's stand.
+	if err := st.UpsertInvitationSelection(ctx, invA.ID, pub2.ID, asset.ID, true, "fremd"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-stand save = %v, want not found", err)
+	}
+
+	selA, err := st.InvitationSelections(ctx, invA.ID)
+	if err != nil || len(selA) != 1 || !selA[0].Favorite || selA[0].Note != "Warmes Licht" {
+		t.Fatalf("selections A = %+v, err=%v", selA, err)
+	}
+	// Two guests of one stand never see each other's decisions.
+	if selB, err := st.InvitationSelections(ctx, invB.ID); err != nil || len(selB) != 0 {
+		t.Fatalf("selections B = %+v, err=%v", selB, err)
+	}
+	// Nor does a guest of another stand with the same asset.
+	if selC, err := st.InvitationSelections(ctx, invC.ID); err != nil || len(selC) != 0 {
+		t.Fatalf("selections C = %+v, err=%v", selC, err)
+	}
+
+	feedback, err := st.Invitations(ctx, alice.ID, pub1.ID)
+	if err != nil || len(feedback) != 2 {
+		t.Fatalf("feedback = %+v, err=%v", feedback, err)
+	}
+	for _, entry := range feedback {
+		switch entry.Invitation.ID {
+		case invA.ID:
+			if len(entry.Selections) != 1 || entry.Selections[0].Note != "Warmes Licht" {
+				t.Fatalf("owner feedback A = %+v", entry)
+			}
+		case invB.ID:
+			if len(entry.Selections) != 0 {
+				t.Fatalf("owner feedback B leaked A's decision: %+v", entry)
+			}
+		default:
+			t.Fatalf("unexpected invitation in feedback: %+v", entry)
+		}
+	}
+	if _, err := st.Invitations(ctx, bob.ID, pub1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign feedback = %v, want not found", err)
+	}
+
+	// Revoking the stand also ends its invitations; the other stand stays.
+	if err := st.RevokePublication(ctx, alice.ID, pub1.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, _, err := st.InvitationByToken(ctx, tokenHash("invite-a")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked invitation = %v, want not found", err)
+	}
+	if _, _, err := st.InvitationByToken(ctx, tokenHash("invite-c")); err != nil {
+		t.Fatalf("other stand's invitation = %v", err)
 	}
 }
 
