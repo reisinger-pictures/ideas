@@ -2919,6 +2919,22 @@ fn a_server_without_ai_is_reported_as_unconfigured() {
 }
 
 #[test]
+fn a_full_ai_quota_is_reported_in_german() {
+    let mut state = detail_state();
+    state.request_ai("variants");
+    let seq = state.ai.seq;
+    let rejected = ApiError::Client {
+        code: "ai_quota_exceeded".to_owned(),
+        message: "AI request limit reached, retry later".to_owned(),
+    };
+    assert!(state.apply_ai_requested(seq, Err(rejected)));
+    assert_eq!(state.ai.phase, AiPhase::Error);
+    let message = state.ai.error.as_deref().unwrap_or_default();
+    assert!(message.contains("Kontingent"), "{message}");
+    assert!(!message.contains("limit reached"), "{message}");
+}
+
+#[test]
 fn stale_ai_answers_are_dropped() {
     let mut state = detail_state();
     state.request_ai("variants");

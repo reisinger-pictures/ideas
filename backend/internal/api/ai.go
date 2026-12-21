@@ -62,7 +62,9 @@ func (s *Server) requestAI(w http.ResponseWriter, r *http.Request) {
 	key := fmt.Sprintf("ai:%s:%s:%d", ideaID, req.Kind, revision)
 
 	// A repeated request for work that is still queued returns that job and
-	// costs no provider call, so it stays idempotent even at the quota.
+	// costs no provider call, so it stays idempotent even at the quota. This
+	// early return only matches the original key; the ":again_" key below is
+	// always checked against the quota like any new job and can be refused.
 	if job, err := s.store.OpenJobByDedupe(r.Context(), user.ID, key); err == nil {
 		s.auditAIJob(user.ID, job.ID, req.Kind)
 		writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
@@ -72,21 +74,17 @@ func (s *Server) requestAI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.allowAIRequest(w, r, user.ID) {
-		return
-	}
-	job, err := s.store.EnqueueJob(r.Context(), user.ID, aiJobKind, key, payload)
+	quota := store.Quota{MaxOpen: s.cfg.AI.MaxPendingPerUser, MaxPerHour: s.cfg.AI.RequestsPerHour, Window: aiWindow}
+	job, err := s.enqueueAIJob(w, r, user.ID, key, payload, quota)
 	if err != nil {
-		s.failStore(w, r, err)
 		return
 	}
 	// A finished or failed job keeps its dedupe key; a new request must run
-	// again instead of returning the old job forever. The quota above covers
-	// this path too, because it runs before either enqueue.
+	// again instead of returning the old job forever. The quota check is part
+	// of each enqueue, so this second insert counts exactly once as well.
 	if job.Status == "done" || job.Status == "failed" {
-		job, err = s.store.EnqueueJob(r.Context(), user.ID, aiJobKind, key+":"+store.NewID("again_"), payload)
+		job, err = s.enqueueAIJob(w, r, user.ID, key+":"+store.NewID("again_"), payload, quota)
 		if err != nil {
-			s.failStore(w, r, err)
 			return
 		}
 	}
@@ -94,35 +92,21 @@ func (s *Server) requestAI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
-// allowAIRequest enforces the per-account AI limits before new work is
-// queued. It answers 429 with a Retry-After hint and reports false then.
-func (s *Server) allowAIRequest(w http.ResponseWriter, r *http.Request, ownerID string) bool {
-	ctx := r.Context()
-	if max := s.cfg.AI.MaxPendingPerUser; max > 0 {
-		open, err := s.store.CountOpenJobs(ctx, ownerID, aiJobKind)
-		if err != nil {
-			s.internal(w, r, err)
-			return false
-		}
-		if open >= max {
-			// A running job frees its slot when it finishes, which is not
-			// predictable: a minute is an honest short hint.
-			s.aiQuotaExceeded(w, r, time.Minute)
-			return false
-		}
+// enqueueAIJob inserts one AI job within the per-account quota and answers the
+// request itself on failure: 429 with Retry-After when a limit is full, the
+// store error otherwise. The check and the insert are atomic in the store.
+func (s *Server) enqueueAIJob(w http.ResponseWriter, r *http.Request, ownerID, key string, payload ai.JobPayload, quota store.Quota) (store.Job, error) {
+	job, err := s.store.EnqueueJobWithinQuota(r.Context(), ownerID, aiJobKind, key, payload, quota)
+	if err == nil {
+		return job, nil
 	}
-	if perHour := s.cfg.AI.RequestsPerHour; perHour > 0 {
-		count, oldest, err := s.store.CountJobsSince(ctx, ownerID, aiJobKind, time.Now().Add(-aiWindow))
-		if err != nil {
-			s.internal(w, r, err)
-			return false
-		}
-		if count >= perHour {
-			s.aiQuotaExceeded(w, r, aiWindow-time.Since(oldest))
-			return false
-		}
+	var full *store.QuotaError
+	if errors.As(err, &full) {
+		s.aiQuotaExceeded(w, r, full.RetryAfter)
+		return store.Job{}, err
 	}
-	return true
+	s.failStore(w, r, err)
+	return store.Job{}, err
 }
 
 // aiQuotaExceeded answers 429 with the machine-readable code and a Retry-After
