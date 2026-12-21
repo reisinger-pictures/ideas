@@ -182,10 +182,67 @@ func (s *Store) DeleteAsset(ctx context.Context, ownerID, id string) (Asset, err
 	if err != nil {
 		return Asset{}, err
 	}
-	if _, err := s.DB.ExecContext(ctx, `DELETE FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Asset{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+		return Asset{}, err
+	}
+	// A gallery keeps its pictures as JSON, where no foreign key can clear
+	// them: drop the deleted id from every stored list so the owner's board
+	// does not keep a picture that no longer exists.
+	if err := removeGalleryAssetID(ctx, tx, id); err != nil {
+		return Asset{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return Asset{}, err
 	}
 	return a, nil
+}
+
+// removeGalleryAssetID rewrites the gallery lists that still name assetID.
+// Rows whose JSON cannot be read are left alone; the board load already treats
+// them as empty.
+func removeGalleryAssetID(ctx context.Context, tx *sql.Tx, assetID string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, asset_ids FROM blocks WHERE asset_ids LIKE ?`, "%"+assetID+"%")
+	if err != nil {
+		return err
+	}
+	type change struct{ id, raw string }
+	var changes []change
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		ids := decodeAssetIDs(raw)
+		if ids == nil {
+			continue
+		}
+		kept := ids[:0]
+		for _, candidate := range ids {
+			if candidate != assetID {
+				kept = append(kept, candidate)
+			}
+		}
+		if len(kept) != len(ids) {
+			changes = append(changes, change{id: id, raw: encodeAssetIDs(kept)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, c := range changes {
+		if _, err := tx.ExecContext(ctx, `UPDATE blocks SET asset_ids = ? WHERE id = ?`, c.raw, c.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PublicationAsset checks that assetID belongs to the immutable published

@@ -1056,21 +1056,6 @@ impl Block {
         matches!(self.kind.as_str(), "image" | "gallery")
     }
 
-    /// Every picture of the block: the single asset and a gallery's list,
-    /// without repeats.
-    pub fn image_ids(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        if !self.asset_id.is_empty() {
-            ids.push(self.asset_id.clone());
-        }
-        for id in &self.asset_ids {
-            if !id.is_empty() && !ids.contains(id) {
-                ids.push(id.clone());
-            }
-        }
-        ids
-    }
-
     /// The German name of the block kind.
     pub fn kind_label(&self) -> &'static str {
         match self.kind.as_str() {

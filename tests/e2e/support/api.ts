@@ -263,9 +263,16 @@ function mimeTypeOf(filePath: string): string {
   }
 }
 
-export async function createBoard(request: APIRequestContext, title: string): Promise<Json> {
+export async function createBoard(
+  request: APIRequestContext,
+  title: string,
+  ideaId?: string,
+): Promise<Json> {
   const { csrf } = await me(request);
-  const res = await request.post(routes.boards, { headers: csrfHeader(csrf), data: { title } });
+  const res = await request.post(routes.boards, {
+    headers: csrfHeader(csrf),
+    data: ideaId ? { title, idea_id: ideaId } : { title },
+  });
   expect(res, 'POST /api/boards').toBeOK();
   const raw = (await res.json()) as Json;
   // The API wraps the board in an envelope; callers expect the board itself.

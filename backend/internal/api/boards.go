@@ -127,6 +127,10 @@ func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.ReplaceBoardContent(r.Context(), user.ID, id, req.Title, req.Template, req.Sections); err != nil {
+		if errors.Is(err, store.ErrBlockAsset) {
+			s.fail(w, r, http.StatusBadRequest, "invalid_input", "a block references an unknown asset")
+			return
+		}
 		s.failStore(w, r, err)
 		return
 	}

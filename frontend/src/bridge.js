@@ -442,6 +442,51 @@ export function pickFile(accept) {
   });
 }
 
+// Files dropped on the app, waiting for Rust (`takeDroppedFiles`).
+const droppedFiles = [];
+let fileDropsInstalled = false;
+let wakeApp = null;
+
+/// Takes file drops for the app instead of letting the browser open them.
+/// A focused text field keeps Rune's own drop-as-paste behaviour. `wake`
+/// runs a frame so Rust drains the queue.
+export function installFileDrops(wake) {
+  wakeApp = typeof wake === 'function' ? wake : null;
+  if (fileDropsInstalled) return;
+  fileDropsInstalled = true;
+  const editing = () => {
+    const active = document.activeElement;
+    return !!active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT');
+  };
+  window.addEventListener(
+    'dragover',
+    (event) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      if (!editing()) event.dataTransfer.dropEffect = 'copy';
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    'drop',
+    (event) => {
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      // A focused field takes the drop as a paste (Rune's canvas listener).
+      if (editing()) return;
+      event.preventDefault();
+      for (const file of files) droppedFiles.push(file);
+      if (wakeApp) wakeApp();
+    },
+    { capture: true },
+  );
+}
+
+/// Hands the files dropped since the last call to Rust and clears the queue.
+export function takeDroppedFiles() {
+  return droppedFiles.splice(0, droppedFiles.length);
+}
+
 /// A UUID for the idempotent create request.
 export function randomUuid() {
   if (globalThis.crypto && typeof crypto.randomUUID === 'function') {

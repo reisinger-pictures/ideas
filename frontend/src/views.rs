@@ -4847,6 +4847,8 @@ fn section_editor(
 ) -> El {
     let mut card = col()
         .key(format!("section-{index}"))
+        .role("group")
+        .label(format!("Bereich {}", index + 1))
         .w_full()
         .gap(6.0)
         .padding(10.0)
@@ -4855,6 +4857,8 @@ fn section_editor(
         .child({
             let mut head = row().w_full().gap(6.0).center_y().child(
                 text(format!("Bereich {}", index + 1))
+                    .role("heading")
+                    .level(2)
                     .font(type_::TITLE)
                     .color(t.text)
                     .grow(1.0),
@@ -5015,41 +5019,50 @@ fn block_editor(
     let image = block.is_image();
     let link = block.kind == "link";
     let display = block.display.as_str();
+    // While the open link import runs, the block it belongs to does not move
+    // or disappear: its async result lands back on this block.
+    let busy = matches!(state.link_phase, LinkPhase::Importing | LinkPhase::Saving)
+        && state.board_link_block == Some((section, index));
     let drag_origin = state.board_drag.map(|(_, from)| from);
-    let drag_target = state.board_drag.is_some()
+    let drag_target = state.board_drag.map(|(s, _)| s) == Some(section)
         && state.board_drag_target == Some(index)
         && drag_origin != Some(index);
-    let mut head = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            el().key(format!("block-drag-{section}-{index}"))
-                .role("button")
-                .label(format!("Block {} ziehen", index + 1))
-                .px(6.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(if drag_target {
-                    t.control_track
-                } else {
-                    t.control_off
-                })
-                .child(text("⠿").font(type_::BODY).color(t.text_secondary))
-                .on_drag(
-                    move |s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
-                        Phase::Down => s.begin_block_drag(section, index),
-                        Phase::Move => s.move_block_drag(d.dy, 56.0),
-                        Phase::Up => s.end_block_drag(d.cancelled()),
-                    },
-                ),
-        )
-        .child(
-            text(block.kind_label())
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .grow(1.0),
+    let mut handle = el()
+        .key(format!("block-drag-{section}-{index}"))
+        // Pointer-only affordance: ↑/↓ are the keyboard alternative, so the
+        // handle stays out of the accessibility tree.
+        .a11y_hidden()
+        .px(6.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if drag_target {
+            t.control_track
+        } else {
+            t.control_off
+        })
+        .child(text("⠿").font(type_::BODY).color(t.text_secondary));
+    if !busy {
+        handle = handle.on_drag(
+            move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => s.begin_block_drag(section, index),
+                Phase::Move => s.move_block_drag(d.dy, 56.0),
+                Phase::Up => {
+                    let cancelled = d.cancelled();
+                    let target = s.board_drag_target.unwrap_or(index);
+                    s.end_block_drag(cancelled);
+                    if !cancelled {
+                        tx.focus(format!("block-text-{section}-{target}"), false);
+                    }
+                }
+            },
         );
+    }
+    let mut head = row().w_full().gap(6.0).center_y().child(handle).child(
+        text(block.kind_label())
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .grow(1.0),
+    );
     if image {
         let focused = state.board_target == section && state.board_target_block == Some(index);
         head = head.child(
@@ -5078,7 +5091,7 @@ fn block_editor(
             action(
                 &format!("block-text-after-{section}-{index}"),
                 "＋ Text",
-                true,
+                !busy,
                 false,
                 t,
                 dark,
@@ -5088,31 +5101,40 @@ fn block_editor(
                 index + 1,
                 section + 1
             ))
-            .on_press(move |s: &mut State| s.insert_text_block_at(section, index + 1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.insert_text_block_at(section, index + 1);
+                tx.focus(format!("block-text-{section}-{}", index + 1), false);
+            }),
         )
         .child(
             action(
                 &format!("block-up-{section}-{index}"),
                 "↑",
-                index > 0,
+                index > 0 && !busy,
                 false,
                 t,
                 dark,
             )
             .label(format!("Block {} nach oben", index + 1))
-            .on_press(move |s: &mut State| s.move_block(section, index, -1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.move_block(section, index, -1);
+                tx.focus(format!("block-text-{section}-{}", index - 1), false);
+            }),
         )
         .child(
             action(
                 &format!("block-down-{section}-{index}"),
                 "↓",
-                index + 1 < count,
+                index + 1 < count && !busy,
                 false,
                 t,
                 dark,
             )
             .label(format!("Block {} nach unten", index + 1))
-            .on_press(move |s: &mut State| s.move_block(section, index, 1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.move_block(section, index, 1);
+                tx.focus(format!("block-text-{section}-{}", index + 1), false);
+            }),
         )
         .child(
             action(
@@ -5138,33 +5160,67 @@ fn block_editor(
             danger_action(
                 &format!("block-remove-{section}-{index}"),
                 "Entfernen",
-                true,
+                !busy,
                 t,
                 dark,
             )
             .label(format!("Block {} entfernen", index + 1))
-            .on_press(move |s: &mut State| s.remove_block(section, index)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.remove_block(section, index);
+                let focus = match s.board_sections.get(section) {
+                    Some(sec) if !sec.blocks.is_empty() => {
+                        format!("block-text-{section}-{}", index.min(sec.blocks.len() - 1))
+                    }
+                    // The last block is gone: the section's add actions are
+                    // what the user reaches next.
+                    _ => format!("block-text-{section}"),
+                };
+                tx.focus(focus, false);
+            }),
         );
     let mut card = col()
         .key(format!("block-{section}-{index}"))
+        .role("group")
+        .label(format!("Block {}: {}", index + 1, block.kind_label()))
         .w_full()
         .gap(4.0)
         .padding(8.0)
         .radius(8.0)
         .fill(if drag_target { t.control_track } else { t.card })
-        .on_key(move |s: &mut State, key: &KeyEvent, _: &mut Tx| {
-            s.handle_block_key(section, index, key)
-        })
-        .child(head);
+        .on_key(move |s: &mut State, key: &KeyEvent, tx: &mut Tx| {
+            if !s.handle_block_key(section, index, key) {
+                return false;
+            }
+            let last = s
+                .board_sections
+                .get(section)
+                .map_or(index, |sec| sec.blocks.len().saturating_sub(1));
+            let target = match &key.key {
+                Key::Up => index.saturating_sub(1),
+                Key::Down => (index + 1).min(last),
+                _ => index,
+            };
+            tx.focus(format!("block-text-{section}-{target}"), false);
+            true
+        });
+    if drag_target {
+        // Not only the colour: a line and words say where the block lands.
+        card = card.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().h(3.0).grow(1.0).radius(2.0).fill(accent(0, dark)))
+                .child(
+                    text("Einfügen hier")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    card = card.child(head);
     if image {
-        let pictures: Vec<String> = if block.asset_ids.is_empty() {
-            (!block.asset_id.is_empty())
-                .then(|| block.asset_id.clone())
-                .into_iter()
-                .collect()
-        } else {
-            block.asset_ids.clone()
-        };
+        let pictures = block.image_ids();
         if !pictures.is_empty()
             && let Some(cache) = state.images.as_ref()
         {
@@ -5206,7 +5262,15 @@ fn block_editor(
                 .on_press(move |s: &mut State| s.set_block_display(section, index, value)),
             );
         }
-        card = card.child(displays);
+        card = card.child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .role("group")
+                .label("Darstellung")
+                .child(caption("Darstellung", t))
+                .child(displays),
+        );
     }
     card = card.child(
         field(
@@ -5232,7 +5296,13 @@ fn block_editor(
         .on_edit(move |s: &mut State| &mut s.board_sections[section].blocks[index].text),
     );
     if link {
-        let busy = matches!(state.link_phase, LinkPhase::Importing | LinkPhase::Saving);
+        // The visible words are the start of the accessible name (WCAG 2.5.3)
+        // and the name carries the phase, so a reader hears the change.
+        let visible = if busy {
+            "Link abrufen läuft …"
+        } else {
+            "Link abrufen"
+        };
         card = card.child(
             row()
                 .w_full()
@@ -5242,13 +5312,18 @@ fn block_editor(
                 .child(
                     action(
                         &format!("block-link-fetch-{section}-{index}"),
-                        if busy { "Abrufen …" } else { "Link abrufen" },
+                        visible,
                         !busy,
                         false,
                         t,
                         dark,
                     )
-                    .label(format!("Bilder des Links in Block {} abrufen", index + 1))
+                    .label(format!(
+                        "{} – Block {}, Bereich {}",
+                        visible,
+                        index + 1,
+                        section + 1
+                    ))
                     .on_press(move |s: &mut State| s.start_board_link_import(section, index)),
                 )
                 .child(
@@ -5257,6 +5332,28 @@ fn block_editor(
                         .color(t.text_secondary)
                         .grow(1.0)
                         .shrink(),
+                ),
+        );
+        // A status node that exists for the whole life of the link block:
+        // only then does a reader announce the phase changes reliably.
+        let status = if state.board_link_block == Some((section, index)) {
+            match state.link_phase {
+                LinkPhase::Importing => "Link wird abgerufen …",
+                LinkPhase::Saving => "Wird gespeichert …",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        card = card.child(
+            el().key(format!("block-link-status-{section}-{index}"))
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .w_full()
+                .child(
+                    text(status.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
                 ),
         );
         if state.board_link_block == Some((section, index)) {
@@ -5277,27 +5374,10 @@ fn board_link_panel(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     }
     if phase == LinkPhase::Importing {
         card = card.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text("Link wird abgerufen …")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .grow(1.0),
-                )
-                .child(
-                    action("board-link-poll", "Erneut prüfen", true, false, t, dark)
-                        .on_press(|s: &mut State| s.poll_link_import()),
-                ),
-        );
-    }
-    if phase == LinkPhase::Saving {
-        card = card.child(
-            text("Wird gespeichert …")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            row().w_full().gap(8.0).center_y().child(
+                action("board-link-poll", "Erneut prüfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.poll_link_import()),
+            ),
         );
     }
     if let Some(error) = &state.link_error {
@@ -5346,6 +5426,13 @@ fn board_candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El
     for (index, candidate) in state.link_candidates.iter().enumerate() {
         picker = picker.child(candidate_row(state, candidate, index, scale, t, dark));
     }
+    picker = picker.child(
+        el().key("board-gallery-hint").role("note").child(
+            text("Galerie: 2–4 Bilder")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        ),
+    );
     picker.child(
         row()
             .w_full()
@@ -5374,6 +5461,7 @@ fn board_candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El
                     t,
                     dark,
                 )
+                .described_by("board-gallery-hint")
                 .on_press(|s: &mut State| {
                     s.link_as_gallery = true;
                     s.import_link_candidates();
@@ -5389,6 +5477,20 @@ fn board_candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El
 /// Adds ideas of the inbox to the target section as image or text blocks.
 fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     let has_sections = !state.board_sections.is_empty();
+    // A focused gallery shows how full it is: a fifth picture is dropped by
+    // the state, so the picker says the limit instead of failing silently.
+    let gallery_count = state
+        .board_target_block
+        .and_then(|index| {
+            state
+                .board_sections
+                .get(state.board_target)
+                .map(|sec| (sec, index))
+        })
+        .and_then(|(sec, index)| sec.blocks.get(index))
+        .filter(|block| block.kind == "gallery")
+        .map(|block| block.asset_ids.len().min(4));
+    let gallery_full = gallery_count == Some(4);
     let mut card = col()
         .key("board-idea-picker")
         .w_full()
@@ -5454,6 +5556,31 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                         .on_press(|s: &mut State| s.clear_board_block_target()),
                 ),
         );
+        if let Some(count) = gallery_count {
+            card = card.child(
+                el()
+                    .key("gallery-count")
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .w_full()
+                    .child(
+                        text(if gallery_full {
+                            format!(
+                                "Galerie: {count} von 4 Bildern – voll. Entferne ein Bild, um ein weiteres hinzuzufügen."
+                            )
+                        } else {
+                            format!("Galerie: {count} von 4 Bildern")
+                        })
+                        .font(type_::LABEL)
+                        .color(if gallery_full {
+                            t.text
+                        } else {
+                            t.text_secondary
+                        })
+                        .wrap(),
+                    ),
+            );
+        }
     }
     // The picker shares the inbox list: an active filter would hide material
     // without a way back on this page.
@@ -5512,7 +5639,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
             for idea in ideas {
                 let image_id = idea.id.clone();
                 let text_id = idea.id.clone();
-                let has_image = !idea.cover_asset_id.is_empty() && has_sections;
+                let has_image = !idea.cover_asset_id.is_empty() && has_sections && !gallery_full;
                 let mut material = row().w_full().gap(6.0).center_y().padding(4.0);
                 // The material shows its picture: a title alone hides what
                 // the moodboard will actually look like.
@@ -5590,6 +5717,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                             el().key(format!("picker-image-{}-{number}", idea.id))
                                 .role("button")
                                 .label(format!("Bild {} von {} verwenden", number + 1, idea.title))
+                                .disabled(gallery_full)
                                 .w(32.0)
                                 .h(32.0)
                                 .radius(6.0)

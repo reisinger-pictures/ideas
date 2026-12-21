@@ -141,7 +141,9 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 	images := 0
 	for _, sec := range snap.Sections {
 		sv := sectionView{Title: sec.Title}
-		for _, b := range sec.Blocks {
+		blocks := sec.Blocks
+		for i := 0; i < len(blocks); i++ {
+			b := blocks[i]
 			switch b.Kind {
 			case "text":
 				if strings.TrimSpace(b.Text) != "" {
@@ -149,6 +151,41 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 				}
 			case "image":
 				if b.AssetID == "" {
+					continue
+				}
+				if b.Display == "gallery" {
+					// A gallery is a run of image blocks. The shared caption is
+					// the figcaption on the first picture only, but every other
+					// member gets meaningful alt text too instead of none.
+					j := i
+					for j < len(blocks) && blocks[j].Kind == "image" && blocks[j].Display == "gallery" && blocks[j].AssetID != "" {
+						j++
+					}
+					shared := strings.TrimSpace(blocks[i].Text)
+					total := j - i
+					for k := i; k < j; k++ {
+						images++
+						alt, caption := "", ""
+						switch {
+						case k == i && shared != "":
+							caption = blocks[k].Text
+						case shared != "":
+							alt = shared
+						case total > 1:
+							alt = fmt.Sprintf("Galeriebild %d von %d", k-i+1, total)
+						default:
+							alt = fmt.Sprintf("Bild %d im Moodboard", images)
+						}
+						sv.Blocks = append(sv.Blocks, blockView{
+							Kind:     "image",
+							Text:     caption,
+							Alt:      alt,
+							ImageURL: mediaURL(blocks[k].AssetID),
+							AssetID:  blocks[k].AssetID,
+							Number:   images,
+						})
+					}
+					i = j - 1
 					continue
 				}
 				images++

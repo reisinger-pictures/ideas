@@ -71,6 +71,21 @@ impl BlockDraft {
         matches!(self.kind.as_str(), "image" | "gallery")
     }
 
+    /// Every picture of the block: the single asset and a gallery's list,
+    /// without repeats.
+    pub fn image_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        if !self.asset_id.is_empty() {
+            ids.push(self.asset_id.clone());
+        }
+        for id in &self.asset_ids {
+            if !id.is_empty() && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
     /// The German name of the block kind.
     pub fn kind_label(&self) -> &'static str {
         match self.kind.as_str() {
@@ -4301,6 +4316,32 @@ impl State {
         }
     }
 
+    /// The idea a board upload belongs to, if the board is linked to one.
+    pub fn board_upload_scope(&self) -> Option<String> {
+        self.board_scope_idea()
+    }
+
+    /// Appends one uploaded picture to the section it was dropped on. Answers
+    /// for a board the user has left meanwhile are ignored.
+    pub fn apply_dropped_board_image(&mut self, seq: u64, section: usize, asset: Asset) -> bool {
+        if seq != self.board_seq {
+            return false;
+        }
+        let Some(draft) = self.board_sections.get_mut(section) else {
+            return false;
+        };
+        draft.blocks.push(BlockDraft {
+            kind: "image".to_owned(),
+            asset_id: asset.id,
+            idea_id: asset.idea_id,
+            text: TextEdit::new(asset.original_name),
+            ..BlockDraft::default()
+        });
+        self.board_error = None;
+        self.board_saved = false;
+        true
+    }
+
     /// Moves one section by `delta` places; the draft keeps its text.
     pub fn move_section(&mut self, index: usize, delta: isize) {
         let target = index as isize + delta;
@@ -4311,6 +4352,14 @@ impl State {
             return;
         }
         self.board_sections.swap(index, target as usize);
+        // The open link import follows its section through the swap.
+        if let Some((link_section, block)) = self.board_link_block {
+            if link_section == index {
+                self.board_link_block = Some((target as usize, block));
+            } else if link_section == target as usize {
+                self.board_link_block = Some((index, block));
+            }
+        }
         self.board_target_block = None;
         self.board_saved = false;
     }
@@ -4329,6 +4378,14 @@ impl State {
             return;
         }
         self.board_sections.remove(index);
+        if let Some((link_section, block)) = self.board_link_block {
+            if link_section == index {
+                self.board_link_block = None;
+                self.reset_link_import();
+            } else if link_section > index {
+                self.board_link_block = Some((link_section - 1, block));
+            }
+        }
         if self.board_target >= self.board_sections.len() {
             self.board_target = self.board_sections.len().saturating_sub(1);
         }
@@ -4338,50 +4395,94 @@ impl State {
 
     /// Moves one block inside its section by `delta` places.
     pub fn move_block(&mut self, section: usize, block: usize, delta: isize) {
-        let Some(section) = self.board_sections.get_mut(section) else {
+        let Some(draft) = self.board_sections.get_mut(section) else {
             return;
         };
         let target = block as isize + delta;
-        if block >= section.blocks.len() || target < 0 || target as usize >= section.blocks.len() {
+        if block >= draft.blocks.len() || target < 0 || target as usize >= draft.blocks.len() {
             return;
         }
-        section.blocks.swap(block, target as usize);
+        draft.blocks.swap(block, target as usize);
+        // The open link import follows its block through the swap.
+        self.remap_link_block(section, |place| {
+            if place == block {
+                Some(target as usize)
+            } else if place == target as usize {
+                Some(block)
+            } else {
+                Some(place)
+            }
+        });
         self.board_target_block = None;
         self.board_saved = false;
+    }
+
+    /// Keeps the open link import on its block while blocks move, appear or
+    /// go. `remap` returns the block's new place, or None when it is gone.
+    fn remap_link_block(&mut self, section: usize, remap: impl Fn(usize) -> Option<usize>) {
+        let Some((link_section, block)) = self.board_link_block else {
+            return;
+        };
+        if link_section != section {
+            return;
+        }
+        match remap(block) {
+            Some(place) => self.board_link_block = Some((section, place)),
+            None => {
+                self.board_link_block = None;
+                self.reset_link_import();
+            }
+        }
     }
 
     /// Moves one block to an absolute place in its section; the drag & drop
     /// and the keyboard alternative both land here.
     pub fn move_block_to(&mut self, section: usize, from: usize, to: usize) {
-        let Some(section) = self.board_sections.get_mut(section) else {
+        let Some(draft) = self.board_sections.get_mut(section) else {
             return;
         };
-        if from >= section.blocks.len() {
+        if from >= draft.blocks.len() {
             return;
         }
-        let to = to.min(section.blocks.len() - 1);
+        let to = to.min(draft.blocks.len() - 1);
         if from == to {
             return;
         }
-        let block = section.blocks.remove(from);
-        section.blocks.insert(to, block);
+        let block = draft.blocks.remove(from);
+        draft.blocks.insert(to, block);
+        // The moved block keeps the open import, the blocks it passed shift.
+        self.remap_link_block(section, |place| {
+            if place == from {
+                Some(to)
+            } else if from < to && place > from && place <= to {
+                Some(place - 1)
+            } else if from > to && place >= to && place < from {
+                Some(place + 1)
+            } else {
+                Some(place)
+            }
+        });
         self.board_target_block = None;
         self.board_saved = false;
     }
 
     /// Inserts a text block at `index`, so it can sit between two images.
     pub fn insert_text_block_at(&mut self, section: usize, index: usize) {
-        let Some(section) = self.board_sections.get_mut(section) else {
+        let Some(draft) = self.board_sections.get_mut(section) else {
             return;
         };
-        let index = index.min(section.blocks.len());
-        section.blocks.insert(
+        let index = index.min(draft.blocks.len());
+        draft.blocks.insert(
             index,
             BlockDraft {
                 kind: "text".to_owned(),
                 ..BlockDraft::default()
             },
         );
+        self.remap_link_block(section, |place| {
+            Some(if place >= index { place + 1 } else { place })
+        });
+        self.board_target_block = None;
         self.board_saved = false;
     }
 
@@ -4398,23 +4499,6 @@ impl State {
             _ => String::new(),
         };
         self.board_saved = false;
-    }
-
-    /// Switches one picture block through single image, gallery and text.
-    pub fn cycle_block_display(&mut self, section: usize, block: usize) {
-        let Some(draft) = self
-            .board_sections
-            .get(section)
-            .and_then(|section| section.blocks.get(block))
-        else {
-            return;
-        };
-        let next = match draft.display.as_str() {
-            "" | "single" => "gallery",
-            "gallery" => "text",
-            _ => "",
-        };
-        self.set_block_display(section, block, next);
     }
 
     /// Alt+Up/Down moves the focused block instead of dragging it.
@@ -4483,11 +4567,17 @@ impl State {
     }
 
     pub fn remove_block(&mut self, section: usize, block: usize) {
-        let Some(section) = self.board_sections.get_mut(section) else {
+        let Some(draft) = self.board_sections.get_mut(section) else {
             return;
         };
-        if block < section.blocks.len() {
-            section.blocks.remove(block);
+        if block < draft.blocks.len() {
+            draft.blocks.remove(block);
+            // A removed link block closes its import; later blocks shift up.
+            self.remap_link_block(section, |place| match place.cmp(&block) {
+                std::cmp::Ordering::Less => Some(place),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(place - 1),
+            });
             self.board_target_block = None;
             self.board_saved = false;
         }
@@ -4602,14 +4692,16 @@ impl State {
                     }
                     block.asset_ids.push(asset);
                 }
+                // The gallery stays the target: the next picture joins it,
+                // and at four the picker shows why it is full.
             } else {
                 block.asset_id = asset;
+                self.board_target_block = None;
             }
             block.idea_id = idea.id;
             if block.text.text.trim().is_empty() {
                 block.text = TextEdit::new(idea.title);
             }
-            self.board_target_block = None;
             self.board_saved = false;
             return;
         }

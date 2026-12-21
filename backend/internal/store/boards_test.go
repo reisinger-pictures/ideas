@@ -122,17 +122,139 @@ func TestBoardWriteIsOwnerScoped(t *testing.T) {
 	}
 	foreignAsset := boardAsset(t, st, other.ID, foreignIdea.ID, "asset_foreign")
 	smuggled := []Section{{Blocks: []Block{{Kind: "image", AssetID: foreignAsset.ID}}}}
-	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, smuggled); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("board with a foreign asset = %v, want ErrNotFound", err)
+	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, smuggled); !errors.Is(err, ErrBlockAsset) {
+		t.Fatalf("board with a foreign asset = %v, want ErrBlockAsset", err)
 	}
 	// A gallery is validated picture by picture, not only by its lead.
 	smuggledGallery := []Section{{Blocks: []Block{{Kind: "gallery", AssetIDs: []string{asset.ID, foreignAsset.ID}}}}}
-	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, smuggledGallery); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("gallery with a foreign asset = %v, want ErrNotFound", err)
+	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, smuggledGallery); !errors.Is(err, ErrBlockAsset) {
+		t.Fatalf("gallery with a foreign asset = %v, want ErrBlockAsset", err)
 	}
 
 	// The owner's board is untouched by the failed writes.
 	if got, err := st.Board(ctx, owner.ID, board.ID); err != nil || len(got.Sections[0].Blocks) != 0 {
 		t.Fatalf("board changed by a foreign write: %+v err=%v", got.Sections, err)
+	}
+}
+
+// TestBoardAssetIDsFallbacks pins the documented read behaviour: an
+// unreadable gallery column is no pictures, and a dangling picture id (left by
+// an older database, before deletes cleaned the list) still reaches the owner.
+func TestBoardAssetIDsFallbacks(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "fallback@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Strand", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	first := boardAsset(t, st, owner.ID, idea.ID, "asset_kept")
+	second := boardAsset(t, st, owner.ID, idea.ID, "asset_gone")
+	board, err := st.CreateBoard(ctx, owner.ID, idea.ID, "Board", "")
+	if err != nil {
+		t.Fatalf("board: %v", err)
+	}
+
+	// A malformed column must not fail the whole board load.
+	if _, err := st.DB.Exec(`INSERT INTO blocks
+		(id, section_id, position, kind, text, pinned, display, asset_ids)
+		VALUES ('blk_malformed', ?, 0, 'gallery', 'Kaputt', 0, 'gallery', 'not json')`,
+		board.Sections[0].ID); err != nil {
+		t.Fatalf("insert malformed block: %v", err)
+	}
+	got, err := st.Board(ctx, owner.ID, board.ID)
+	if err != nil {
+		t.Fatalf("read board with malformed gallery: %v", err)
+	}
+	block := got.Sections[0].Blocks[0]
+	if block.Display != "gallery" || len(block.AssetIDs) != 0 {
+		t.Fatalf("malformed gallery = display %q ids %+v, want gallery and no pictures",
+			block.Display, block.AssetIDs)
+	}
+
+	// A dangling id stays stored data: the owner reads it, the publication
+	// resolves it and skips it (see the publication test).
+	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, []Section{{
+		Blocks: []Block{{Kind: "gallery", AssetIDs: []string{first.ID, second.ID}}},
+	}}); err != nil {
+		t.Fatalf("replace content: %v", err)
+	}
+	if _, err := st.DB.Exec(`DELETE FROM assets WHERE id = ?`, second.ID); err != nil {
+		t.Fatalf("delete asset behind the store: %v", err)
+	}
+	got, err = st.Board(ctx, owner.ID, board.ID)
+	if err != nil {
+		t.Fatalf("read board with a dangling id: %v", err)
+	}
+	ids := got.Sections[0].Blocks[0].AssetIDs
+	if len(ids) != 2 || ids[0] != first.ID || ids[1] != second.ID {
+		t.Fatalf("dangling gallery = %+v, want both stored ids", ids)
+	}
+}
+
+// TestDeleteAssetCleansGalleryIDs proves a normal delete no longer leaves its
+// id in the owner's gallery lists.
+func TestDeleteAssetCleansGalleryIDs(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "cleanup@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Strand", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	first := boardAsset(t, st, owner.ID, idea.ID, "asset_one")
+	second := boardAsset(t, st, owner.ID, idea.ID, "asset_two")
+	board, err := st.CreateBoard(ctx, owner.ID, idea.ID, "Board", "")
+	if err != nil {
+		t.Fatalf("board: %v", err)
+	}
+	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, []Section{{
+		Blocks: []Block{{Kind: "gallery", AssetIDs: []string{first.ID, second.ID}}},
+	}}); err != nil {
+		t.Fatalf("replace content: %v", err)
+	}
+	if _, err := st.DeleteAsset(ctx, owner.ID, second.ID); err != nil {
+		t.Fatalf("delete asset: %v", err)
+	}
+	got, err := st.Board(ctx, owner.ID, board.ID)
+	if err != nil {
+		t.Fatalf("read board: %v", err)
+	}
+	ids := got.Sections[0].Blocks[0].AssetIDs
+	if len(ids) != 1 || ids[0] != first.ID {
+		t.Fatalf("gallery after the delete = %+v, want only %s", ids, first.ID)
+	}
+}
+
+// TestReplaceBoardContentValidatesDisplayAndGallery is the store-side guard
+// behind the API: a display outside the editor's set and a gallery over four
+// pictures never reach the database.
+func TestReplaceBoardContentValidatesDisplayAndGallery(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "validate@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Strand", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	asset := boardAsset(t, st, owner.ID, idea.ID, "asset_validate")
+	board, err := st.CreateBoard(ctx, owner.ID, "", "Board", "")
+	if err != nil {
+		t.Fatalf("board: %v", err)
+	}
+	five := []string{asset.ID, asset.ID, asset.ID, asset.ID, asset.ID}
+	for name, sections := range map[string][]Section{
+		"display":  {{Blocks: []Block{{Kind: "image", AssetID: asset.ID, Display: "fullscreen"}}}},
+		"gallery":  {{Blocks: []Block{{Kind: "gallery", AssetIDs: five}}}},
+		"empty id": {{Blocks: []Block{{Kind: "gallery", AssetIDs: []string{""}}}}},
+	} {
+		if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, sections); err == nil {
+			t.Fatalf("%s: invalid block list was stored", name)
+		}
+	}
+	if err := st.ReplaceBoardContent(ctx, owner.ID, board.ID, nil, nil, []Section{{
+		Blocks: []Block{{Kind: "image", AssetID: asset.ID, Display: "text"}},
+	}}); err != nil {
+		t.Fatalf("valid display rejected: %v", err)
 	}
 }

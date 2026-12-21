@@ -482,6 +482,51 @@ mod web {
         parse::<AssetEnvelope>(&raw).map(|answer| answer.asset)
     }
 
+    /// Uploads files dropped on the board editor and appends them as image
+    /// blocks of the target section. Upload errors stay on the board.
+    pub fn upload_dropped_board_images(state: &mut State, files: Vec<JsValue>) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Some(idea_id) = state.board_upload_scope() else {
+            state.board_error = Some(
+                "Dieses Moodboard ist mit keiner Idee verknüpft. Füge zuerst eine Idee als Block hinzu."
+                    .to_owned(),
+            );
+            return;
+        };
+        if state.board_sections.get(state.board_target).is_none() {
+            state.board_error = Some("Lege zuerst einen Bereich an.".to_owned());
+            return;
+        }
+        let seq = state.board_seq;
+        let section = state.board_target;
+        wasm_bindgen_futures::spawn_local(async move {
+            for file in files {
+                match upload_asset(&csrf, &idea_id, file).await {
+                    Ok(asset) => {
+                        handle.update_if(move |s, _| {
+                            s.apply_dropped_board_image(seq, section, asset)
+                        });
+                    }
+                    Err(err) => {
+                        handle.update_if(move |s, _| {
+                            if s.board_seq != seq {
+                                return false;
+                            }
+                            s.board_error = Some(err.message());
+                            true
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     async fn create_idea(csrf: &str, submission: &CaptureSubmission) -> Result<Idea, ApiError> {
         let body = to_json(&submission.to_value()).map_err(|_| ApiError::Parse)?;
         let raw = send("POST", "/api/ideas", Some(csrf), Some(body), None).await?;

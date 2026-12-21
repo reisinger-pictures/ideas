@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -79,6 +80,11 @@ type Publication struct {
 
 // ErrRedAsset rejects a publication whose stand contains a red marked asset.
 var ErrRedAsset = errors.New("red asset cannot be published")
+
+// ErrBlockAsset rejects a board write whose block references an asset that is
+// missing or not the owner's. The API answers it with a 400, never with the
+// asset's existence.
+var ErrBlockAsset = errors.New("block asset is not the owner's")
 
 func (s *Store) CreateBoard(ctx context.Context, ownerID, ideaID, title, template string) (Board, error) {
 	id := NewID("board_")
@@ -218,8 +224,20 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 			return err
 		}
 		for bi, b := range sec.Blocks {
-			// Every referenced asset must be the owner's: a foreign id is a
-			// not-found board write, exactly like a foreign board id.
+			// Defense in depth behind the API: the display has no database
+			// constraint, and a gallery over the limit would break the guest
+			// layout. Direct SQL callers still bypass this.
+			switch b.Display {
+			case "", "single", "gallery", "text":
+			default:
+				return fmt.Errorf("block display %q is not supported", b.Display)
+			}
+			if len(b.AssetIDs) > 4 {
+				return fmt.Errorf("a gallery holds at most 4 images, got %d", len(b.AssetIDs))
+			}
+			// Every referenced asset must be the owner's: a foreign or
+			// unknown id is a bad block write (400), never a hint that the
+			// asset exists under someone else.
 			assetIDs := append([]string{}, b.AssetIDs...)
 			if b.AssetID != "" {
 				assetIDs = append(assetIDs, b.AssetID)
@@ -227,7 +245,7 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 			for _, assetID := range assetIDs {
 				var owner string
 				if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM assets WHERE id = ?`, assetID).Scan(&owner); err != nil || owner != ownerID {
-					return ErrNotFound
+					return ErrBlockAsset
 				}
 			}
 			var assetID any

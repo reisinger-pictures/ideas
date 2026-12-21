@@ -115,6 +115,8 @@ func TestBoardRejectsUnknownBlockShape(t *testing.T) {
 		{{"kind": "video", "text": "x"}},
 		{{"kind": "image", "display": "fullscreen"}},
 		{{"kind": "gallery", "asset_ids": []string{"a", "b", "c", "d", "e"}}},
+		{{"kind": "gallery", "asset_ids": []string{""}}},
+		{{"kind": "gallery", "asset_ids": []string{"asset_does_not_exist"}}},
 	} {
 		body := map[string]any{"sections": []map[string]any{{"title": "Kapitel", "blocks": blocks}}}
 		if resp := a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, body); resp.StatusCode != http.StatusBadRequest {
