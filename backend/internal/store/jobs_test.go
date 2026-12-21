@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mattn/go-sqlite3"
 )
 
 // dedupeMigration is the migration that scopes the job dedupe key to its
@@ -20,6 +22,10 @@ const dedupeMigration = "0009_jobs_dedupe_owner.sql"
 // resultMigration is the migration that makes a job result unique per idea,
 // revision and kind. The upgrade test builds a database as it looked before it.
 const resultMigration = "0010_ai_results_unique.sql"
+
+// ideaBindingMigration adds the idea foreign key to jobs by rebuilding the
+// table.
+const ideaBindingMigration = "0011_jobs_idea_binding.sql"
 
 // legacyStore creates a data directory with a database that has every
 // migration before `before` applied and recorded, then runs seed on it. A
@@ -80,6 +86,37 @@ func seedJob(t *testing.T, db *sql.DB, id, owner, key, status, payload, created 
 	}
 }
 
+func seedIdea(t *testing.T, db *sql.DB, id, owner string) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO ideas
+		(id, owner_id, title, body, status, favorite, archived, client_id, created_at, updated_at)
+		VALUES (?, ?, '', '', 'inbox', 0, 0, '', ?, ?)`, id, owner, Now(), Now()); err != nil {
+		t.Fatalf("seed idea %s: %v", id, err)
+	}
+}
+
+// jobIndexes lists the index names of the jobs table.
+func jobIndexes(t *testing.T, st *Store) map[string]bool {
+	t.Helper()
+	rows, err := st.DB.Query(`SELECT name FROM pragma_index_list('jobs')`)
+	if err != nil {
+		t.Fatalf("index list: %v", err)
+	}
+	defer rows.Close()
+	indexes := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan index: %v", err)
+		}
+		indexes[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("index list: %v", err)
+	}
+	return indexes
+}
+
 // An existing database keeps its jobs when 0009 replaces the global dedupe
 // index, and the same key then serves two owners.
 func TestDedupeMigrationKeepsJobsAndAllowsPerOwnerKeys(t *testing.T) {
@@ -112,22 +149,7 @@ func TestDedupeMigrationKeepsJobsAndAllowsPerOwnerKeys(t *testing.T) {
 	}
 
 	// The global index is replaced by the owner-scoped one.
-	rows, err := st.DB.Query(`SELECT name FROM pragma_index_list('jobs')`)
-	if err != nil {
-		t.Fatalf("index list: %v", err)
-	}
-	defer rows.Close()
-	indexes := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatalf("scan index: %v", err)
-		}
-		indexes[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("index list: %v", err)
-	}
+	indexes := jobIndexes(t, st)
 	if indexes["jobs_dedupe"] {
 		t.Fatalf("global dedupe index survived: %v", indexes)
 	}
@@ -506,5 +528,327 @@ func TestAIResultAndRevisionAreOwnerScoped(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("own results = %d, want 1", n)
+	}
+}
+
+// A job whose payload names an idea is bound to it: the idea id lands in the
+// column and deleting the idea removes the job, while unbound jobs survive.
+func TestJobIdeaBindingFollowsIdeaDeletion(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "binding@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Idea", "", "")
+	if err != nil {
+		t.Fatalf("create idea: %v", err)
+	}
+	bound, err := st.EnqueueJob(ctx, u.ID, "ai-variant", "ai:"+idea.ID,
+		map[string]any{"idea_id": idea.ID, "revision": 1})
+	if err != nil {
+		t.Fatalf("enqueue bound: %v", err)
+	}
+	free, err := st.EnqueueJob(ctx, u.ID, "internal", "free", map[string]string{"n": "1"})
+	if err != nil {
+		t.Fatalf("enqueue free: %v", err)
+	}
+
+	var stored sql.NullString
+	if err := st.DB.QueryRow(`SELECT idea_id FROM jobs WHERE id = ?`, bound.ID).Scan(&stored); err != nil {
+		t.Fatalf("read bound idea: %v", err)
+	}
+	if !stored.Valid || stored.String != idea.ID {
+		t.Fatalf("bound job idea = %+v, want %q", stored, idea.ID)
+	}
+	if err := st.DB.QueryRow(`SELECT idea_id FROM jobs WHERE id = ?`, free.ID).Scan(&stored); err != nil {
+		t.Fatalf("read free idea: %v", err)
+	}
+	if stored.Valid {
+		t.Fatalf("unbound job got idea %q, want NULL", stored.String)
+	}
+
+	if err := st.DeleteIdea(ctx, u.ID, idea.ID); err != nil {
+		t.Fatalf("delete idea: %v", err)
+	}
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE idea_id = ?`, idea.ID).Scan(&n); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("jobs of the deleted idea = %d, want 0", n)
+	}
+	if _, err := st.Job(ctx, u.ID, bound.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("bound job after idea deletion = %v, want ErrNotFound", err)
+	}
+	if _, err := st.Job(ctx, u.ID, free.ID); err != nil {
+		t.Fatalf("unbound job was deleted with the idea: %v", err)
+	}
+}
+
+// A job can never be bound to an idea that does not exist or belongs to
+// another account: the guard answers not-found and the foreign key is the
+// last line of defense.
+func TestJobIdeaBindingRejectsMissingOrForeignIdea(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "binding-a@example.test")
+	other := testUser(t, st, "binding-b@example.test")
+	otherIdea, err := st.CreateIdea(ctx, other.ID, "Other", "", "")
+	if err != nil {
+		t.Fatalf("create other idea: %v", err)
+	}
+
+	if _, err := st.EnqueueJob(ctx, u.ID, "k", "missing", map[string]string{"idea_id": "idea_missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("enqueue for a missing idea = %v, want ErrNotFound", err)
+	}
+	if _, err := st.EnqueueJob(ctx, u.ID, "k", "foreign", map[string]string{"idea_id": otherIdea.ID}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("enqueue for a foreign idea = %v, want ErrNotFound", err)
+	}
+	if _, err := st.RequeueJob(ctx, u.ID, "k", "missing-requeue", map[string]string{"idea_id": "idea_missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("requeue for a missing idea = %v, want ErrNotFound", err)
+	}
+
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE owner_id = ?`, u.ID).Scan(&n); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("rejected jobs were stored: %d", n)
+	}
+
+	// The database itself rejects a dangling reference even when a caller
+	// bypasses the guard.
+	_, err = st.DB.Exec(`INSERT INTO jobs (id, owner_id, idea_id, kind, payload, run_after, created_at, updated_at)
+		VALUES ('job_bad', ?, 'idea_missing', 'k', '{}', ?, ?, ?)`, u.ID, Now(), Now(), Now())
+	if err == nil {
+		t.Fatal("a job with a dangling idea id was accepted")
+	}
+}
+
+// Deleting an idea while its job runs removes the leased row. The worker's
+// lease and result writes then report a lost lease instead of leaving a
+// 'running' row without a lease or crashing on a missing row.
+func TestRunningJobDeletedWithItsIdea(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "running@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Idea", "", "")
+	if err != nil {
+		t.Fatalf("create idea: %v", err)
+	}
+	if _, err := st.EnqueueJob(ctx, u.ID, "ai-variant", "ai:"+idea.ID, map[string]string{"idea_id": idea.ID}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := st.DeleteIdea(ctx, u.ID, idea.ID); err != nil {
+		t.Fatalf("delete idea: %v", err)
+	}
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE id = ?`, claimed.ID).Scan(&n); err != nil {
+		t.Fatalf("count job: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("running job survived its idea: %d rows", n)
+	}
+	if err := st.RenewJobLease(ctx, claimed.ID, claimed.Attempts, time.Hour); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("renew deleted job = %v, want ErrLeaseLost", err)
+	}
+	if err := st.CompleteJob(ctx, claimed.ID, claimed.Attempts); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("complete deleted job = %v, want ErrLeaseLost", err)
+	}
+	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts, "boom"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("fail deleted job = %v, want ErrLeaseLost", err)
+	}
+	if err := st.ReleaseJob(ctx, claimed.ID, claimed.Attempts, time.Now()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("release deleted job = %v, want ErrLeaseLost", err)
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE status = 'running' AND lease_until IS NULL`).Scan(&n); err != nil {
+		t.Fatalf("count hanging jobs: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("running jobs without a lease = %d, want 0", n)
+	}
+}
+
+// An existing database keeps its jobs across the table rebuild, gets the idea
+// binding backfilled where the idea still exists, and keeps the indexes of
+// 0007/0009.
+func TestIdeaBindingMigrationRebuildsJobs(t *testing.T) {
+	ctx := context.Background()
+	dir := legacyStore(t, ideaBindingMigration, func(db *sql.DB) {
+		seedUser(t, db, "user_a")
+		seedUser(t, db, "user_b")
+		seedIdea(t, db, "idea_a", "user_a")
+		seedIdea(t, db, "idea_b", "user_b")
+		seedJob(t, db, "job_bound", "user_a", "bound", "pending", `{"idea_id":"idea_a"}`, Now())
+		// The idea of this job was deleted before the migration: it must not
+		// block the rebuild with a foreign key violation.
+		seedJob(t, db, "job_orphan", "user_a", "orphan", "pending", `{"idea_id":"idea_gone"}`, Now())
+		// A job of A that names B's idea must not bind to it.
+		seedJob(t, db, "job_foreign", "user_a", "foreign", "pending", `{"idea_id":"idea_b"}`, Now())
+		seedJob(t, db, "job_free", "user_a", "free", "done", `{"asset_id":"asset_a"}`, Now())
+	})
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("upgrade store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var total int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs`).Scan(&total); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if total != 4 {
+		t.Fatalf("jobs after the migration = %d, want 4 (none dropped)", total)
+	}
+	var bound sql.NullString
+	if err := st.DB.QueryRow(`SELECT idea_id FROM jobs WHERE id = 'job_bound'`).Scan(&bound); err != nil {
+		t.Fatalf("read bound idea: %v", err)
+	}
+	if !bound.Valid || bound.String != "idea_a" {
+		t.Fatalf("backfilled idea = %+v, want idea_a", bound)
+	}
+	// A job of a deleted or foreign idea stays unbound and is failed so it
+	// stops retrying; its old updated_at lets the retention remove it.
+	for _, id := range []string{"job_orphan", "job_foreign"} {
+		var idea sql.NullString
+		var status, lastError string
+		if err := st.DB.QueryRow(`SELECT idea_id, status, last_error FROM jobs WHERE id = ?`, id).Scan(&idea, &status, &lastError); err != nil {
+			t.Fatalf("read %s: %v", id, err)
+		}
+		if idea.Valid {
+			t.Fatalf("%s was bound to %q", id, idea.String)
+		}
+		if status != "failed" || lastError != "idea deleted" {
+			t.Fatalf("%s = %s/%q, want failed/idea deleted", id, status, lastError)
+		}
+	}
+
+	indexes := jobIndexes(t, st)
+	for _, want := range []string{"jobs_ready", "jobs_owner_running", "jobs_owner_dedupe", "jobs_idea"} {
+		if !indexes[want] {
+			t.Fatalf("index %s missing after the rebuild: %v", want, indexes)
+		}
+	}
+	var leftover int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'jobs_new'`).Scan(&leftover); err != nil {
+		t.Fatalf("look for jobs_new: %v", err)
+	}
+	if leftover != 0 {
+		t.Fatalf("rebuild table jobs_new survived the migration")
+	}
+
+	type fk struct{ table, onDelete string }
+	fks := map[string]fk{}
+	rows, err := st.DB.Query(`SELECT "table", "from", on_delete FROM pragma_foreign_key_list('jobs')`)
+	if err != nil {
+		t.Fatalf("foreign key list: %v", err)
+	}
+	for rows.Next() {
+		var table, from, onDelete string
+		if err := rows.Scan(&table, &from, &onDelete); err != nil {
+			t.Fatalf("scan foreign key: %v", err)
+		}
+		fks[from] = fk{table: table, onDelete: onDelete}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("foreign key list: %v", err)
+	}
+	rows.Close()
+	if got := fks["idea_id"]; got != (fk{"ideas", "CASCADE"}) {
+		t.Fatalf("idea_id foreign key = %+v, want ideas CASCADE", got)
+	}
+	if got := fks["owner_id"]; got != (fk{"users", "CASCADE"}) {
+		t.Fatalf("owner_id foreign key = %+v, want users CASCADE", got)
+	}
+
+	// Deleting the idea removes its job through the new foreign key.
+	if err := st.DeleteIdea(ctx, "user_a", "idea_a"); err != nil {
+		t.Fatalf("delete idea: %v", err)
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE id = 'job_bound'`).Scan(&total); err != nil {
+		t.Fatalf("count bound job: %v", err)
+	}
+	if total != 0 {
+		t.Fatalf("bound job survived its idea: %d", total)
+	}
+
+	// No row violates the rebuilt schema.
+	check, err := st.DB.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatalf("foreign key check: %v", err)
+	}
+	defer check.Close()
+	if check.Next() {
+		t.Fatal("foreign_key_check reported a violation")
+	}
+	if err := check.Err(); err != nil {
+		t.Fatalf("foreign key check: %v", err)
+	}
+}
+
+// A foreign key race on the idea binding is reported as not-found, while a
+// real database error and an unbound job keep their original error.
+func TestJobIdeaError(t *testing.T) {
+	fk := sqlite3.Error{Code: sqlite3.ErrConstraint, ExtendedCode: sqlite3.ErrConstraintForeignKey}
+	err := jobIdeaError(fk, "idea_x")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign key error = %v, want ErrNotFound", err)
+	}
+	var se sqlite3.Error
+	if !errors.As(err, &se) || se.ExtendedCode != sqlite3.ErrConstraintForeignKey {
+		t.Fatalf("foreign key error lost its cause: %v", err)
+	}
+	if got := jobIdeaError(fk, ""); got != fk {
+		t.Fatalf("unbound job error = %v, want the original %v", got, fk)
+	}
+	boom := errors.New("boom")
+	if got := jobIdeaError(boom, "idea_x"); !errors.Is(got, boom) {
+		t.Fatalf("other error = %v, want %v", got, boom)
+	}
+}
+
+// The retention only removes finished jobs past the cutoff: open work keeps
+// its row and its lease.
+func TestDeleteFinishedJobsKeepsOpenJobs(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "retention@example.test")
+	old := FormatTime(time.Now().Add(-2 * time.Hour))
+	seed := func(status, updated string) string {
+		t.Helper()
+		j, err := st.EnqueueJob(ctx, u.ID, "k", "", map[string]string{})
+		if err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+		if _, err := st.DB.Exec(`UPDATE jobs SET status = ?, updated_at = ? WHERE id = ?`, status, updated, j.ID); err != nil {
+			t.Fatalf("seed %s job: %v", status, err)
+		}
+		return j.ID
+	}
+	oldDone := seed("done", old)
+	oldFailed := seed("failed", old)
+	pending := seed("pending", old)
+	running := seed("running", old)
+	recentDone := seed("done", Now())
+
+	n, err := st.DeleteFinishedJobs(ctx, time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("delete finished jobs: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted %d jobs, want 2 (the old done and failed ones)", n)
+	}
+	for _, id := range []string{pending, running, recentDone} {
+		if _, err := st.Job(ctx, u.ID, id); err != nil {
+			t.Fatalf("job %s was deleted: %v", id, err)
+		}
+	}
+	for _, id := range []string{oldDone, oldFailed} {
+		if _, err := st.Job(ctx, u.ID, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("old finished job %s survived: %v", id, err)
+		}
 	}
 }

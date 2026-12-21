@@ -42,6 +42,9 @@ type Jobs struct {
 	// PerOwner caps concurrent jobs per owner (1..Slots) so one account
 	// cannot monopolize the queue.
 	PerOwner int
+	// Retention is how long finished (done or failed) jobs are kept before
+	// the worker deletes them. Zero keeps them forever.
+	Retention time.Duration
 }
 
 type OIDC struct {
@@ -116,8 +119,9 @@ func Load() (Config, error) {
 			ModelPath: env("IDEAS_WHISPER_MODEL", "/data/models/ggml-base.bin"),
 		},
 		Jobs: Jobs{
-			Slots:    envInt("IDEAS_JOB_SLOTS", 3),
-			PerOwner: envInt("IDEAS_JOB_PER_OWNER", 1),
+			Slots:     envInt("IDEAS_JOB_SLOTS", 3),
+			PerOwner:  envInt("IDEAS_JOB_PER_OWNER", 1),
+			Retention: duration("IDEAS_JOB_RETENTION", 7*24*time.Hour),
 		},
 	}
 	if u, err := url.Parse(c.PublicURL); err == nil && u.Scheme == "https" {
@@ -167,6 +171,9 @@ func (c Config) Validate() error {
 	}
 	if c.Jobs.PerOwner < 1 || c.Jobs.PerOwner > c.Jobs.Slots {
 		errs = append(errs, fmt.Errorf("IDEAS_JOB_PER_OWNER must be between 1 and IDEAS_JOB_SLOTS (%d), got %d", c.Jobs.Slots, c.Jobs.PerOwner))
+	}
+	if c.Jobs.Retention < 0 {
+		errs = append(errs, fmt.Errorf("IDEAS_JOB_RETENTION must not be negative, got %s", c.Jobs.Retention))
 	}
 	return errors.Join(errs...)
 }

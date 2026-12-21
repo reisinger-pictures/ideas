@@ -65,6 +65,7 @@ func run() error {
 		Logger:      logger,
 		Slots:       cfg.Jobs.Slots,
 		MaxPerOwner: cfg.Jobs.PerOwner,
+		Retention:   cfg.Jobs.Retention,
 		// A hanging provider is cut early; transcription keeps its long
 		// bound because it runs a local model.
 		KindTimeout: map[string]time.Duration{

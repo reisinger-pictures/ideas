@@ -157,9 +157,11 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 
 func (c *cappedBuffer) String() string { return c.buf.String() }
 
-// JobPayload is the transcribe job input.
+// JobPayload is the transcribe job input. IdeaID binds the job to its idea so
+// deleting the idea removes the job; the handler still works from the asset.
 type JobPayload struct {
 	AssetID string `json:"asset_id"`
+	IdeaID  string `json:"idea_id,omitempty"`
 }
 
 // Handler transcribes one audio asset and stores the text as an AI result of

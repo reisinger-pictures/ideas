@@ -109,6 +109,7 @@ Pflichtfelder werden beim Start geprüft.
 | `IDEAS_WHISPER_MODEL` | `/data/models/ggml-base.bin` | nein | Pfad zum lokalen Whisper-Modell. Das Modell wird **nicht** mitgeliefert. |
 | `IDEAS_JOB_SLOTS` | `3` | nein | Gleichzeitig laufende Hintergrundjobs (1..16). |
 | `IDEAS_JOB_PER_OWNER` | `1` | nein | Höchstens gleichzeitige Jobs pro Konto (1..`IDEAS_JOB_SLOTS`); unterhalb der Slot-Zahl kann ein Konto die Queue nicht monopolisieren. |
+| `IDEAS_JOB_RETENTION` | `168h` | nein | Aufbewahrung erledigter und fehlgeschlagener Jobs; der Worker löscht ältere Zeilen. Offene Jobs bleiben immer erhalten, `0` hebt die Aufbewahrung auf. |
 
 Hinweise:
 

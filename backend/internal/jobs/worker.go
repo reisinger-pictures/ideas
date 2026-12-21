@@ -47,6 +47,9 @@ type Worker struct {
 	// Breaker opens a circuit per job kind after repeated failures; an open
 	// circuit fails fast instead of holding a slot on a dead provider.
 	Breaker BreakerConfig
+	// Retention is how long finished jobs are kept; the worker deletes older
+	// done and failed rows. Zero keeps them forever.
+	Retention time.Duration
 
 	mu       sync.Mutex
 	breakers map[string]*breaker
@@ -101,9 +104,14 @@ func (w *Worker) jobTimeout(kind string) time.Duration {
 func (w *Worker) Run(ctx context.Context) {
 	log := w.logger()
 	slots := w.slots()
-	log.Info("job worker started", "slots", slots, "per_owner", w.perOwner())
+	log.Info("job worker started", "slots", slots, "per_owner", w.perOwner(), "retention", w.Retention)
 	defer log.Info("job worker stopped")
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.cleanupLoop(ctx)
+	}()
 	for i := 0; i < slots; i++ {
 		wg.Add(1)
 		go func() {
@@ -112,6 +120,47 @@ func (w *Worker) Run(ctx context.Context) {
 		}()
 	}
 	wg.Wait()
+}
+
+// cleanupEvery derives how often finished jobs are swept from the retention:
+// often enough to keep the table small, at most hourly so a week of retention
+// does not scan the table every few seconds, and never so fast that a test
+// with a short retention spins.
+func (w *Worker) cleanupEvery() time.Duration {
+	every := w.Retention / 4
+	if every > time.Hour {
+		every = time.Hour
+	}
+	if every < 50*time.Millisecond {
+		every = 50 * time.Millisecond
+	}
+	return every
+}
+
+// cleanupLoop deletes finished jobs older than the retention. It runs once
+// immediately (so a restarted worker cleans up on boot) and then on the
+// derived interval. It never touches pending or running jobs.
+func (w *Worker) cleanupLoop(ctx context.Context) {
+	if w.Retention <= 0 {
+		return
+	}
+	every := w.cleanupEvery()
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		n, err := w.Store.DeleteFinishedJobs(ctx, time.Now().Add(-w.Retention))
+		switch {
+		case err != nil && ctx.Err() == nil:
+			w.logger().Warn("delete finished jobs", "err", err)
+		case n > 0:
+			w.logger().Info("deleted finished jobs", "rows", n, "retention", w.Retention)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // loop is one worker slot: claim, run, repeat. Every slot claims its own job,
