@@ -183,6 +183,31 @@ fn element(rt: &Runtime<State>, key: &str) -> ElementInfo {
         .unwrap_or_else(|| panic!("missing {key}"))
 }
 
+/// The text the element keyed `key` or any of its descendants shows.
+fn element_text_tree(rt: &Runtime<State>, key: &str) -> String {
+    let elements = rt.elements();
+    let Some(index) = elements
+        .iter()
+        .position(|element| element.key.as_deref() == Some(key))
+    else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    for element in &elements {
+        let mut parent = element.parent;
+        while let Some(p) = parent {
+            if p == index {
+                if let Some(text) = &element.text {
+                    texts.push(text.clone());
+                }
+                break;
+            }
+            parent = elements[p].parent;
+        }
+    }
+    texts.join(" ")
+}
+
 #[test]
 fn logged_out_entry_does_not_offer_the_boards() {
     // The boards list needs a session; before the login the entry stays a
@@ -2181,6 +2206,22 @@ fn board_drafts_start_clean_and_track_every_edit() {
 }
 
 #[test]
+fn the_picker_target_follows_its_section_through_moves() {
+    let mut state = board_state();
+    state.set_board_target(0);
+    state.move_section(0, 1);
+    assert_eq!(state.board_target, 1, "the target moves with its section");
+    // Moving the other section swaps them back.
+    state.move_section(0, 1);
+    assert_eq!(state.board_target, 0);
+
+    // Removing a section before the target shifts it down.
+    state.set_board_target(1);
+    state.remove_section(0);
+    assert_eq!(state.board_target, 0);
+}
+
+#[test]
 fn board_sections_and_blocks_can_be_reordered_and_edited() {
     let mut state = board_state();
 
@@ -2303,13 +2344,29 @@ fn a_full_gallery_is_announced_in_the_picker() {
         asset_ids: vec!["asset_1".to_owned(); 4],
         ..BlockDraft::default()
     });
+    state.inbox = Load::Ready(vec![Idea {
+        image_asset_ids: vec!["asset_1".to_owned(), "asset_2".to_owned()],
+        ..covered_idea("idea_1", "Strand", "asset_1")
+    }]);
     let gallery = state.board_sections[0].blocks.len() - 1;
     state.focus_board_block(0, gallery);
     let mut rt = runtime(state);
     rt.frame(0.0);
+
+    let count = element_text_tree(&rt, "gallery-count");
+    assert!(count.contains("4 von 4"), "the count is shown: {count:?}");
     assert!(
-        rt.find("gallery-count").is_some(),
-        "the picker states how full the gallery is"
+        count.contains("voll"),
+        "the full message is shown: {count:?}"
+    );
+
+    // Full means the add controls refuse: the fifth picture never lands.
+    let blocks = rt.state.board_sections[0].blocks.len();
+    press(&mut rt, "idea-image-idea_1");
+    assert_eq!(rt.state.board_sections[0].blocks.len(), blocks);
+    assert_eq!(
+        rt.state.board_sections[0].blocks[gallery].asset_ids.len(),
+        4
     );
 }
 
@@ -2419,6 +2476,48 @@ fn a_dropped_picture_becomes_an_image_block() {
     let before = state.board_sections[0].blocks.len();
     assert!(!state.apply_dropped_board_image(3, 0, asset("asset_10")));
     assert_eq!(state.board_sections[0].blocks.len(), before);
+}
+
+#[test]
+fn a_drop_during_save_is_refused_with_a_status() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    state.board_busy = true;
+    let before = state.board_sections[0].blocks.len();
+    assert!(!state.apply_dropped_board_image(4, 0, asset("asset_9")));
+    assert_eq!(state.board_sections[0].blocks.len(), before);
+    assert!(
+        state
+            .board_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Wird gespeichert"),
+        "the refusal says why: {:?}",
+        state.board_error
+    );
+
+    // After the save answer the same drop lands.
+    state.board_busy = false;
+    assert!(state.apply_dropped_board_image(4, 0, asset("asset_9")));
+    assert_eq!(state.board_sections[0].blocks.len(), before + 1);
+}
+
+#[test]
+fn a_dropped_non_image_is_refused_with_a_status() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    let mut file = asset("asset_pdf");
+    file.kind = "document".to_owned();
+    assert!(state.apply_dropped_board_image(4, 0, file));
+    assert!(
+        state
+            .board_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Nur Bilddateien"),
+        "a non-image drop explains itself: {:?}",
+        state.board_error
+    );
 }
 
 #[test]

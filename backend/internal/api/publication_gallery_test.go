@@ -124,6 +124,49 @@ func TestPublishedGallerySharesEveryPictureInOrder(t *testing.T) {
 	}
 }
 
+// TestAdjacentGalleriesKeepTheirOwnCaptions proves two galleries in one
+// section are not merged into a single run: the second caption still reaches
+// the page as its own figcaption and alt text.
+func TestAdjacentGalleriesKeepTheirOwnCaptions(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Zwei Galerien")["id"].(string)
+	strandOne := uploadPicture(t, a, alice, ideaID, 1)
+	strandTwo := uploadPicture(t, a, alice, ideaID, 2)
+	bergOne := uploadPicture(t, a, alice, ideaID, 3)
+	bergTwo := uploadPicture(t, a, alice, ideaID, 4)
+
+	boardID := a.newBoard(alice, ideaID)
+	a.putBoard(alice, boardID, []map[string]any{{
+		"title": "Kapitel", "kind": "gallery",
+		"blocks": []map[string]any{
+			galleryBlock([]string{strandOne, strandTwo}, "Strand"),
+			galleryBlock([]string{bergOne, bergTwo}, "Berge"),
+		},
+	}})
+	published := a.publishBoardID(alice, boardID, "")
+	token := published["token"].(string)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+
+	snap, _ := publicationSnapshot(t, a, pubID)
+	wantText := []string{"Strand", "", "Berge", ""}
+	for i, want := range wantText {
+		if got := snap.Sections[0].Blocks[i].Text; got != want {
+			t.Fatalf("snapshot block %d caption = %q, want %q", i, got, want)
+		}
+	}
+
+	page := body(t, a.do(a.newClient(), http.MethodGet, "/p/"+token, nil, nil, ""))
+	for _, caption := range []string{"Strand", "Berge"} {
+		if n := strings.Count(page, "<figcaption>"+caption+"</figcaption>"); n != 1 {
+			t.Fatalf("%s figcaptions = %d, want 1: %s", caption, n, page)
+		}
+		if n := strings.Count(page, `alt="`+caption+`"`); n != 1 {
+			t.Fatalf("%s alt texts = %d, want 1: %s", caption, n, page)
+		}
+	}
+}
+
 // TestGalleryMarkBlocksAndKillsThePublication proves red and unapproved yellow
 // pictures are checked in every gallery position, and that a later mark kills
 // the frozen stand like the single-image case.

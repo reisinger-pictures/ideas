@@ -8,7 +8,7 @@ import (
 // boardEditorMigration rebuilds the blocks table to add the display switch and
 // a gallery's ordered picture ids. The upgrade test builds a database as it
 // looked before it.
-const boardEditorMigration = "0013_board_block_editor.sql"
+const boardEditorMigration = "0014_board_block_editor.sql"
 
 func seedBoardAsset(t *testing.T, db *sql.DB, id, owner, idea string) {
 	t.Helper()

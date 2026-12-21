@@ -1051,11 +1051,6 @@ impl Block {
         ])
     }
 
-    /// Whether the block shows pictures.
-    pub fn is_image(&self) -> bool {
-        matches!(self.kind.as_str(), "image" | "gallery")
-    }
-
     /// The German name of the block kind.
     pub fn kind_label(&self) -> &'static str {
         match self.kind.as_str() {

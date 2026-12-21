@@ -4,6 +4,7 @@ import {
   createBoard,
   createIdea,
   getBoard,
+  idOf,
   setBoardContent,
   testLogin,
   uniqueUser,
@@ -62,7 +63,7 @@ test.describe.serial('Moodboard-Blöcke', () => {
       body: 'Synthetische Wiese für den Drag-and-Drop-Test.',
     });
     const boardTitle = `Blöcke ${suffix}`;
-    const board = await createBoard(page.request, boardTitle, String(idea.id));
+    const board = await createBoard(page.request, boardTitle, idOf(idea));
 
     await openBoard(page, boardTitle);
 
@@ -94,12 +95,12 @@ test.describe.serial('Moodboard-Blöcke', () => {
       title: ideaTitle,
       body: 'Synthetisches Material für die Galerie.',
     });
-    const uploaded = await uploadAsset(page.request, String(idea.id), fixtures.normal);
+    const uploaded = await uploadAsset(page.request, idOf(idea), fixtures.normal);
     const assetID = String((uploaded.asset ?? uploaded).id);
     // A second picture gives the picker its image strip.
-    await uploadAsset(page.request, String(idea.id), fixtures.red);
+    await uploadAsset(page.request, idOf(idea), fixtures.red);
     const boardTitle = `Galerie ${suffix}`;
-    const board = await createBoard(page.request, boardTitle, String(idea.id));
+    const board = await createBoard(page.request, boardTitle, idOf(idea));
     // Four pictures fill the gallery; the ids repeat because only the limit
     // matters here.
     await setBoardContent(page.request, String(board.id), [
@@ -138,7 +139,7 @@ test.describe.serial('Moodboard-Blöcke', () => {
       body: 'Synthetische Idee für den Linkblock.',
     });
     const boardTitle = `Linkblock ${suffix}`;
-    await createBoard(page.request, boardTitle, String(idea.id));
+    await createBoard(page.request, boardTitle, idOf(idea));
 
     await openBoard(page, boardTitle);
     await page.getByRole('button', { name: 'Linkblock zu Bereich 1 hinzufügen', exact: true }).click();

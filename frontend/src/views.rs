@@ -2,8 +2,8 @@
 
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Align, Color, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el,
-    hex, row, text, text_input,
+    Align, Color, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
+    el, hex, row, text, text_input,
 };
 
 use crate::models::{
@@ -5220,28 +5220,33 @@ fn block_editor(
     }
     card = card.child(head);
     if image {
-        let pictures = block.image_ids();
-        if !pictures.is_empty()
-            && let Some(cache) = state.images.as_ref()
-        {
-            let size = if display == "gallery" || block.kind == "gallery" {
-                44.0
+        // "Nur Text" hides the picture on the stand; a strip here would make
+        // the chip look like a no-op.
+        if display != "text" {
+            let pictures = block.image_ids();
+            if !pictures.is_empty()
+                && let Some(cache) = state.images.as_ref()
+            {
+                let size = if display == "gallery" || block.kind == "gallery" {
+                    44.0
+                } else {
+                    56.0
+                };
+                let mut strip = row().w_full().gap(4.0);
+                for asset_id in pictures.iter().take(4) {
+                    let preview =
+                        cache.url(&format!("/api/assets/{asset_id}/preview"), size, scale);
+                    strip = strip.child(el().w(size).h(size).radius(8.0).pixels(preview.pixels()));
+                }
+                card = card.child(strip);
             } else {
-                56.0
-            };
-            let mut strip = row().w_full().gap(4.0);
-            for asset_id in pictures.iter().take(4) {
-                let preview = cache.url(&format!("/api/assets/{asset_id}/preview"), size, scale);
-                strip = strip.child(el().w(size).h(size).radius(8.0).pixels(preview.pixels()));
+                card = card.child(
+                    text("Noch kein Bild – wähle eins unten in der Materialauswahl.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
             }
-            card = card.child(strip);
-        } else {
-            card = card.child(
-                text("Noch kein Bild – wähle eins unten in der Materialauswahl.")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .wrap(),
-            );
         }
         let mut displays = row().w_full().gap(4.0).flex_wrap();
         for (value, label) in BLOCK_DISPLAYS {

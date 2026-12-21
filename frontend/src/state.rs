@@ -4327,6 +4327,17 @@ impl State {
         if seq != self.board_seq {
             return false;
         }
+        // The save answer replaces the drafts, so a picture appended while it
+        // is in flight would vanish silently. Say why instead.
+        if self.board_busy {
+            self.board_error =
+                Some("Wird gespeichert – das Bild kann gleich eingefügt werden.".to_owned());
+            return false;
+        }
+        if asset.kind != "image" {
+            self.board_error = Some("Nur Bilddateien können eingefügt werden.".to_owned());
+            return true;
+        }
         let Some(draft) = self.board_sections.get_mut(section) else {
             return false;
         };
@@ -4360,6 +4371,12 @@ impl State {
                 self.board_link_block = Some((index, block));
             }
         }
+        // The picker's target is a section too: it follows the moved one.
+        if self.board_target == index {
+            self.board_target = target as usize;
+        } else if self.board_target == target as usize {
+            self.board_target = index;
+        }
         self.board_target_block = None;
         self.board_saved = false;
     }
@@ -4385,6 +4402,11 @@ impl State {
             } else if link_section > index {
                 self.board_link_block = Some((link_section - 1, block));
             }
+        }
+        // The picker target follows its section: a removal before it shifts
+        // it down, and it never points past the last section.
+        if index < self.board_target {
+            self.board_target -= 1;
         }
         if self.board_target >= self.board_sections.len() {
             self.board_target = self.board_sections.len().saturating_sub(1);

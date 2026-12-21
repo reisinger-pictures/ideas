@@ -193,7 +193,7 @@ func (s *Store) DeleteAsset(ctx context.Context, ownerID, id string) (Asset, err
 	// A gallery keeps its pictures as JSON, where no foreign key can clear
 	// them: drop the deleted id from every stored list so the owner's board
 	// does not keep a picture that no longer exists.
-	if err := removeGalleryAssetID(ctx, tx, id); err != nil {
+	if err := removeGalleryAssetID(ctx, tx, ownerID, id); err != nil {
 		return Asset{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -202,11 +202,15 @@ func (s *Store) DeleteAsset(ctx context.Context, ownerID, id string) (Asset, err
 	return a, nil
 }
 
-// removeGalleryAssetID rewrites the gallery lists that still name assetID.
-// Rows whose JSON cannot be read are left alone; the board load already treats
-// them as empty.
-func removeGalleryAssetID(ctx context.Context, tx *sql.Tx, assetID string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, asset_ids FROM blocks WHERE asset_ids LIKE ?`, "%"+assetID+"%")
+// removeGalleryAssetID rewrites the deleting owner's gallery lists that still
+// name assetID. Rows whose JSON cannot be read are left alone; the board load
+// already treats them as empty.
+func removeGalleryAssetID(ctx context.Context, tx *sql.Tx, ownerID, assetID string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT b.id, b.asset_ids FROM blocks b
+		JOIN sections s ON s.id = b.section_id
+		JOIN boards bo ON bo.id = s.board_id
+		WHERE bo.owner_id = ? AND b.asset_ids LIKE ?`, ownerID, "%"+assetID+"%")
 	if err != nil {
 		return err
 	}
@@ -238,7 +242,11 @@ func removeGalleryAssetID(ctx context.Context, tx *sql.Tx, assetID string) error
 	}
 	rows.Close()
 	for _, c := range changes {
-		if _, err := tx.ExecContext(ctx, `UPDATE blocks SET asset_ids = ? WHERE id = ?`, c.raw, c.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE blocks SET asset_ids = ? WHERE id = ? AND section_id IN (
+				SELECT s.id FROM sections s JOIN boards bo ON bo.id = s.board_id
+				WHERE bo.owner_id = ?
+			)`, c.raw, c.id, ownerID); err != nil {
 			return err
 		}
 	}

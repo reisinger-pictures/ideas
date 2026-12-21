@@ -226,6 +226,63 @@ func TestDeleteAssetCleansGalleryIDs(t *testing.T) {
 	}
 }
 
+// TestDeleteAssetLeavesOtherOwnersGalleryIDs proves the cleanup stays inside
+// the deleting owner's boards: a foreign board that names the id in its JSON
+// column is not rewritten.
+func TestDeleteAssetLeavesOtherOwnersGalleryIDs(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "mine@example.test")
+	other := testUser(t, st, "other@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Strand", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	kept := boardAsset(t, st, owner.ID, idea.ID, "asset_kept")
+	gone := boardAsset(t, st, owner.ID, idea.ID, "asset_gone")
+	mine, err := st.CreateBoard(ctx, owner.ID, idea.ID, "Meins", "")
+	if err != nil {
+		t.Fatalf("board: %v", err)
+	}
+	if err := st.ReplaceBoardContent(ctx, owner.ID, mine.ID, nil, nil, []Section{{
+		Blocks: []Block{{Kind: "gallery", AssetIDs: []string{kept.ID, gone.ID}}},
+	}}); err != nil {
+		t.Fatalf("replace content: %v", err)
+	}
+	foreign, err := st.CreateBoard(ctx, other.ID, "", "Fremd", "")
+	if err != nil {
+		t.Fatalf("foreign board: %v", err)
+	}
+	var sectionID string
+	if err := st.DB.QueryRow(`SELECT id FROM sections WHERE board_id = ?`, foreign.ID).Scan(&sectionID); err != nil {
+		t.Fatalf("foreign section: %v", err)
+	}
+	if _, err := st.DB.Exec(`
+		INSERT INTO blocks (id, section_id, position, kind, asset_ids)
+		VALUES ('blk_foreign', ?, 0, 'gallery', ?)`, sectionID, `["`+gone.ID+`"]`); err != nil {
+		t.Fatalf("foreign block: %v", err)
+	}
+
+	if _, err := st.DeleteAsset(ctx, owner.ID, gone.ID); err != nil {
+		t.Fatalf("delete asset: %v", err)
+	}
+	mineAfter, err := st.Board(ctx, owner.ID, mine.ID)
+	if err != nil {
+		t.Fatalf("read board: %v", err)
+	}
+	ids := mineAfter.Sections[0].Blocks[0].AssetIDs
+	if len(ids) != 1 || ids[0] != kept.ID {
+		t.Fatalf("owner gallery after the delete = %+v, want only %s", ids, kept.ID)
+	}
+	var raw string
+	if err := st.DB.QueryRow(`SELECT asset_ids FROM blocks WHERE id = 'blk_foreign'`).Scan(&raw); err != nil {
+		t.Fatalf("read foreign block: %v", err)
+	}
+	if raw != `["`+gone.ID+`"]` {
+		t.Fatalf("foreign gallery was rewritten to %q", raw)
+	}
+}
+
 // TestReplaceBoardContentValidatesDisplayAndGallery is the store-side guard
 // behind the API: a display outside the editor's set and a gallery over four
 // pictures never reach the database.

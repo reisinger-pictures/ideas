@@ -212,7 +212,7 @@ pub fn install_file_drops(state: &State) {
     let _ = state;
 }
 
-/// The wake callback the page calls after a drop, kept alive for the app.
+// The wake callback the page calls after a drop, kept alive for the app.
 #[cfg(target_arch = "wasm32")]
 std::thread_local! {
     static WAKE: std::cell::RefCell<Option<wasm_bindgen::closure::Closure<dyn Fn()>>> =
@@ -225,10 +225,15 @@ pub fn poll_file_drops(state: &mut State) {
     #[cfg(target_arch = "wasm32")]
     {
         let files = js::take_dropped_files();
-        if files.length() == 0 {
+        let notice = js::take_drop_notice();
+        // Drops elsewhere in the app are discarded, notice included.
+        if !matches!(state.route, crate::models::Route::Board(_)) {
             return;
         }
-        if !matches!(state.route, crate::models::Route::Board(_)) {
+        if !notice.is_empty() {
+            state.board_error = Some(notice);
+        }
+        if files.length() == 0 {
             return;
         }
         let files: Vec<wasm_bindgen::JsValue> = files.iter().collect();
@@ -435,6 +440,8 @@ mod js {
         pub fn install_file_drops(wake: &js_sys::Function);
         #[wasm_bindgen(js_name = takeDroppedFiles)]
         pub fn take_dropped_files() -> js_sys::Array;
+        #[wasm_bindgen(js_name = takeDropNotice)]
+        pub fn take_drop_notice() -> String;
     }
 }
 

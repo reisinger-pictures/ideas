@@ -491,6 +491,11 @@ mod web {
         let Some(csrf) = state.csrf() else {
             return;
         };
+        if state.board_busy {
+            state.board_error =
+                Some("Wird gespeichert – das Bild kann gleich eingefügt werden.".to_owned());
+            return;
+        }
         let Some(idea_id) = state.board_upload_scope() else {
             state.board_error = Some(
                 "Dieses Moodboard ist mit keiner Idee verknüpft. Füge zuerst eine Idee als Block hinzu."
@@ -1676,7 +1681,7 @@ pub use web::{
     load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
     request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
     save_idea, save_layout, save_prep, save_tags, set_idea_favorite, start_dictation,
-    start_link_import, upload_link_screenshot,
+    start_link_import, upload_dropped_board_images, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

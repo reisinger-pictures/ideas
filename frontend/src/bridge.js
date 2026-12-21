@@ -442,8 +442,12 @@ export function pickFile(accept) {
   });
 }
 
+// A drop never queues more than a gallery can hold.
+const MAX_DROPPED_FILES = 4;
+
 // Files dropped on the app, waiting for Rust (`takeDroppedFiles`).
 const droppedFiles = [];
+let droppedNotice = '';
 let fileDropsInstalled = false;
 let wakeApp = null;
 
@@ -475,7 +479,18 @@ export function installFileDrops(wake) {
       // A focused field takes the drop as a paste (Rune's canvas listener).
       if (editing()) return;
       event.preventDefault();
-      for (const file of files) droppedFiles.push(file);
+      for (const file of files) {
+        if (file.type && !file.type.startsWith('image/')) {
+          droppedNotice = 'Nur Bilddateien können eingefügt werden.';
+          continue;
+        }
+        if (droppedFiles.length >= MAX_DROPPED_FILES) {
+          droppedNotice =
+            'Höchstens 4 Dateien auf einmal – die übrigen wurden nicht übernommen.';
+          break;
+        }
+        droppedFiles.push(file);
+      }
       if (wakeApp) wakeApp();
     },
     { capture: true },
@@ -485,6 +500,13 @@ export function installFileDrops(wake) {
 /// Hands the files dropped since the last call to Rust and clears the queue.
 export function takeDroppedFiles() {
   return droppedFiles.splice(0, droppedFiles.length);
+}
+
+/// The last refused drop's German message for Rust, cleared on read.
+export function takeDropNotice() {
+  const notice = droppedNotice;
+  droppedNotice = '';
+  return notice;
 }
 
 /// A UUID for the idempotent create request.
