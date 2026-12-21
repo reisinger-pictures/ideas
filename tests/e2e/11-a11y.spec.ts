@@ -156,7 +156,7 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     const title = `Übermütige Größe ${randomUUID().slice(0, 8)}`;
     const capture = await waitForTextbox(page, 'Neue Idee');
     await capture.fill(title);
-    await page.getByRole('button', { name: 'Speichern', exact: true }).click();
+    await page.getByRole('button', { name: 'Festhalten', exact: true }).click();
     await expect(ideaCard(page, title)).toBeVisible();
     // The confirmation is a live region, so a reader hears it without
     // moving focus to it.
