@@ -1,14 +1,23 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
+
+// roundTripFunc lets a test fail a request without a network.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestExecuteDispatchesByKind(t *testing.T) {
 	called := false
@@ -286,6 +295,67 @@ func TestKeepLeaseAbandonsAttemptWhenLeaseIsLost(t *testing.T) {
 	}
 	if got.Status != "running" || got.Attempts != second.Attempts || got.LastError != "" {
 		t.Fatalf("stale attempt changed the new run: %+v", got)
+	}
+}
+
+// A handler error that carries the request URL must not put its token into the
+// log or into jobs.last_error, which the owner can read. The host, the cause,
+// the job ID and the kind stay, so the failure is still diagnosable.
+func TestWorkerRedactsHandlerErrors(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	u := workerUser(t, st, "redact@example.test")
+	job, err := st.EnqueueJob(ctx, u.ID, "ai-variant", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	const tokenURL = "https://host/x?token=secret"
+	var logged bytes.Buffer
+	w := &Worker{
+		Store:  st,
+		Logger: slog.New(slog.NewTextHandler(&logged, nil)),
+		Handlers: map[string]Handler{"ai-variant": func(ctx context.Context, j store.Job) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL, nil)
+			if err != nil {
+				return err
+			}
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("connection refused")
+			})}
+			_, err = client.Do(req)
+			return err
+		}},
+	}
+	w.handle(ctx, claimed)
+
+	got, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if got.LastError == "" {
+		t.Fatal("last_error is empty, the failure must stay visible")
+	}
+	for _, leaked := range []string{"secret", "token="} {
+		if strings.Contains(got.LastError, leaked) {
+			t.Fatalf("last_error leaks %q: %q", leaked, got.LastError)
+		}
+		if strings.Contains(logged.String(), leaked) {
+			t.Fatalf("log leaks %q: %s", leaked, logged.String())
+		}
+	}
+	for _, want := range []string{"https://host", "connection refused"} {
+		if !strings.Contains(got.LastError, want) {
+			t.Fatalf("last_error = %q, want it to keep %q", got.LastError, want)
+		}
+	}
+	for _, want := range []string{job.ID, "ai-variant", "https://host"} {
+		if !strings.Contains(logged.String(), want) {
+			t.Fatalf("log = %q, want it to keep %q", logged.String(), want)
+		}
 	}
 }
 

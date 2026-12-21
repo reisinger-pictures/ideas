@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -83,6 +84,10 @@ func TestValidateAIBaseURL(t *testing.T) {
 		{"userinfo with password", "https://user:pass@ai.example.test/v1", false, "credentials"},
 		{"userinfo without password", "https://user@ai.example.test/v1", false, "credentials"},
 		{"userinfo on loopback in test mode", "http://user:pass@127.0.0.1/v1", true, "credentials"},
+		{"query token", "https://ai.example.test/v1?token=secret", false, "query"},
+		{"query token in test mode", "http://127.0.0.1:8080/v1?token=secret", true, "query"},
+		{"empty query", "https://ai.example.test/v1?", false, "query"},
+		{"fragment token", "https://ai.example.test/v1#token=secret", false, "query"},
 		{"relative", "ai.example.test/v1", false, "absolute"},
 		{"path only", "/v1", false, "absolute"},
 		{"broken", "https://[::1", false, "absolute"},
@@ -108,6 +113,22 @@ func TestValidateAIBaseURL(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "IDEAS_AI_BASE_URL") {
 				t.Fatalf("error for %q must name the field: %v", tc.baseURL, err)
+			}
+			// The rejected URL itself must never be echoed: it may carry the
+			// userinfo or token that caused the rejection.
+			if u, perr := url.Parse(tc.baseURL); perr == nil {
+				secrets := []string{u.RawQuery, u.Fragment}
+				if u.User != nil {
+					secrets = append(secrets, u.User.Username())
+					if pass, ok := u.User.Password(); ok {
+						secrets = append(secrets, pass)
+					}
+				}
+				for _, secret := range secrets {
+					if secret != "" && strings.Contains(err.Error(), secret) {
+						t.Fatalf("error for %q echoes %q: %v", tc.baseURL, secret, err)
+					}
+				}
 			}
 		})
 	}

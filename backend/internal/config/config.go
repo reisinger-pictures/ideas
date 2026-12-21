@@ -183,6 +183,12 @@ func validateAIBaseURL(raw string, testMode bool) error {
 	if u.User != nil {
 		return errors.New("IDEAS_AI_BASE_URL must not contain credentials; set IDEAS_AI_API_KEY instead")
 	}
+	// A query or fragment can carry a token that would end up in logs and in
+	// jobs.last_error through the HTTP client error. There is no use for one in
+	// a base URL: the adapter appends its own path.
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return errors.New("IDEAS_AI_BASE_URL must not contain a query or fragment (they would leak into logs); credentials belong in IDEAS_AI_API_KEY")
+	}
 	if strings.EqualFold(u.Scheme, "https") {
 		return nil
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/jobs"
+	"github.com/reisinger-pictures/ideas/backend/internal/redact"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
 
@@ -140,7 +141,9 @@ func (c *Client) Complete(ctx context.Context, system, user string, schema Schem
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/chat/completions", bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		// The parse error echoes the URL, which may carry userinfo or a query
+		// token. Redact it like the transport error below.
+		return nil, fmt.Errorf("AI request: %w", redact.Wrap(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -153,12 +156,13 @@ func (c *Client) Complete(ctx context.Context, system, user string, schema Schem
 	resp, err := client.Do(req)
 	if err != nil {
 		// Transport errors embed the request URL, which may carry a query
-		// token. Return the host and the cause only, never the full URL.
+		// token. Return the host and the redacted cause only, never the full
+		// URL; a redirect error can nest another URL in the cause.
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		return nil, fmt.Errorf("AI request to %s failed: %w", req.URL.Host, err)
+		return nil, fmt.Errorf("AI request to %s failed: %w", req.URL.Host, redact.Wrap(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

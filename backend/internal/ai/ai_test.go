@@ -106,6 +106,19 @@ func TestCompleteDoesNotLeakBaseURLInErrors(t *testing.T) {
 	}
 }
 
+// A base URL that http.NewRequest rejects must not be echoed either: its parse
+// error contains the full URL with the token.
+func TestCompleteDoesNotLeakBaseURLInRequestErrors(t *testing.T) {
+	c := New("https://host/%zz?token=secret", "", "test-model")
+	_, err := c.Complete(context.Background(), "s", "u", Schema{})
+	if err == nil {
+		t.Fatal("an invalid base URL must fail")
+	}
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "token=") {
+		t.Fatalf("error leaks the base URL: %v", err)
+	}
+}
+
 func TestHandlerStaleRevisionIsNoop(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
