@@ -38,7 +38,7 @@ umgesetzt.
 | Diktat | Lokale Transkription, kein stiller Cloud-Fallback | Bedienung im Ideendetail im Baum (#33); Transkription über `IDEAS_TRANSCRIBE_CMD`, Zuordnung zu Bildnotizen offen (#47) |
 | KI-Unterstützung | Titel, Tags, Zusammenfassung und kreative Varianten über Hans oder einen OpenAI-kompatiblen Adapter | Adapter, Jobs, KI-Karte und Variantenvergleich/-übernahme im Ideendetail im Baum (#44); Hans-Anbindung offen mangels Spezifikation (I10) |
 | Moodboards | Automatische Boards in Rune mit drei Vorlagen | Boards, Kapitel, Blöcke und die drei Vorlagen (Leitbild, Bildpaare, Ruhige Serie) im Baum (I11) |
-| Internes Teilen | Leserechte an benannte SSO-Konten, widerrufbar | Backend: Vergabe, Widerruf und schreibgeschützte Leseransicht im Baum (I12); Verwaltungsoberfläche offen (#48) |
+| Internes Teilen | Feingranulare Rechte an benannte SSO-Konten (Lesen, Kommentieren, Bearbeiten), widerrufbar; Zusammenarbeits-Kommentare | Backend: Vergabe/Änderung, Widerruf, Rechte-Matrix und Kommentare im Baum (I12/F06); Rune-Ansicht für Leser, Kommentatoren und Editoren im Baum; Personenvermerke vergeben nie Zugriff |
 | Veröffentlichungen | Unveränderlicher Stand, widerrufbarer Link mit Ablauf und optionalem Passwort, serverseitige Gastseiten | Im Baum: Eigentümer-Vorschau (HTML/PDF), Snapshot, Widerruf, Ablauf, Passwort, Gastseiten `/p/` und persönliche Einladungen `/i/` (I13) |
 | PDF-Export | PDF aus dem freigegebenen Stand, Schriften eingebettet | Im Baum, Download aus App und Gastseite; Layoutreihenfolge, Absätze und Bildumbrüche getestet (I14) |
 | Bildschutz | Rot = nie teilen/KI/Export; Gelb = nur anonymisierte Vorschau nach ausdrücklicher Freigabe durch den Eigentümer | Zentrale Durchsetzung in Import, KI, Gastseiten, Medien und PDF im Baum (I05); Gelb-Freigabe per API im Baum, Bedienoberfläche offen (#48) |
@@ -176,7 +176,8 @@ Dockerfile            mehrstufig: Rune/WASM, Go, Laufzeit
   weitergegeben werden. Die zentrale Durchsetzung in allen Ausgabepfaden ist im Baum (I05); die
   Gelb-Freigabe per Oberfläche ist noch offen (#48).
 - Jedes private Objekt gehört genau einem Eigentümer; Zugriffsprüfungen beginnen immer bei
-  diesem Feld. Interne Leserechte sind explizit, personengebunden und widerrufbar.
+  diesem Feld. Interne Rechte sind explizit, personen- und objektgebunden, gestuft
+  (Lesen, Kommentieren, Bearbeiten) und widerrufbar. Ein Personenvermerk allein öffnet nichts.
 - Öffentliche Gastseiten zeigen ausschließlich den veröffentlichten, unveränderlichen Stand.
   Bereits heruntergeladene PDFs oder Screenshots lassen sich nicht zurückholen.
 - Tokens, Dateinamen und GPS-Daten erscheinen nicht in Logs. Secrets gehören in `.env` oder

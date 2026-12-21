@@ -37,19 +37,22 @@ Entwicklungs-Host, Image `ideas:local` aus `main` (`f31fa4f`).
 
 | Pfad | Eigentümer | Leser (Grant) | Gast (Token) | Fremdes Konto | Nachweis |
 | --- | --- | --- | --- | --- | --- |
-| Idee lesen/ändern/löschen | ja | nur lesen | nein | 404 | `TestCrossAccountDenial`, `TestGrantListingAndRevocation` |
+| Idee lesen/ändern/löschen | ja | lesen; ändern mit `edit` | nein | 404 | `TestCrossAccountDenial`, `TestGrantListingAndRevocation`, `TestCollaborationPermissionMatrix` |
+| Zusammenarbeits-Kommentare | ja | lesen; schreiben mit `comment` | nein | 404 | `TestCollaborationPermissionMatrix`, `TestCollaborationCapabilityMatrix` |
 | Suche | ja | nein | nein | kein Treffer | `TestCrossAccountDenial` |
 | Original-Vorschau | ja | nur freigegebene | nur veröffentlicht | 404 | `TestCrossAccountDenial`, E2E `03-isolation`, `05-privacy` |
 | Gelb ohne Freigabe | ja | nein | nein | nein | E2E `08-yellow-approval` |
 | Rot | ja (Original und Vorschau) | nein | nein | nein | E2E `05-privacy`, `TestPublishRaceRedMark` |
-| Kommentare, Tags, Grants, Person-Links | ja | nein | nein | 404 | `TestCrossAccountDenial` |
+| Bildnotizen, Tags, Grants, Person-Links | ja | nein | nein | 404 | `TestCrossAccountDenial` |
 | Board/öffentliche Seite/PDF | ja | nein | mit Token | 404 | `TestCrossAccountDenial`, `publication_test.go` |
 | KI-Aufruf | ja, nur Text (Titel, Notiz, Tags) | nein | nein | nein | `backend/internal/ai` Tests, `TestAIRequestIsOwnerBoundAndRevisionBound` |
 | Logs | keine Dateinamen, kein GPS | | | | `media` Tests, `TestCrossAccountDenial` ohne Leck |
 
 Der Leser-Blick enthält bewusst weder `original_name`, `sha256`,
-`stored_name`, `owner_id` noch `grants`, `person_links`, `comments`,
-`sources` oder `ai_results` (`TestCrossAccountDenial`).
+`stored_name`, `owner_id` noch `grants`, `person_links`, `comments` (private
+Bildnotizen), `sources` oder `ai_results` (`TestCrossAccountDenial`). Die
+Zusammenarbeits-Kommentare (`idea_comments`) sehen alle Konten mit Zugriff;
+ein Personenvermerk ohne Grant ändert daran nichts.
 
 ## Neustart und Wiederherstellung
 

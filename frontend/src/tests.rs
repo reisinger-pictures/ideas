@@ -12,9 +12,9 @@ use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section,
-    Session, Source, User, split_tags,
+    INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, Invitation, InvitationFeedback, Invited,
+    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published,
+    Route, Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -627,6 +627,7 @@ fn detail_state() -> State {
                 avoid: "Vermeiden".to_owned(),
             },
         )]),
+        idea_comments: Vec::new(),
         ai_results: Vec::new(),
         grants: Vec::new(),
     };
@@ -668,12 +669,88 @@ fn reader_detail_renders_text_instead_of_editors() {
         "detail-delete",
         "grant-email",
         "comment-asset_1-take",
+        "idea-comment-input",
     ] {
         assert!(
             rt.find(absent).is_none(),
             "{absent} must not render for a reader"
         );
     }
+}
+
+#[test]
+fn commenter_sees_the_discussion_and_may_write_but_not_edit() {
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.role = "comment".to_owned();
+        detail.idea_comments.push(IdeaComment {
+            id: "c1".to_owned(),
+            author_email: "owner@example.test".to_owned(),
+            body: "interner Kommentar".to_owned(),
+            ..IdeaComment::default()
+        });
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("idea-comments").is_some());
+    assert!(rt.find("idea-comment-c1").is_some());
+    assert!(rt.find("idea-comment-input").is_some());
+    assert!(rt.find("idea-comment-send").is_some());
+    assert!(rt.find("detail-title-readonly").is_some());
+    assert!(rt.find("detail-save").is_none());
+
+    rt.state.idea_comment_draft.replace_text("Neue Frage");
+    rt.state.add_idea_comment();
+    assert!(rt.state.idea_comment_busy);
+    let seq = rt.state.idea_comment_seq;
+    let comment = IdeaComment {
+        id: "c2".to_owned(),
+        author_email: "kommentar@example.test".to_owned(),
+        body: "Neue Frage".to_owned(),
+        ..IdeaComment::default()
+    };
+    assert!(rt.state.apply_idea_comment(seq, Ok(comment)));
+    assert!(!rt.state.idea_comment_busy);
+    assert!(rt.state.idea_comment_draft.text.is_empty());
+    assert_eq!(
+        rt.state.detail.ready().expect("detail").idea_comments.len(),
+        2
+    );
+}
+
+#[test]
+fn editor_edits_but_never_manages_grants_or_deletes() {
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.role = "edit".to_owned();
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("detail-title").is_some());
+    assert!(rt.find("detail-save").is_some());
+    assert!(rt.find("idea-comment-input").is_some());
+    assert!(rt.find("grant-email").is_none());
+    assert!(rt.find("detail-delete").is_none());
+    assert!(rt.find("detail-archive").is_none());
+    assert!(rt.find("reader-note").is_none());
+}
+
+#[test]
+fn a_read_grant_sees_comments_but_gets_no_composer() {
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.idea_comments.push(IdeaComment {
+            id: "c1".to_owned(),
+            author_email: "owner@example.test".to_owned(),
+            body: "interner Kommentar".to_owned(),
+            ..IdeaComment::default()
+        });
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("idea-comments").is_some());
+    assert!(rt.find("idea-comment-c1").is_some());
+    assert!(rt.find("idea-comment-input").is_none());
 }
 
 #[test]
@@ -1614,12 +1691,15 @@ fn grants_are_added_listed_and_revoked() {
     assert!(!rt.state.grant_busy);
 
     rt.state.grant_email.replace_text(" Leser@Example.Test ");
+    rt.state.set_grant_capability("edit");
+    assert_eq!(rt.state.grant_capability, "edit");
     rt.state.add_grant();
     assert!(rt.state.grant_busy);
     let seq = rt.state.grant_seq;
     let created = Grant {
         user_id: "user_2".to_owned(),
         email: "leser@example.test".to_owned(),
+        capability: "edit".to_owned(),
         ..Grant::default()
     };
     assert!(rt.state.apply_grant_created(seq, Ok(created)));
@@ -1629,6 +1709,7 @@ fn grants_are_added_listed_and_revoked() {
     assert_eq!(detail.grants.len(), 1);
     assert!(detail.grants[0].is_active());
     assert_eq!(detail.grants[0].email, "leser@example.test");
+    assert_eq!(detail.grants[0].capability_label(), "Bearbeiten");
 
     // A failed revoke keeps the grant active and shows the error.
     rt.state.revoke_grant("user_2");

@@ -134,9 +134,12 @@ type ideaDetail struct {
 	Sources        []map[string]string          `json:"sources,omitempty"`
 	LinkCandidates []store.LinkCandidate        `json:"link_candidates,omitempty"`
 	Comments       map[string]map[string]string `json:"comments,omitempty"`
-	AIResults      []map[string]any             `json:"ai_results,omitempty"`
-	Grants         []map[string]string          `json:"grants,omitempty"`
-	PersonLinks    []store.PersonLink           `json:"person_links,omitempty"`
+	// IdeaComments is the collaboration discussion, visible to every account
+	// with read access. Comments holds the owner-only notes on assets.
+	IdeaComments []store.IdeaComment `json:"idea_comments,omitempty"`
+	AIResults    []map[string]any    `json:"ai_results,omitempty"`
+	Grants       []map[string]string `json:"grants,omitempty"`
+	PersonLinks  []store.PersonLink  `json:"person_links,omitempty"`
 }
 
 // setCover names the first shareable image of the idea, so the detail page
@@ -182,6 +185,22 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail := ideaDetail{Idea: idea, Role: "reader", Assets: []store.Asset{}}
+	if !owner {
+		capability, _, err := s.store.IdeaAccess(r.Context(), user.ID, id)
+		if err != nil {
+			s.failStore(w, r, err)
+			return
+		}
+		detail.Role = string(capability)
+		if capability == store.CapabilityRead {
+			// Keep the established reader role name for read-only grants.
+			detail.Role = "reader"
+		}
+	}
+	if detail.IdeaComments, err = s.store.IdeaComments(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
 	if !owner {
 		assets, err := s.store.SharedAssets(r.Context(), id)
 		if err != nil {
@@ -248,7 +267,12 @@ type updateIdeaRequest struct {
 func (s *Server) patchIdea(w http.ResponseWriter, r *http.Request) {
 	user := session(r).User
 	id := r.PathValue("id")
-	current, err := s.store.GetIdea(r.Context(), user.ID, id)
+	// Shared editing is an explicit edit grant; the owner always has it.
+	if _, _, err := s.store.RequireIdeaCapability(r.Context(), user.ID, id, store.CapabilityEdit); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	current, _, err := s.store.GetIdeaReadable(r.Context(), user.ID, id)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
@@ -282,7 +306,7 @@ func (s *Server) patchIdea(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusBadRequest, "invalid_input", "title or body is too long")
 		return
 	}
-	updated, err := s.store.UpdateIdea(r.Context(), user.ID, id, title, body, status, favorite, archived, user.ID)
+	updated, err := s.store.UpdateIdea(r.Context(), user.ID, id, title, body, status, favorite, archived)
 	if err != nil {
 		s.failStore(w, r, err)
 		return
@@ -359,6 +383,8 @@ func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 
 type grantRequest struct {
 	Email string `json:"email"`
+	// Capability is "read", "comment" or "edit"; empty means read.
+	Capability string `json:"capability"`
 }
 
 // listGrants returns the grants of one idea to its owner. Readers and other
@@ -390,6 +416,15 @@ func (s *Server) createGrant(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusBadRequest, "invalid_input", "email is required")
 		return
 	}
+	capability := store.CapabilityRead
+	if raw := strings.ToLower(strings.TrimSpace(req.Capability)); raw != "" {
+		parsed, ok := store.ParseCapability(raw)
+		if !ok {
+			s.fail(w, r, http.StatusBadRequest, "invalid_capability", "capability must be read, comment or edit")
+			return
+		}
+		capability = parsed
+	}
 	if _, err := s.store.GetIdea(r.Context(), user.ID, id); err != nil {
 		s.failStore(w, r, err)
 		return
@@ -406,11 +441,13 @@ func (s *Server) createGrant(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := s.store.Grant(r.Context(), user.ID, id, grantee.ID); err != nil {
+	if err := s.store.Grant(r.Context(), user.ID, id, grantee.ID, capability); err != nil {
 		s.failStore(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"user_id": grantee.ID, "email": grantee.Email})
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"user_id": grantee.ID, "email": grantee.Email, "capability": string(capability),
+	})
 }
 
 func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request) {
@@ -476,4 +513,43 @@ func (s *Server) commentAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"raw": req.Raw, "take": req.Take, "change": req.Change, "avoid": req.Avoid})
+}
+
+type ideaCommentRequest struct {
+	Body string `json:"body"`
+}
+
+// listIdeaComments serves the collaboration discussion to every granted
+// capability; accounts without access get the same 404 as for the idea.
+func (s *Server) listIdeaComments(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	comments, err := s.store.IdeaComments(r.Context(), user.ID, id)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"idea_comments": comments})
+}
+
+// addIdeaComment needs at least comment access. A read-only grant is refused,
+// so the server never trusts the visible composer alone.
+func (s *Server) addIdeaComment(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	id := r.PathValue("id")
+	var req ideaCommentRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	body := strings.TrimSpace(req.Body)
+	if body == "" || len([]rune(body)) > 4000 {
+		s.fail(w, r, http.StatusBadRequest, "invalid_input", "comment must be 1 to 4000 characters")
+		return
+	}
+	comment, err := s.store.AddIdeaComment(r.Context(), user.ID, id, body)
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"comment": comment})
 }

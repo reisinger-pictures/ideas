@@ -333,12 +333,24 @@ pub struct Grant {
     pub email: String,
     /// Only some answers carry a display name; empty otherwise.
     pub display_name: String,
+    /// What the grant allows: "read", "comment" or "edit". An older answer
+    /// without the field is read-only.
+    pub capability: String,
     pub revoked_at: String,
 }
 
 impl Grant {
     pub fn is_active(&self) -> bool {
         self.revoked_at.is_empty()
+    }
+
+    /// The German label of the granted capability.
+    pub fn capability_label(&self) -> &'static str {
+        match self.capability.as_str() {
+            "comment" => "Kommentieren",
+            "edit" => "Bearbeiten",
+            _ => "Lesen",
+        }
     }
 
     /// The name shown in the grant list: display name with email, else email.
@@ -358,7 +370,28 @@ impl FromJson for Grant {
             user_id: string_field(value, "user_id"),
             email: string_field(value, "email"),
             display_name: string_field(value, "display_name"),
+            capability: string_field(value, "capability"),
             revoked_at: string_field(value, "revoked_at"),
+        })
+    }
+}
+
+/// One collaboration comment on an idea (`idea_comments` of the detail).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdeaComment {
+    pub id: String,
+    pub author_email: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+impl FromJson for IdeaComment {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            author_email: string_field(value, "author_email"),
+            body: string_field(value, "body"),
+            created_at: string_field(value, "created_at"),
         })
     }
 }
@@ -669,15 +702,38 @@ pub struct IdeaDetail {
     pub sources: Vec<Source>,
     pub link_candidates: Vec<LinkCandidate>,
     pub comments: HashMap<String, AssetComment>,
+    /// Collaboration discussion; every account with access receives it.
+    pub idea_comments: Vec<IdeaComment>,
     pub ai_results: Vec<AIResult>,
-    /// Read grants; only the owner receives them.
+    /// Grants; only the owner receives them.
     pub grants: Vec<Grant>,
 }
 
 impl IdeaDetail {
-    /// Whether the account may edit and delete this idea.
+    /// Whether the account owns the idea: grants, deletion and boards stay
+    /// with it.
     pub fn is_owner(&self) -> bool {
         self.role == "owner"
+    }
+
+    /// Whether the account may edit the idea text: the owner or an edit grant.
+    pub fn can_edit(&self) -> bool {
+        matches!(self.role.as_str(), "owner" | "edit")
+    }
+
+    /// Whether the account may write a collaboration comment.
+    pub fn can_comment(&self) -> bool {
+        matches!(self.role.as_str(), "owner" | "edit" | "comment")
+    }
+
+    /// German label of the current role.
+    pub fn role_label(&self) -> &'static str {
+        match self.role.as_str() {
+            "owner" => "Eigene Idee",
+            "edit" => "Geteilte Idee – Bearbeiten",
+            "comment" => "Geteilte Idee – Kommentieren",
+            _ => "Geteilte Idee – nur lesbar",
+        }
     }
 
     /// Newest revision of the idea; AI results of another revision are stale.
@@ -749,6 +805,11 @@ impl FromJson for IdeaDetail {
                 .transpose()?
                 .unwrap_or_default(),
             comments,
+            idea_comments: value
+                .get("idea_comments")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
             ai_results: value
                 .get("ai_results")
                 .map(Vec::from_json)
@@ -1738,19 +1799,60 @@ mod tests {
     #[test]
     fn detail_parses_grants_with_their_state() {
         let raw = r#"{"idea":{"id":"idea_1"},"grants":[
-            {"user_id":"user_2","email":"leser@example.test","revoked_at":""},
+            {"user_id":"user_2","email":"leser@example.test","capability":"comment","revoked_at":""},
             {"user_id":"user_3","email":"alt@example.test","revoked_at":"2026-01-01T00:00:00Z"}
         ]}"#;
         let detail: IdeaDetail = parse_json(raw).expect("detail");
         assert_eq!(detail.grants.len(), 2);
         assert!(detail.grants[0].is_active());
         assert_eq!(detail.grants[0].label(), "leser@example.test");
+        assert_eq!(detail.grants[0].capability_label(), "Kommentieren");
+        // An older answer without a capability stays read-only.
+        assert_eq!(detail.grants[1].capability_label(), "Lesen");
         assert!(!detail.grants[1].is_active());
 
         let named: Grant =
             parse_json(r#"{"user_id":"user_4","email":"anna@example.test","display_name":"Anna"}"#)
                 .expect("grant");
         assert_eq!(named.label(), "Anna (anna@example.test)");
+    }
+
+    #[test]
+    fn roles_decide_edit_and_comment_rights() {
+        let detail = |role: &str| -> IdeaDetail {
+            parse_json(&format!(
+                r#"{{"idea":{{"id":"idea_1"}},"role":"{role}","idea_comments":[
+                    {{"id":"c1","author_email":"anna@example.test","body":"Hallo"}}
+                ]}}"#
+            ))
+            .expect("detail")
+        };
+        let owner = detail("owner");
+        assert!(owner.is_owner());
+        assert!(owner.can_edit());
+        assert!(owner.can_comment());
+        assert_eq!(owner.role_label(), "Eigene Idee");
+
+        let editor = detail("edit");
+        assert!(!editor.is_owner());
+        assert!(editor.can_edit());
+        assert!(editor.can_comment());
+        assert_eq!(editor.role_label(), "Geteilte Idee – Bearbeiten");
+
+        let commenter = detail("comment");
+        assert!(!commenter.can_edit());
+        assert!(commenter.can_comment());
+        assert_eq!(commenter.role_label(), "Geteilte Idee – Kommentieren");
+        assert_eq!(commenter.idea_comments.len(), 1);
+        assert_eq!(commenter.idea_comments[0].body, "Hallo");
+
+        // A plain read grant and an unknown role grant nothing beyond reading.
+        for role in ["read", "reader", ""] {
+            let reader = detail(role);
+            assert!(!reader.can_edit(), "{role} must not edit");
+            assert!(!reader.can_comment(), "{role} must not comment");
+            assert_eq!(reader.role_label(), "Geteilte Idee – nur lesbar");
+        }
     }
 
     #[test]

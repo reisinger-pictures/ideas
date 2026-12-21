@@ -7,8 +7,8 @@ use rune::{
 };
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
-    STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, split_tags, status_label,
+    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, IdeaComment, LinkCandidate, Load,
+    Route, STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, split_tags, status_label,
     template_label,
 };
 use crate::state::{
@@ -1718,6 +1718,7 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             body = body.child(
                 content
                     .child(ai_results_section(detail, t, dark))
+                    .child(idea_comments_section(state, detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark))
                     .child(takeaways_section(detail, t)),
@@ -1729,9 +1730,10 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
 
 fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
     let owner = detail.is_owner();
+    let can_edit = detail.can_edit();
     let dirty = state.detail_dirty();
     let mut title_row = row().w_full().gap(8.0).center_y();
-    title_row = if owner {
+    title_row = if can_edit {
         title_row.child(
             headline_field(
                 &state.detail_title,
@@ -1745,8 +1747,8 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
         )
     } else {
-        // A granted reader gets plain text: no field that would suggest an
-        // edit and silently fail on save.
+        // A reader or commenter gets plain text: no field that would suggest
+        // an edit and silently fail on save.
         title_row.child(
             text(detail.idea.title.clone())
                 .key("detail-title-readonly")
@@ -1757,7 +1759,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .shrink(),
         )
     };
-    if owner {
+    if can_edit {
         title_row = title_row.child(
             chip(
                 "favorite",
@@ -1777,7 +1779,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             }),
         );
     }
-    let note = if owner {
+    let note = if can_edit {
         field(
             &state.detail_body,
             "detail-body",
@@ -1816,12 +1818,12 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .child(caption("Notiz", t))
                 .child(note),
         );
-    if owner {
+    if can_edit {
         // The save state belongs next to what it describes, not at the end.
         card = card.child(save_indicator(state, t, dark));
     }
 
-    if owner {
+    if can_edit {
         // Only the current status shows; the full set opens on demand.
         let mut status_row = row().w_full().gap(6.0).flex_wrap();
         for (value, label) in STATUS_EDIT {
@@ -1869,23 +1871,25 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
     }
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
+    if can_edit {
+        actions = actions.child(
+            action(
+                "detail-save",
+                if state.detail_busy {
+                    "Speichert …"
+                } else {
+                    "Speichern"
+                },
+                dirty && !state.detail_busy,
+                true,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.save_detail()),
+        );
+    }
     if owner {
         actions = actions
-            .child(
-                action(
-                    "detail-save",
-                    if state.detail_busy {
-                        "Speichert …"
-                    } else {
-                        "Speichern"
-                    },
-                    dirty && !state.detail_busy,
-                    true,
-                    t,
-                    dark,
-                )
-                .on_press(|s: &mut State| s.save_detail()),
-            )
             .child(
                 action(
                     "detail-archive",
@@ -1915,9 +1919,10 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                     focus_after(tx, "board-title");
                 }),
             );
-    } else {
+    }
+    if !can_edit {
         actions = actions.child(
-            text("Geteilte Idee – nur lesbar")
+            text(detail.role_label().to_owned())
                 .key("reader-note")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
@@ -3490,6 +3495,115 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
     block
 }
 
+/// The collaboration discussion. Every account with access reads it; only a
+/// comment-capable grant (or the owner) gets the composer.
+fn idea_comments_section(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let can_comment = detail.can_comment();
+    if detail.idea_comments.is_empty() && !can_comment {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .key("idea-comments")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text(format!("Kommentare ({})", detail.idea_comments.len()))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Sichtbar für alle Konten mit Zugriff auf diese Idee.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if detail.idea_comments.is_empty() {
+        section = section.child(
+            text("Noch keine Kommentare.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for comment in &detail.idea_comments {
+        section = section.child(idea_comment_row(comment, t));
+    }
+    if can_comment {
+        let can_send = !state.idea_comment_busy && !state.idea_comment_draft.text.trim().is_empty();
+        let mut add = col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                field(
+                    &state.idea_comment_draft,
+                    "idea-comment-input",
+                    "Kommentar",
+                    "Was möchtest du ergänzen?",
+                    true,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.idea_comment_draft),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(if state.idea_comment_busy {
+                            "Wird gesendet …"
+                        } else {
+                            ""
+                        })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                    )
+                    .child(
+                        action(
+                            "idea-comment-send",
+                            "Kommentar senden",
+                            can_send,
+                            true,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State| s.add_idea_comment()),
+                    ),
+            );
+        if let Some(error) = &state.idea_comment_error {
+            add = add.child(error_line(error, dark));
+        }
+        section = section.child(add);
+    }
+    section
+}
+
+fn idea_comment_row(comment: &IdeaComment, t: Theme) -> El {
+    col()
+        .key(format!("idea-comment-{}", comment.id))
+        .w_full()
+        .gap(2.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            text(comment.author_email.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            text(comment.body.clone())
+                .font(type_::BODY)
+                .color(t.text)
+                .wrap(),
+        )
+}
+
 fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
     if !detail.is_owner() {
         return col().gap(0.0);
@@ -3505,14 +3619,18 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         .gap(6.0)
         .py(6.0)
         .child(
-            text(format!("Lesefreigaben ({active})"))
+            text(format!("Freigaben ({active})"))
                 .font(type_::TITLE)
                 .color(t.text),
         )
         .child(
-            text("Freigegebene Konten dürfen diese Idee lesen.".to_owned())
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            text(
+                "Freigegebene Konten dürfen diese Idee lesen, kommentieren oder bearbeiten. \
+                 Eine erneute Freigabe per E-Mail ändert die Rechte."
+                    .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary),
         );
     if detail.grants.is_empty() {
         section = section.child(
@@ -3538,6 +3656,43 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 t,
             )
             .on_edit(|s: &mut State| &mut s.grant_email),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(text("Rechte").font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    chip(
+                        "grant-capability-read",
+                        "Lesen",
+                        state.grant_capability == "read",
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.set_grant_capability("read")),
+                )
+                .child(
+                    chip(
+                        "grant-capability-comment",
+                        "Kommentieren",
+                        state.grant_capability == "comment",
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.set_grant_capability("comment")),
+                )
+                .child(
+                    chip(
+                        "grant-capability-edit",
+                        "Bearbeiten",
+                        state.grant_capability == "edit",
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.set_grant_capability("edit")),
+                ),
         )
         .child(
             row()
@@ -3589,14 +3744,11 @@ fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
                 .shrink()
                 .child(text(grant.label()).font(type_::BODY).color(t.text))
                 .child(
-                    text(
-                        if grant.is_active() {
-                            "Lesezugriff"
-                        } else {
-                            "Zurückgezogen"
-                        }
-                        .to_owned(),
-                    )
+                    text(if grant.is_active() {
+                        format!("Zugriff: {}", grant.capability_label())
+                    } else {
+                        "Zurückgezogen".to_owned()
+                    })
                     .font(type_::LABEL)
                     .color(t.text_secondary),
                 ),

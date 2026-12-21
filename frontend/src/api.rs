@@ -212,9 +212,9 @@ mod web {
     use crate::bridge;
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
-        INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job, LayoutSettings,
-        LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object,
-        to_json,
+        INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, InvitationFeedback, Invited, Job,
+        LayoutSettings, LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND,
+        entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -365,6 +365,23 @@ mod web {
                 job: value
                     .get("job")
                     .map(Job::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CommentEnvelope {
+        comment: IdeaComment,
+    }
+
+    impl FromJson for CommentEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                comment: value
+                    .get("comment")
+                    .map(IdeaComment::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -738,6 +755,30 @@ mod web {
         });
     }
 
+    /// Stores one collaboration comment; the server decides whether the
+    /// grant allows it.
+    pub fn add_idea_comment(state: &mut State, idea_id: &str, body: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.idea_comment_seq;
+        let path = format!("/api/ideas/{idea_id}/comments");
+        let Ok(body) = to_json(&object([entry("body", Value::String(body.to_owned()))])) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<IdeaComment, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<CommentEnvelope>(&raw).map(|answer| answer.comment),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_idea_comment(seq, result));
+        });
+    }
+
     pub fn approve_yellow(state: &mut State, asset_id: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -789,7 +830,7 @@ mod web {
         });
     }
 
-    pub fn create_grant(state: &mut State, idea_id: &str, email: &str) {
+    pub fn create_grant(state: &mut State, idea_id: &str, email: &str, capability: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
         };
@@ -797,7 +838,10 @@ mod web {
             return;
         };
         let seq = state.grant_seq;
-        let body = object([entry("email", Value::String(email.to_owned()))]);
+        let body = object([
+            entry("email", Value::String(email.to_owned())),
+            entry("capability", Value::String(capability.to_owned())),
+        ]);
         let Ok(body) = to_json(&body) else {
             return;
         };
@@ -1510,13 +1554,13 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_feedback,
-    load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
-    start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, add_idea_comment, approve_yellow, create_board, create_grant, create_invitation,
+    create_moodboard, delete_asset, delete_board, delete_dictation_asset, delete_idea,
+    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
+    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_layout, save_tags,
+    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1536,8 +1580,9 @@ mod native {
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn delete_asset(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
+    pub fn add_idea_comment(_: &mut State, _: &str, _: &str) {}
     pub fn approve_yellow(_: &mut State, _: &str) {}
-    pub fn create_grant(_: &mut State, _: &str, _: &str) {}
+    pub fn create_grant(_: &mut State, _: &str, _: &str, _: &str) {}
     pub fn revoke_grant(_: &mut State, _: &str, _: &str) {}
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
@@ -1565,13 +1610,13 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_feedback,
-    load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
-    start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, add_idea_comment, approve_yellow, create_board, create_grant, create_invitation,
+    create_moodboard, delete_asset, delete_board, delete_dictation_asset, delete_idea,
+    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
+    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_layout, save_tags,
+    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

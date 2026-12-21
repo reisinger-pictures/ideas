@@ -40,10 +40,14 @@ Code und Tests englisch.
   Varianten vergleichen und übernehmen (mit Rückgängig), sichtbarer Nicht-eingerichtet-Zustand
   ohne stillen Cloud-Fallback; revisionsgebundene Jobs über `POST /api/ideas/{id}/ai` und
   `GET /api/jobs/{id}`.
-- Leserechte: Vergabe, Auflistung und Widerruf über `GET/POST /api/ideas/{id}/grants` und
-  `DELETE …/grants/{userID}`; freigegebene Ideen finden Leser unter „Mit mir geteilt“
-  (`GET /api/ideas/shared`) und sehen dort eine schreibgeschützte Ansicht ohne Freigaben,
-  Personenvermerke, Kommentare oder Quellen.
+- Interne Freigaben mit Fähigkeiten: Vergabe/Änderung, Auflistung und Widerruf über
+  `GET/POST /api/ideas/{id}/grants` und `DELETE …/grants/{userID}`; jede Freigabe trägt
+  `read`, `comment` oder `edit` (Migration `0015_collaboration.sql`). Freigegebene Ideen
+  finden Konten unter „Mit mir geteilt“ (`GET /api/ideas/shared`). Zusammenarbeits-Kommentare
+  (`GET/POST /api/ideas/{id}/comments`) sehen alle Konten mit Zugriff; schreiben darf nur
+  `comment` oder `edit`. Die Rune-Ansicht bietet Lesen, Kommentieren und Bearbeiten getrennt an;
+  ein Personenvermerk gewährt weiterhin keinen Zugriff. Rechte-Matrix:
+  `TestCollaborationCapabilityMatrix`, `TestCollaborationPermissionMatrix`.
 - Eigentümer-Vorschau vor dem Veröffentlichen: dieselbe Gastseite und ein PDF-Download unter
   `/api/boards/{id}/publication-preview(.pdf)`, ohne Publication oder Share-Link anzulegen
   (`TestPreviewMatchesPublishedPage`); die Snapshot-Erzeugung prüft Rot in derselben

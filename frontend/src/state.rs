@@ -13,9 +13,9 @@ use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route,
-    SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class, split_tags,
+    INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, IdeaFilter, InvitationFeedback, Invited,
+    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published,
+    Route, SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class, split_tags,
     status_label,
 };
 use crate::shares::{self, OfflineDraft};
@@ -398,6 +398,8 @@ pub struct State {
     pub remove_seq: u64,
     /// Email input of the grant form and its request state.
     pub grant_email: TextEdit,
+    /// Capability the next grant carries: "read", "comment" or "edit".
+    pub grant_capability: String,
     pub grant_busy: bool,
     pub grant_error: Option<String>,
     pub grant_seq: u64,
@@ -405,6 +407,11 @@ pub struct State {
     pub grant_revoke_busy: Option<String>,
     pub grant_revoke_error: Option<String>,
     pub grant_revoke_seq: u64,
+    /// Draft and request state of the collaboration comment.
+    pub idea_comment_draft: TextEdit,
+    pub idea_comment_busy: bool,
+    pub idea_comment_error: Option<String>,
+    pub idea_comment_seq: u64,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
     pub dictation_target: DictationTarget,
@@ -596,12 +603,17 @@ impl Default for State {
             remove_focus: None,
             remove_seq: 0,
             grant_email: TextEdit::new(""),
+            grant_capability: "read".to_owned(),
             grant_busy: false,
             grant_error: None,
             grant_seq: 0,
             grant_revoke_busy: None,
             grant_revoke_error: None,
             grant_revoke_seq: 0,
+            idea_comment_draft: TextEdit::new(""),
+            idea_comment_busy: false,
+            idea_comment_error: None,
+            idea_comment_seq: 0,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
             dictation_audio: None,
@@ -1549,12 +1561,17 @@ impl State {
         self.remove_focus = None;
         self.remove_seq = Self::next(&mut self.remove_seq);
         self.grant_email.clear();
+        self.grant_capability = "read".to_owned();
         self.grant_busy = false;
         self.grant_error = None;
         self.grant_seq = Self::next(&mut self.grant_seq);
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        self.idea_comment_draft.clear();
+        self.idea_comment_busy = false;
+        self.idea_comment_error = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -1659,6 +1676,10 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        self.idea_comment_draft.clear();
+        self.idea_comment_busy = false;
+        self.idea_comment_error = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -1747,9 +1768,15 @@ impl State {
         self.leave_detail();
     }
 
-    /// A granted reader may look, but never edit: no autosave, no tag editor.
+    /// Only the owner and an edit grant open the editor: no autosave, no tag
+    /// editor for a reader or a commenter.
     pub fn detail_read_only(&self) -> bool {
-        matches!(&self.detail, Load::Ready(detail) if !detail.is_owner())
+        matches!(&self.detail, Load::Ready(detail) if !detail.can_edit())
+    }
+
+    /// Whether the open detail allows a collaboration comment.
+    pub fn detail_can_comment(&self) -> bool {
+        matches!(&self.detail, Load::Ready(detail) if detail.can_comment())
     }
 
     pub fn detail_dirty(&self) -> bool {
@@ -2392,7 +2419,17 @@ impl State {
         self.grant_busy = true;
         self.grant_error = None;
         self.grant_seq = Self::next(&mut self.grant_seq);
-        api::create_grant(self, &idea_id, &email);
+        let capability = self.grant_capability.clone();
+        api::create_grant(self, &idea_id, &email, &capability);
+    }
+
+    /// Picks the capability of the next grant; unknown values fall back to
+    /// read-only.
+    pub fn set_grant_capability(&mut self, capability: &str) {
+        self.grant_capability = match capability {
+            "comment" | "edit" => capability.to_owned(),
+            _ => "read".to_owned(),
+        };
     }
 
     pub fn apply_grant_created(&mut self, seq: u64, result: Result<Grant, ApiError>) -> bool {
@@ -2411,9 +2448,11 @@ impl State {
                         .iter_mut()
                         .find(|grant| grant.user_id == created.user_id)
                     {
-                        // A new grant revives the audit entry of a revoked one.
+                        // A new grant revives the audit entry of a revoked one
+                        // and replaces its capability.
                         existing.revoked_at.clear();
                         existing.email = created.email;
+                        existing.capability = created.capability;
                     } else {
                         detail.grants.push(created);
                     }
@@ -2464,6 +2503,47 @@ impl State {
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.grant_revoke_error = Some(grant_error(&err)),
+        }
+        true
+    }
+
+    // --- collaboration comments -------------------------------------------
+
+    /// Sends the comment draft when the open detail allows commenting.
+    pub fn add_idea_comment(&mut self) {
+        if self.idea_comment_busy || !self.detail_can_comment() {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let body = self.idea_comment_draft.text.trim().to_owned();
+        if body.is_empty() {
+            self.idea_comment_error = Some("Bitte einen Kommentar eingeben.".to_owned());
+            return;
+        }
+        self.idea_comment_busy = true;
+        self.idea_comment_error = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        api::add_idea_comment(self, &idea_id, &body);
+    }
+
+    /// Applies one stored collaboration comment to the open detail.
+    pub fn apply_idea_comment(&mut self, seq: u64, result: Result<IdeaComment, ApiError>) -> bool {
+        if seq != self.idea_comment_seq {
+            return false;
+        }
+        self.idea_comment_busy = false;
+        match result {
+            Ok(comment) => {
+                self.idea_comment_draft.clear();
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.idea_comments.push(comment);
+                }
+                self.idea_comment_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.idea_comment_error = Some(err.message()),
         }
         true
     }

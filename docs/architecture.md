@@ -97,11 +97,15 @@ Datensätze; nach dem Neustart läuft die Arbeit weiter. *Status: im Baum (`jobs
 
 **E8 · Zugriff beginnt immer beim Eigentümer.**
 Jedes private Objekt trägt `owner_id`; jede Abfrage filtert darauf und prüft auch bei erratenen
-IDs. Interne Leserechte sind explizite, personengebundene Zeilen in `idea_grants`, keine
-Eigentumsübertragung. Ein privater Personenvermerk (`person_links`) erzeugt nie Zugriff.
-*Status: durchgesetzt in den Endpunkten (`store.GetIdeaReadable`, eigentümergebundene
-Abfragen); Leser sehen eine schreibgeschützte Ansicht ohne Freigaben, Personenvermerke,
-Kommentare und Quellen. Die Verwaltungsoberfläche für Leserechte ist noch offen (#48).*
+IDs. Interne Freigaben sind explizite, personengebundene Zeilen in `idea_grants`, keine
+Eigentumsübertragung. Jede Zeile trägt eine Fähigkeit (`capability`): `read` < `comment` <
+`edit`; der Eigentümer hat immer `edit`. Ein privater Personenvermerk (`person_links`) erzeugt
+nie Zugriff.
+*Status: serverseitig durchgesetzt (`store.RequireIdeaCapability` in Detail, Bearbeiten,
+Bildnotizen und Zusammenarbeits-Kommentaren; eigentümergebundene Abfragen für alles Weitere).
+Leser sehen eine schreibgeschützte Ansicht ohne Freigaben, Personenvermerke, private
+Bildnotizen und Quellen; Kommentare der Zusammenarbeit sehen alle Konten mit Zugriff.
+Rechte-Matrix: `TestCollaborationCapabilityMatrix`, `TestCollaborationPermissionMatrix`.*
 
 **E9 · OIDC mit expliziter Allowlist.**
 Authorization Code mit PKCE, State und Nonce, validiertem Issuer und Audience; serverseitige
@@ -171,7 +175,8 @@ Tabellen hängen über `owner_id` an `users`.
 | `link_candidates` | abgerufene Bildkandidaten eines Links bis zur Auswahl, mit Original und bereinigter Vorschau | `owner_id`, `idea_id`, `source_id` |
 | `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
 | `person_links` | privater Vermerk zu einer Person; gewährt nie Zugriff | `owner_id` |
-| `idea_grants` | explizites Leserecht für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `idea_grants` | explizite Fähigkeit (`read`/`comment`/`edit`) für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `idea_comments` | Zusammenarbeits-Kommentare einer Idee mit Autor und Zeitpunkt | über `idea_id` |
 | `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-/Textblöcken | `owner_id` |
 | `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
 | `publication_assets` | bereinigte Ableitungen im Freigabestand | über `publication_id` |
@@ -213,7 +218,7 @@ registrierten Pfade:
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
-| Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
+| Interne Freigabe | Rechte vergeben/ändern, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`); Zusammenarbeits-Kommentare (`/api/ideas/{id}/comments`) | Eigentümer vergibt; Leser liest; Kommentieren/Bearbeiten nur mit passender Fähigkeit |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | Persönliche Einladung | Einladungen anlegen (`/api/publications/{id}/invitations`), Rückmeldungen lesen (`/api/publications/{id}/feedback`) | Eigentümer; Gast über seinen Einladungs-Token |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |

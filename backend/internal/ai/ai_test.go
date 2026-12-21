@@ -245,7 +245,7 @@ func TestHandlerRefusesForeignIdeaBeforeProviderCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idea: %v", err)
 	}
-	if err := st.Grant(ctx, bob.ID, idea.ID, alice.ID); err != nil {
+	if err := st.Grant(ctx, bob.ID, idea.ID, alice.ID, store.CapabilityRead); err != nil {
 		t.Fatalf("grant: %v", err)
 	}
 

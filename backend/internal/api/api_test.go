@@ -947,6 +947,195 @@ func TestGrantAccessMatrix(t *testing.T) {
 	}
 }
 
+// TestCollaborationPermissionMatrix is the F06 proof over every role of one
+// shared idea: owner, granted reader, commenter, editor, an unrelated account
+// and an anonymous guest. It also proves that a person link alone opens
+// nothing and that comments follow read access.
+func TestCollaborationPermissionMatrix(t *testing.T) {
+	a := newTestApp(t)
+	owner := a.login("owner@example.test")
+	reader := a.login("reader@example.test")
+	commenter := a.login("commenter@example.test")
+	editor := a.login("editor@example.test")
+	unrelated := a.login("unrelated@example.test")
+	guest := a.newClient()
+
+	ideaID := a.createIdea(owner, "Zusammenarbeit")["id"].(string)
+	otherID := a.createIdea(owner, "Andere Idee")["id"].(string)
+
+	for _, grant := range []struct {
+		user       *testUser
+		capability string
+	}{
+		{reader, "read"},
+		{commenter, "comment"},
+		{editor, "edit"},
+	} {
+		resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants",
+			map[string]string{"email": grant.user.email, "capability": grant.capability})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("grant %s = %d", grant.capability, resp.StatusCode)
+		}
+		if got := decode(t, resp)["capability"]; got != grant.capability {
+			t.Fatalf("grant answer capability = %v, want %s", got, grant.capability)
+		}
+	}
+
+	// An unknown capability is refused instead of silently becoming read.
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants",
+		map[string]string{"email": unrelated.email, "capability": "admin"}); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown capability = %d, want 400", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// A person link names the unrelated account but must never grant access.
+	if resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/person-links",
+		map[string]string{"note": unrelated.email}); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("person link = %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// The owner writes an internal comment on the shared idea.
+	resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/comments",
+		map[string]string{"body": "interner Kommentar"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("owner comment = %d", resp.StatusCode)
+	}
+	internal := decode(t, resp)["comment"].(map[string]any)
+	if internal["body"] != "interner Kommentar" || internal["author_email"] != owner.email {
+		t.Fatalf("owner comment = %+v", internal)
+	}
+
+	status := func(u *testUser, method, path string, payload any) int {
+		t.Helper()
+		client := guest
+		if u != nil {
+			client = u.client
+		}
+		var body io.Reader
+		if payload != nil {
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			body = bytes.NewReader(raw)
+		}
+		answer := a.do(client, method, path, body, u, "application/json")
+		defer answer.Body.Close()
+		return answer.StatusCode
+	}
+
+	// Read matrix: every active capability sees the idea and its comments;
+	// the unrelated account (named in the person link) and the guest do not.
+	for _, tc := range []struct {
+		name string
+		user *testUser
+		want int
+	}{
+		{"owner", owner, http.StatusOK},
+		{"granted reader", reader, http.StatusOK},
+		{"granted commenter", commenter, http.StatusOK},
+		{"granted editor", editor, http.StatusOK},
+		{"unrelated user", unrelated, http.StatusNotFound},
+		{"guest", nil, http.StatusUnauthorized},
+	} {
+		if got := status(tc.user, http.MethodGet, "/api/ideas/"+ideaID, nil); got != tc.want {
+			t.Fatalf("%s detail = %d, want %d", tc.name, got, tc.want)
+		}
+		if got := status(tc.user, http.MethodGet, "/api/ideas/"+ideaID+"/comments", nil); got != tc.want {
+			t.Fatalf("%s comments = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	// The granted reader receives the owner's comment in the detail answer.
+	detail := decode(t, a.jsonRequest(reader, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	comments, _ := detail["idea_comments"].([]any)
+	if len(comments) != 1 || comments[0].(map[string]any)["body"] != "interner Kommentar" {
+		t.Fatalf("reader idea comments = %+v", detail["idea_comments"])
+	}
+	// The guest sees no comment, not even an empty list.
+	if answer := a.do(guest, http.MethodGet, "/api/ideas/"+ideaID+"/comments", nil, nil, ""); answer.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("guest comment read = %d", answer.StatusCode)
+	} else {
+		answer.Body.Close()
+	}
+
+	// Comment matrix: read is not comment, the commenter and editor are.
+	for _, tc := range []struct {
+		name string
+		user *testUser
+		want int
+	}{
+		{"owner", owner, http.StatusCreated},
+		{"granted reader", reader, http.StatusNotFound},
+		{"granted commenter", commenter, http.StatusCreated},
+		{"granted editor", editor, http.StatusCreated},
+		{"unrelated user", unrelated, http.StatusNotFound},
+		{"guest", nil, http.StatusUnauthorized},
+	} {
+		if got := status(tc.user, http.MethodPost, "/api/ideas/"+ideaID+"/comments",
+			map[string]string{"body": "von " + tc.name}); got != tc.want {
+			t.Fatalf("%s comment = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// Edit matrix: only the owner and the editor may change the idea.
+	for _, tc := range []struct {
+		name string
+		user *testUser
+		want int
+	}{
+		{"owner", owner, http.StatusOK},
+		{"granted reader", reader, http.StatusNotFound},
+		{"granted commenter", commenter, http.StatusNotFound},
+		{"granted editor", editor, http.StatusOK},
+		{"unrelated user", unrelated, http.StatusNotFound},
+		{"guest", nil, http.StatusUnauthorized},
+	} {
+		if got := status(tc.user, http.MethodPatch, "/api/ideas/"+ideaID,
+			map[string]string{"title": "Titel von " + tc.name}); got != tc.want {
+			t.Fatalf("%s edit = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// Rights are per object: the editor grant covers only the first idea.
+	if got := status(editor, http.MethodPatch, "/api/ideas/"+otherID,
+		map[string]string{"title": "fremd"}); got != http.StatusNotFound {
+		t.Fatalf("editor other idea = %d, want 404", got)
+	}
+
+	// Raising the reader to edit opens the write; lowering it closes it again.
+	if got := status(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants",
+		map[string]string{"email": reader.email, "capability": "edit"}); got != http.StatusCreated {
+		t.Fatalf("raise reader = %d", got)
+	}
+	if got := status(reader, http.MethodPatch, "/api/ideas/"+ideaID,
+		map[string]string{"title": "jetzt Editor"}); got != http.StatusOK {
+		t.Fatalf("raised reader edit = %d, want 200", got)
+	}
+	if got := status(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants",
+		map[string]string{"email": reader.email, "capability": "read"}); got != http.StatusCreated {
+		t.Fatalf("lower reader = %d", got)
+	}
+	if got := status(reader, http.MethodPatch, "/api/ideas/"+ideaID,
+		map[string]string{"title": "wieder Leser"}); got != http.StatusNotFound {
+		t.Fatalf("lowered reader edit = %d, want 404", got)
+	}
+
+	// A revoked grant closes reading and commenting immediately.
+	if got := status(owner, http.MethodDelete, "/api/ideas/"+ideaID+"/grants/"+commenter.id, nil); got != http.StatusNoContent {
+		t.Fatalf("revoke commenter = %d", got)
+	}
+	if got := status(commenter, http.MethodGet, "/api/ideas/"+ideaID, nil); got != http.StatusNotFound {
+		t.Fatalf("revoked commenter read = %d, want 404", got)
+	}
+	if got := status(commenter, http.MethodPost, "/api/ideas/"+ideaID+"/comments",
+		map[string]string{"body": "nach Widerruf"}); got != http.StatusNotFound {
+		t.Fatalf("revoked commenter comment = %d, want 404", got)
+	}
+}
+
 func (a *testApp) publishBoard(u *testUser, ideaID, assetID, password string) map[string]any {
 	a.t.Helper()
 	resp := a.jsonRequest(u, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})

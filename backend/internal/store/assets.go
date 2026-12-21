@@ -162,6 +162,8 @@ func (s *Store) AssetComment(ctx context.Context, ideaID, assetID string) (map[s
 	return map[string]string{"raw": raw, "take": take, "change": change, "avoid": avoid}, nil
 }
 
+// UpdateAssetComment stores the owner's private notes on one asset. Shared
+// accounts never reach them, whatever their grant allows.
 func (s *Store) UpdateAssetComment(ctx context.Context, ownerID, ideaID, assetID, raw, take, change, avoid string) error {
 	res, err := s.DB.ExecContext(ctx, `
 		UPDATE idea_assets SET raw_comment = ?, comment_take = ?, comment_change = ?, comment_avoid = ?
