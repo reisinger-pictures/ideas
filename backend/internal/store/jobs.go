@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/reisinger-pictures/ideas/backend/internal/redact"
 )
 
 type Job struct {
@@ -235,13 +237,16 @@ func (s *Store) fencedJob(ctx context.Context, query string, args ...any) error 
 }
 
 // FailJob retries with exponential backoff until max_attempts, then marks the
-// job failed with the last error kept for the user. The update is fenced: a
-// stale attempt cannot overwrite the state of a newer one.
+// job failed with the last error kept for the user. The message is redacted
+// here as well as in the worker: last_error is owner-visible, so no caller may
+// store a URL with credentials. The update is fenced: a stale attempt cannot
+// overwrite the state of a newer one.
 func (s *Store) FailJob(ctx context.Context, id string, attempts int, message string) error {
 	var max int
 	if err := s.DB.QueryRowContext(ctx, `SELECT max_attempts FROM jobs WHERE id = ?`, id).Scan(&max); err != nil {
 		return err
 	}
+	message = redact.String(message)
 	if len(message) > 2000 {
 		message = message[:2000]
 	}

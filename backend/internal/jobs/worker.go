@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/reisinger-pictures/ideas/backend/internal/redact"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
 
@@ -155,8 +156,11 @@ func (w *Worker) handle(ctx context.Context, j store.Job) {
 	case errors.Is(err, ErrCircuitOpen):
 		w.deferJob(ctx, j)
 	case err != nil:
-		log.Warn("job failed", "job", j.ID, "kind", j.Kind, "attempt", j.Attempts, "err", err)
-		if ferr := w.Store.FailJob(ctx, j.ID, j.Attempts, err.Error()); ferr != nil {
+		// The message reaches the log and jobs.last_error, which the owner can
+		// read: strip URLs down to scheme and host before anything is written.
+		msg := redact.Error(err)
+		log.Warn("job failed", "job", j.ID, "kind", j.Kind, "attempt", j.Attempts, "err", msg)
+		if ferr := w.Store.FailJob(ctx, j.ID, j.Attempts, msg); ferr != nil {
 			w.logWrite("record job failure", j, ferr)
 		}
 	default:

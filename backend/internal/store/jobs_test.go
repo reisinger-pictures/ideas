@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // dedupeMigration is the migration that scopes the job dedupe key to its
@@ -234,6 +236,38 @@ func TestJobDedupeIsScopedPerOwner(t *testing.T) {
 	again, err := st.EnqueueJob(ctx, a.ID, "link-import", "shared-key", map[string]string{"owner": "ignored"})
 	if err != nil || again.ID != first.ID {
 		t.Fatalf("repeat = %+v err=%v, want job %s", again, err, first.ID)
+	}
+}
+
+// FailJob is the boundary to jobs.last_error, which the owner can read. Even a
+// caller that passes a raw URL cannot store its userinfo or query token.
+func TestFailJobRedactsCredentials(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "failjob@example.test")
+	job, err := st.EnqueueJob(ctx, u.ID, "ai-variant", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts,
+		`request https://alice:hunter2@host/x?token=secret failed`); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+	got, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	for _, leaked := range []string{"alice", "hunter2", "secret"} {
+		if strings.Contains(got.LastError, leaked) {
+			t.Fatalf("last_error leaks %q: %q", leaked, got.LastError)
+		}
+	}
+	if !strings.Contains(got.LastError, "https://host") || !strings.Contains(got.LastError, "failed") {
+		t.Fatalf("last_error = %q, want the host and the cause kept", got.LastError)
 	}
 }
 
