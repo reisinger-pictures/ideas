@@ -169,7 +169,8 @@ Dockerfile            mehrstufig: Rune/WASM, Go, Laufzeit
 ## Datenschutz
 
 - Originale liegen außerhalb des Webroots; ausgeliefert werden nur ausdrücklich erzeugte,
-  bereinigte Vorschauen ohne Originaldateinamen, GPS- oder Kamerametadaten.
+  bereinigte Vorschauen ohne Originaldateinamen, GPS- oder Kamerametadaten. Das Original selbst
+  erreicht nur der Eigentümer über die authentifizierte Original-Route.
 - Rot markierte Bilder (Dateiname `-Rot` oder rotes XMP-Label) werden niemals geteilt, an die KI
   geschickt oder exportiert. Gelb markierte Bilder dürfen nur als anonymisierte Vorschau
   weitergegeben werden. Die zentrale Durchsetzung in allen Ausgabepfaden ist im Baum (I05); die

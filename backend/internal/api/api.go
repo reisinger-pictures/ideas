@@ -98,6 +98,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/link-candidates/dismiss", s.require(s.dismissLinkCandidates))
 	mux.HandleFunc("GET /api/link-candidates/{id}/preview", s.require(s.previewLinkCandidate))
 	mux.HandleFunc("GET /api/assets/{id}/preview", s.require(s.assetPreview))
+	mux.HandleFunc("GET /api/assets/{id}/original", s.require(s.assetOriginal))
 	mux.HandleFunc("POST /api/assets/{id}/yellow-approval", s.require(s.approveYellow))
 	mux.HandleFunc("DELETE /api/assets/{id}", s.require(s.deleteAsset))
 	mux.HandleFunc("GET /api/tags", s.require(s.listTags))

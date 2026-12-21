@@ -247,8 +247,8 @@ Job und soll Anfragen kurz halten.
 
 ## Datenschutz im Betrieb
 
-- Originale sind über den Webserver nicht erreichbar; ausgeliefert werden nur bereinigte
-  Vorschauen.
+- Originale sind über den Webserver nur für ihren Eigentümer erreichbar (authentifizierte
+  Original-Route); für alle anderen werden nur bereinigte Vorschauen ausgeliefert.
 - Rot markierte Bilder verlassen den Dienst nie (keine Freigabe, KI, Export).
 - Gelbe Bilder nur als anonymisierte Vorschau weitergeben, und erst nachdem der Eigentümer diese
   Vorschau ausdrücklich freigegeben hat (ohne Freigabe gelten sie wie gesperrt).

@@ -737,6 +737,36 @@ mod web {
         });
     }
 
+    /// Removes one stored asset after the detail confirmed it.
+    pub fn delete_asset(state: &mut State, asset_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.remove_seq;
+        let asset_id = asset_id.to_owned();
+        let answer_id = asset_id.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/assets/{asset_id}");
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, tx| {
+                let applied = s.apply_asset_removed(seq, &answer_id, result);
+                if applied && let Some(key) = s.take_remove_focus() {
+                    // Same pattern as the views: only a keyboard-driven removal
+                    // draws the ring, and an offscreen target is revealed first.
+                    let ring = tx.focus_visible();
+                    tx.scroll_into_view(key.as_str());
+                    tx.focus_when_shown(key, ring);
+                }
+                applied
+            });
+        });
+    }
+
     pub fn create_grant(state: &mut State, idea_id: &str, email: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -1419,12 +1449,12 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
-    delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
-    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_layout, load_me,
-    load_more_ideas, load_publications, poll_link_status_now, publish_board, request_ai,
-    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
-    save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
+    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_asset,
+    delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset,
+    forget_share, import_link_candidates, load_board, load_boards, load_idea, load_ideas,
+    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
+    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
+    save_idea, save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
     upload_link_screenshot,
 };
 
@@ -1443,6 +1473,7 @@ mod native {
     pub fn save_tags(_: &mut State, _: &str) {}
     pub fn set_idea_favorite(_: &mut State, _: &str, _: bool) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
+    pub fn delete_asset(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
     pub fn approve_yellow(_: &mut State, _: &str) {}
     pub fn create_grant(_: &mut State, _: &str, _: &str) {}
@@ -1471,12 +1502,12 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
-    delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
-    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_layout, load_me,
-    load_more_ideas, load_publications, poll_link_status_now, publish_board, request_ai,
-    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
-    save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
+    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_asset,
+    delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset,
+    forget_share, import_link_candidates, load_board, load_boards, load_idea, load_ideas,
+    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
+    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
+    save_idea, save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
     upload_link_screenshot,
 };
 

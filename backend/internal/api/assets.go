@@ -3,8 +3,10 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
@@ -172,6 +174,57 @@ func (s *Server) assetPreview(w http.ResponseWriter, r *http.Request) {
 	// authenticated preview is never cached by the browser or a proxy.
 	w.Header().Set("Cache-Control", "private, no-store")
 	http.ServeContent(w, r, "preview.jpg", info.ModTime(), f)
+}
+
+// assetOriginal streams the untouched upload of one asset to its owner only.
+// Originals live outside the webroot and may still carry EXIF or other
+// metadata, so granted readers and guests never reach them. That also keeps
+// the red/yellow rules intact: a red mark blocks every third party, and a
+// yellow approval only ever covers the cleaned preview. The original file
+// name is never revealed.
+func (s *Server) assetOriginal(w http.ResponseWriter, r *http.Request) {
+	user := session(r).User
+	a, err := s.store.Asset(r.Context(), user.ID, r.PathValue("id"))
+	if err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	f, err := os.Open(media.OriginalPath(s.cfg.DataDir, a.StoredName))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	contentType := a.Mime
+	if contentType == "application/octet-stream" {
+		// The importer stores plain text without a type. Sniffing a small
+		// prefix lets a text file display inline instead of downloading;
+		// everything else keeps the stored type.
+		prefix := make([]byte, 512)
+		n, readErr := io.ReadFull(f, prefix)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			s.internal(w, r, readErr)
+			return
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		if sniffed := http.DetectContentType(prefix[:n]); strings.HasPrefix(sniffed, "text/plain") {
+			contentType = sniffed
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	// A generic name: the stored file name is a hash, the original one is
+	// private data.
+	w.Header().Set("Content-Disposition", `inline; filename="original"`)
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, "original", info.ModTime(), f)
 }
 
 // approveYellow records that the owner reviewed the cleaned, metadata-free

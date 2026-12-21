@@ -41,7 +41,7 @@ Entwicklungs-Host, Image `ideas:local` aus `main` (`f31fa4f`).
 | Suche | ja | nein | nein | kein Treffer | `TestCrossAccountDenial` |
 | Original-Vorschau | ja | nur freigegebene | nur veröffentlicht | 404 | `TestCrossAccountDenial`, E2E `03-isolation`, `05-privacy` |
 | Gelb ohne Freigabe | ja | nein | nein | nein | E2E `08-yellow-approval` |
-| Rot | nur Vorschau | nein | nein | nein | E2E `05-privacy`, `TestPublishRaceRedMark` |
+| Rot | ja (Original und Vorschau) | nein | nein | nein | E2E `05-privacy`, `TestPublishRaceRedMark` |
 | Kommentare, Tags, Grants, Person-Links | ja | nein | nein | 404 | `TestCrossAccountDenial` |
 | Board/öffentliche Seite/PDF | ja | nein | mit Token | 404 | `TestCrossAccountDenial`, `publication_test.go` |
 | KI-Aufruf | ja, nur Text (Titel, Notiz, Tags) | nein | nein | nein | `backend/internal/ai` Tests, `TestAIRequestIsOwnerBoundAndRevisionBound` |

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use rune::rune_json::{self, Value};
-use rune::{Env, NetworkStatus, Runtime, TextEdit, Tx};
+use rune::{Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEdit, Tx};
 
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
@@ -153,6 +153,24 @@ fn element_label(rt: &Runtime<State>, key: &str) -> String {
         .find(|element| element.key.as_deref() == Some(key))
         .and_then(|element| element.label)
         .unwrap_or_default()
+}
+
+/// The text of the element keyed `key`, as assistive tech reads it.
+fn element_text(rt: &Runtime<State>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .and_then(|element| element.text)
+        .unwrap_or_default()
+}
+
+/// Presses a key on the focused control.
+fn press_key(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
 }
 
 #[test]
@@ -1236,6 +1254,340 @@ fn yellow_asset_shows_the_owner_control() {
     assert!(rt.find("asset-approve-asset_1").is_some());
     rt.state.approve_yellow("asset_1");
     assert_eq!(rt.state.yellow_busy.as_deref(), Some("asset_1"));
+}
+
+#[test]
+fn removing_an_asset_is_confirmed_and_refreshes_the_detail() {
+    let mut state = detail_state();
+    let mut card = idea("idea_1", "Titel der Idee");
+    card.cover_asset_id = "asset_1".to_owned();
+    card.image_asset_ids = vec!["asset_1".to_owned(), "asset_2".to_owned()];
+    state.inbox = Load::Ready(vec![card]);
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.idea.cover_asset_id = "asset_1".to_owned();
+        detail.idea.image_asset_ids = vec!["asset_1".to_owned(), "asset_2".to_owned()];
+    }
+    let before = state.remove_seq;
+
+    // The first press only arms the destructive action.
+    state.remove_asset("asset_1");
+    assert_eq!(state.remove_armed.as_deref(), Some("asset_1"));
+    assert_eq!(state.remove_seq, before);
+    assert!(state.remove_busy.is_none());
+
+    // The second press sends the request.
+    state.remove_asset("asset_1");
+    assert!(state.remove_armed.is_none());
+    assert_eq!(state.remove_busy.as_deref(), Some("asset_1"));
+    let seq = state.remove_seq;
+    assert_ne!(seq, before);
+
+    // One request at a time: further presses change nothing.
+    state.remove_asset("asset_1");
+    assert_eq!(state.remove_seq, seq);
+
+    // A failure keeps the asset and attributes the server message to it.
+    assert!(state.apply_asset_removed(seq, "asset_1", Err(ApiError::Network)));
+    assert!(state.remove_busy.is_none());
+    assert_eq!(
+        state.remove_error,
+        Some((
+            "asset_1".to_owned(),
+            "Keine Verbindung. Bitte prüfe dein Netzwerk.".to_owned()
+        ))
+    );
+    assert!(
+        state
+            .detail
+            .ready()
+            .expect("detail")
+            .assets
+            .iter()
+            .any(|asset| asset.id == "asset_1")
+    );
+
+    // The retry succeeds: the asset, its draft and the list cover are gone.
+    state.remove_asset("asset_1");
+    state.remove_asset("asset_1");
+    let seq = state.remove_seq;
+    assert!(state.apply_asset_removed(seq, "asset_1", Ok(())));
+    assert!(state.remove_error.is_none());
+    assert_eq!(
+        state.remove_notice.as_deref(),
+        Some("Datei strand.jpg entfernt.")
+    );
+    let detail = state.detail.ready().expect("detail");
+    assert!(detail.assets.is_empty());
+    assert_eq!(detail.idea.cover_asset_id, "asset_2");
+    assert_eq!(detail.idea.image_asset_ids, ["asset_2"]);
+    assert!(state.comment_draft("asset_1").is_none());
+    let inbox = if let Load::Ready(ideas) = &state.inbox {
+        ideas
+    } else {
+        panic!("inbox is not loaded")
+    };
+    assert_eq!(inbox[0].cover_asset_id, "asset_2");
+    assert_eq!(inbox[0].image_asset_ids, ["asset_2"]);
+
+    // Only one asset was left: focus falls to the files heading, once.
+    assert_eq!(state.take_remove_focus().as_deref(), Some("assets-heading"));
+    assert!(state.take_remove_focus().is_none());
+
+    // A late answer of the older request is dropped.
+    assert!(!state.apply_asset_removed(seq - 1, "asset_1", Err(ApiError::Server)));
+}
+
+#[test]
+fn removal_focus_moves_to_the_next_asset() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets.push(asset("asset_2"));
+    }
+    state.remove_asset("asset_1");
+    state.remove_asset("asset_1");
+    let seq = state.remove_seq;
+    assert!(state.apply_asset_removed(seq, "asset_1", Ok(())));
+    assert_eq!(
+        state.take_remove_focus().as_deref(),
+        Some("asset-remove-asset_2")
+    );
+}
+
+#[test]
+fn removal_focus_targets_only_rendered_controls() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.role = "reader".to_owned();
+        detail.assets = vec![asset("asset_1"), asset("asset_2"), asset("asset_3")];
+        detail.assets[1].red = true; // blocked image: no open action
+        detail.assets[2].kind = "audio".to_owned(); // original: owner only
+    }
+    // No remaining asset shows an action for a reader, but the section stays.
+    assert_eq!(
+        state.asset_focus_after("asset_1").as_deref(),
+        Some("assets-heading")
+    );
+
+    // The nearest openable image wins, skipping blocked and non-image files.
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[2].kind = "image".to_owned();
+    }
+    assert_eq!(
+        state.asset_focus_after("asset_1").as_deref(),
+        Some("asset-open-asset_3")
+    );
+
+    // A reader with nothing left has no files section, so no target.
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets.truncate(1);
+    }
+    assert_eq!(state.asset_focus_after("asset_1"), None);
+
+    // The owner always has a remove action, else the heading.
+    let mut owned = detail_state();
+    assert_eq!(
+        owned.asset_focus_after("asset_1").as_deref(),
+        Some("assets-heading")
+    );
+    if let Load::Ready(detail) = &mut owned.detail {
+        detail.assets.push(asset("asset_2"));
+    }
+    assert_eq!(
+        owned.asset_focus_after("asset_1").as_deref(),
+        Some("asset-remove-asset_2")
+    );
+    assert_eq!(owned.asset_focus_after("missing"), None);
+}
+
+#[test]
+fn the_asset_remove_action_arms_in_place() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("asset-remove-asset_1").is_some());
+    assert_eq!(
+        element_label(&rt, "asset-remove-asset_1"),
+        "Entfernen: strand.jpg"
+    );
+    assert_eq!(element_text(&rt, "assets-status-text"), "");
+
+    press(&mut rt, "asset-remove-asset_1");
+    assert_eq!(rt.state.remove_armed.as_deref(), Some("asset_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_label(&rt, "asset-remove-asset_1"),
+        "Wirklich entfernen: strand.jpg"
+    );
+    assert_eq!(
+        element_text(&rt, "assets-status-text"),
+        "Erneut drücken löscht „strand.jpg“ dauerhaft."
+    );
+    assert!(rt.find("asset-remove-cancel-asset_1").is_some());
+
+    // Cancelling disarms without a request or deleting the file, and says so.
+    let seq = rt.state.remove_seq;
+    press(&mut rt, "asset-remove-cancel-asset_1");
+    assert!(rt.state.remove_armed.is_none());
+    assert_eq!(rt.state.remove_seq, seq);
+    assert!(!rt.state.detail.ready().expect("detail").assets.is_empty());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "assets-status-text"),
+        "Entfernen abgebrochen."
+    );
+}
+
+#[test]
+fn a_removal_announces_its_state_and_names_a_failed_file() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+
+    press(&mut rt, "asset-remove-asset_1");
+    press(&mut rt, "asset-remove-asset_1");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "assets-status-text"),
+        "„strand.jpg“ wird entfernt …"
+    );
+
+    // The busy button keeps its place in the tab order.
+    let busy = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("asset-remove-asset_1"))
+        .expect("remove button");
+    assert!(busy.focusable, "a busy remove button stays focusable");
+
+    let seq = rt.state.remove_seq;
+    assert!(
+        rt.state
+            .apply_asset_removed(seq, "asset_1", Err(ApiError::Network))
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("asset-remove-error-asset_1").is_some());
+    assert_eq!(element_text(&rt, "assets-status-text"), "");
+}
+
+#[test]
+fn a_successful_removal_reports_it_and_keeps_the_heading_focusable() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    rt.state.remove_asset("asset_1");
+    rt.state.remove_asset("asset_1");
+    let seq = rt.state.remove_seq;
+    assert!(rt.state.apply_asset_removed(seq, "asset_1", Ok(())));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "assets-status-text"),
+        "Datei strand.jpg entfernt."
+    );
+    let heading = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("assets-heading"))
+        .expect("files heading");
+    assert!(heading.focusable);
+}
+
+#[test]
+fn return_presses_the_remove_action() {
+    // Return presses the focused action, like a button.
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("asset-remove-asset_1", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("asset-remove-asset_1"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.remove_armed.as_deref(), Some("asset_1"));
+}
+
+#[test]
+fn escape_disarms_the_removal_and_keeps_the_keyboard_ring() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("asset-remove-asset_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.remove_armed.as_deref(), Some("asset_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.remove_armed.is_none());
+    assert_eq!(
+        rt.state.remove_notice.as_deref(),
+        Some("Entfernen abgebrochen.")
+    );
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .expect("focus is back on the remove action");
+    assert_eq!(focused.key.as_deref(), Some("asset-remove-asset_1"));
+    assert!(focused.focus_visible, "a keyboard cancel keeps the ring");
+}
+
+#[test]
+fn an_audio_asset_opens_its_original() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].kind = "audio".to_owned();
+        detail.assets[0].mime = "audio/wav".to_owned();
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-open-asset_1").is_some());
+    assert_eq!(
+        element_label(&rt, "asset-open-asset_1"),
+        "Original öffnen: strand.jpg"
+    );
+    let open = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("asset-open-asset_1"))
+        .expect("open action");
+    assert!(open.focusable, "the open action stays keyboard reachable");
+}
+
+#[test]
+fn a_reader_gets_no_remove_and_no_blocked_or_original_open() {
+    // Removing is owner-only.
+    let mut rt = runtime(reader_detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("asset-open-asset_1").is_some());
+    assert!(rt.find("asset-remove-asset_1").is_none());
+
+    // The original of a non-image asset stays with the owner.
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].kind = "audio".to_owned();
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-open-asset_1").is_none());
+
+    // A blocked image is never offered, not even as a preview.
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].red = true;
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-open-asset_1").is_none());
+
+    // An unapproved yellow image is blocked too.
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.assets[0].yellow = true;
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("asset-open-asset_1").is_none());
 }
 
 #[test]

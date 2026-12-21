@@ -2,7 +2,8 @@
 
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Align, Color, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, hex, row, text, text_input,
+    Align, Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, hex, row,
+    text, text_input,
 };
 
 use crate::models::{
@@ -562,6 +563,44 @@ fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) ->
         .role("button")
         .label(label)
         .disabled(!enabled)
+        .px(14.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(if enabled { t.card } else { t.control_off })
+        .border(
+            1.0,
+            if enabled {
+                accent(2, dark)
+            } else {
+                t.control_off
+            },
+        )
+        .child(text(label.to_owned()).font(type_::LABEL).color(if enabled {
+            t.text
+        } else {
+            t.text_secondary
+        }))
+}
+
+/// A destructive control that stays focusable while its request runs:
+/// `aria_disabled` tells assistive tech instead of dropping keyboard focus,
+/// and the press handler ignores extra presses.
+fn busy_danger_action(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    enabled: bool,
+    busy: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(accessible)
+        .aria_disabled(!enabled)
+        .busy(busy)
+        .focusable(true)
+        .press_on_return()
         .px(14.0)
         .py(10.0)
         .radius(10.0)
@@ -2930,6 +2969,26 @@ fn ai_results_list(detail: &crate::models::IdeaDetail, t: Theme) -> El {
     list
 }
 
+/// The polite status line of the files section: armed, running and last
+/// successful removal all announce through it.
+fn assets_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if let Some(id) = &state.remove_busy {
+        return match detail.assets.iter().find(|asset| &asset.id == id) {
+            Some(asset) => format!("„{}“ wird entfernt …", asset.display_name()),
+            None => "Wird entfernt …".to_owned(),
+        };
+    }
+    if let Some(id) = &state.remove_armed
+        && let Some(asset) = detail.assets.iter().find(|asset| &asset.id == id)
+    {
+        return format!(
+            "Erneut drücken löscht „{}“ dauerhaft.",
+            asset.display_name()
+        );
+    }
+    state.remove_notice.clone().unwrap_or_default()
+}
+
 fn assets_section(
     state: &State,
     detail: &crate::models::IdeaDetail,
@@ -2937,11 +2996,31 @@ fn assets_section(
     t: Theme,
     dark: bool,
 ) -> El {
-    let mut section = col().w_full().gap(16.0).py(6.0).child(
-        text(format!("Dateien ({})", detail.assets.len()))
-            .font(type_::TITLE)
-            .color(t.text),
-    );
+    let heading = text(format!("Dateien ({})", detail.assets.len()))
+        .key("assets-heading")
+        .role("heading")
+        .level(2)
+        .focusable(true)
+        // A focus target after a removal, not an extra Tab stop.
+        .tab_index(-1)
+        .font(type_::TITLE)
+        .color(t.text);
+    let mut section = col()
+        .w_full()
+        .gap(16.0)
+        .py(6.0)
+        .child(heading)
+        // Persistent: only its text changes, so a reader announces the armed,
+        // running and finished removal without losing the region.
+        .child(
+            el().key("assets-status").role("status").w_full().child(
+                text(assets_status(state, detail))
+                    .key("assets-status-text")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
     if detail.assets.is_empty() {
         section = section.child(
             text("Noch keine Dateien.")
@@ -2975,7 +3054,7 @@ fn asset_card(
         .radius(12.0)
         .fill(t.card);
     let mut head = row().w_full().gap(10.0).center_y();
-    if asset.kind == "image"
+    if asset.opens_preview()
         && let Some(cache) = state.images.as_ref()
     {
         let preview = cache.url(
@@ -3012,26 +3091,132 @@ fn asset_card(
                 .wrap(),
         );
     }
-    head = head.child(info).child(
-        action(
-            &format!("asset-open-{id}"),
-            "Vorschau",
-            asset.kind == "image",
-            false,
-            t,
-            dark,
-        )
-        .label(format!("Vorschau: {}", asset.display_name()))
-        .on_press(move |_s: &mut State, tx: &mut Tx| {
-            let _ = tx.open_url(&format!("/api/assets/{id}/preview"));
-        }),
-    );
+    // An image opens the cleaned preview; audio and plain text open the
+    // original, which only the owner may see. A blocked image is never offered
+    // to a reader, even when the mark came from a shared idea.
+    let blocked = asset.blocked();
+    let open_enabled = if asset.opens_preview() {
+        owner || !blocked
+    } else {
+        owner
+    };
+    let open_label = if asset.opens_preview() {
+        "Vorschau"
+    } else {
+        "Original öffnen"
+    };
+    let open_path = asset.open_path();
+    head = head.child(info);
+    if open_enabled {
+        head = head.child(
+            action(
+                &format!("asset-open-{id}"),
+                open_label,
+                true,
+                false,
+                t,
+                dark,
+            )
+            .label(format!("{open_label}: {}", asset.display_name()))
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |_s: &mut State, tx: &mut Tx| {
+                let _ = tx.open_url(&open_path);
+            }),
+        );
+    }
     card = card.child(head);
 
     // A red mark is a hard block and offers no approval; a yellow mark needs
     // the owner's confirmation of the anonymized preview before it is shared.
     if owner && asset.yellow && !asset.red {
         card = card.child(yellow_approval_row(state, asset, t, dark));
+    }
+
+    if owner {
+        // Removing a stored file is destructive: the first press only arms it,
+        // the second deletes, like the idea's own delete action.
+        let armed = state.remove_armed.as_deref() == Some(asset.id.as_str());
+        let busy = state.remove_busy.as_deref() == Some(asset.id.as_str());
+        let remove_label = if busy {
+            "Wird entfernt …"
+        } else if armed {
+            "Wirklich entfernen?"
+        } else {
+            "Entfernen"
+        };
+        // The question mark belongs to the visible text; the accessible name
+        // states the consequence plainly.
+        let remove_name = if busy {
+            "Wird entfernt"
+        } else if armed {
+            "Wirklich entfernen"
+        } else {
+            "Entfernen"
+        };
+        let remove_id = id.clone();
+        let cancel_id = id.clone();
+        let escape_id = id.clone();
+        let mut actions = row().w_full().gap(6.0).flex_wrap().child(
+            busy_danger_action(
+                &format!("asset-remove-{id}"),
+                remove_label,
+                &format!("{remove_name}: {}", asset.display_name()),
+                !busy && state.remove_busy.is_none(),
+                busy,
+                t,
+                dark,
+            )
+            .on_press(move |s: &mut State| s.remove_asset(&remove_id)),
+        );
+        if armed {
+            actions = actions.child(
+                action(
+                    &format!("asset-remove-cancel-{id}"),
+                    "Abbrechen",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .focusable(true)
+                .press_on_return()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.cancel_remove(&cancel_id);
+                    focus_after(tx, format!("asset-remove-{cancel_id}"));
+                }),
+            );
+        }
+        // Escape disarms the confirmation, as the Abbrechen button does, and
+        // hands focus back to the remove action.
+        actions = actions.on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape || s.remove_armed.as_deref() != Some(escape_id.as_str()) {
+                return false;
+            }
+            s.cancel_remove(&escape_id);
+            focus_after(tx, format!("asset-remove-{escape_id}"));
+            true
+        });
+        card = card.child(actions);
+        // A failed removal is named with its file, right inside that card.
+        if let Some((error_id, message)) = &state.remove_error
+            && error_id == &asset.id
+        {
+            card = card.child(
+                el().key(format!("asset-remove-error-{id}"))
+                    .role("alert")
+                    .w_full()
+                    .child(
+                        text(format!(
+                            "„{}“ konnte nicht entfernt werden: {message}",
+                            asset.display_name()
+                        ))
+                        .font(type_::LABEL)
+                        .color(accent(2, dark))
+                        .wrap(),
+                    ),
+            );
+        }
     }
 
     if owner {
