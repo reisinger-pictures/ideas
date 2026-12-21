@@ -1,7 +1,7 @@
 //! The Rune views: session gate, inbox, idea detail and moodboard detail.
 
 use rune::tok::{self, Theme, type_};
-use rune::{Align, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, hex, row, text, text_input};
 
 use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
@@ -13,10 +13,74 @@ use crate::state::{
     State,
 };
 
+/// The app's own design tokens: warm paper, sage green, quiet ink. The values
+/// follow the agreed mockup direction instead of the neutral Rune defaults.
+fn theme(dark: bool) -> Theme {
+    let c = |s: &str| hex(s).expect("valid design token");
+    if dark {
+        Theme {
+            bg: c("#141613"),
+            card: c("#1C1F1B"),
+            card_border: c("#FFFFFF14"),
+            text: c("#EFEEE8"),
+            text_secondary: c("#A6A99F"),
+            separator: c("#FFFFFF17"),
+            control_track: c("#FFFFFF12"),
+            control_off: c("#FFFFFF1F"),
+            indicator: c("#3E6650"),
+            knob: c("#F5F4EF"),
+            hover: c("#FFFFFF0A"),
+            press: c("#FFFFFF14"),
+            shadow: c("#0000006B"),
+            shadow_soft: c("#00000047"),
+            edge: c("#0000004D"),
+            knob_shadow: c("#0000004D"),
+        }
+    } else {
+        Theme {
+            bg: c("#F7F6F2"),
+            card: c("#FFFEFB"),
+            card_border: c("#0000000F"),
+            text: c("#242622"),
+            text_secondary: c("#646860"),
+            separator: c("#E5E3DC"),
+            control_track: c("#ECEAE3"),
+            control_off: c("#E1DFD7"),
+            indicator: c("#FFFFFF"),
+            knob: c("#FFFFFF"),
+            hover: c("#2426220D"),
+            press: c("#2426221F"),
+            shadow: c("#24262229"),
+            shadow_soft: c("#24262212"),
+            edge: c("#24262233"),
+            knob_shadow: c("#2426224D"),
+        }
+    }
+}
+
+/// The accent palette: sage green for actions, terracotta for creative marks.
+/// Error red stays the system red so warnings remain unmistakable.
+fn accent(i: usize, dark: bool) -> Color {
+    let c = |s: &str| hex(s).expect("valid design token");
+    match i % 6 {
+        0 => {
+            if dark { c("#3E6650") } else { c("#365B4A") }
+        }
+        2 => tok::accent(2, dark),
+        3 => {
+            if dark { c("#D69A6B") } else { c("#B85F43") }
+        }
+        4 => {
+            if dark { c("#7FA98F") } else { c("#365B4A") }
+        }
+        _ => tok::accent(i, dark),
+    }
+}
+
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
-    let t = tok::theme(dark);
+    let t = theme(dark);
     let [top, right, bottom, left] = cx.safe_area();
 
     let mut page = col()
@@ -247,7 +311,7 @@ fn alert_line(message: &str, color: rune::Color) -> El {
 
 /// A one-line error inside a card.
 fn error_line(message: &str, dark: bool) -> El {
-    alert_line(message, tok::accent(2, dark))
+    alert_line(message, accent(2, dark))
 }
 
 fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, _dark: bool) -> El {
@@ -282,7 +346,7 @@ fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool)
         .child(
             text("Etwas ist schiefgelaufen")
                 .font(type_::TITLE)
-                .color(tok::accent(2, dark))
+                .color(accent(2, dark))
                 .wrap(),
         )
         .child(alert_line(message, t.text_secondary));
@@ -296,7 +360,7 @@ fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: 
     let fill = if !enabled {
         t.control_off
     } else if primary {
-        tok::accent(0, dark)
+        accent(0, dark)
     } else {
         t.control_track
     };
@@ -327,7 +391,7 @@ fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
         .py(7.0)
         .radius(8.0)
         .fill(if active {
-            tok::accent(0, dark)
+            accent(0, dark)
         } else {
             t.control_track
         })
@@ -401,7 +465,7 @@ fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) ->
         .border(
             1.0,
             if enabled {
-                tok::accent(2, dark)
+                accent(2, dark)
             } else {
                 t.control_off
             },
@@ -509,7 +573,7 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
             .child(
                 text("Aus einem Gedanken wird ein Bild.")
                     .font(type_::TITLE)
-                    .color(tok::accent(0, dark))
+                    .color(accent(0, dark))
                     .align(Align::Center),
             )
             .child(
@@ -525,9 +589,9 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                     .gap(10.0)
                     .center_y()
                     .justify_center()
-                    .child(motive("Licht", tok::accent(0, dark), 112.0))
-                    .child(motive("Farbe", tok::accent(2, dark), 136.0))
-                    .child(motive("Ruhe", tok::accent(3, dark), 100.0)),
+                    .child(motive("Licht", accent(0, dark), 112.0))
+                    .child(motive("Farbe", accent(2, dark), 136.0))
+                    .child(motive("Ruhe", accent(3, dark), 100.0)),
             )
             .child(
                 col()
@@ -541,7 +605,7 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                             .px(16.0)
                             .py(10.0)
                             .radius(10.0)
-                            .fill(tok::accent(0, dark))
+                            .fill(accent(0, dark))
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let _ = tx.open_url_same_tab("/auth/login");
                             })
@@ -610,7 +674,7 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 "favorite-error",
                 error,
                 t.control_track,
-                tok::accent(2, dark),
+                accent(2, dark),
             ));
         }
     }
@@ -1185,7 +1249,7 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             dark,
         ),
         Load::Ready(ideas) => {
-            let mut list = col().w_full().gap(10.0).py(4.0);
+            let mut list = col().w_full().gap(20.0).py(8.0);
             for idea in ideas {
                 list = list.child(idea_card(idea, state, cx, t, dark));
             }
@@ -1237,7 +1301,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
             })
             .font(type_::LABEL)
             .color(if selected {
-                tok::accent(0, dark)
+                accent(0, dark)
             } else {
                 t.text_secondary
             }),
@@ -1433,6 +1497,7 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
+                .gap(16.0)
                 .scroll(ScrollSpec::default())
                 .scroll_edge_fade(12.0)
                 .child(detail_editor(state, detail, t, dark));
@@ -1817,7 +1882,7 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
         ),
         SaveState::Saving => ("Speichert …", t.text_secondary),
         SaveState::Saved => ("Gespeichert.", t.text_secondary),
-        SaveState::Failed(_) => ("Speichern fehlgeschlagen.", tok::accent(2, dark)),
+        SaveState::Failed(_) => ("Speichern fehlgeschlagen.", accent(2, dark)),
     };
     line = line.child(
         el().role("status")
@@ -1830,7 +1895,7 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
                 el().role("alert").child(
                     text(message.clone())
                         .font(type_::LABEL)
-                        .color(tok::accent(2, dark))
+                        .color(accent(2, dark))
                         .wrap(),
                 ),
             )
@@ -2082,7 +2147,7 @@ fn candidate_row(
         text(if selected { "✓" } else { "○" })
             .font(type_::BODY)
             .color(if selected {
-                tok::accent(0, dark)
+                accent(0, dark)
             } else {
                 t.text_secondary
             }),
@@ -2628,7 +2693,7 @@ fn assets_section(
     t: Theme,
     dark: bool,
 ) -> El {
-    let mut section = col().w_full().gap(8.0).py(6.0).child(
+    let mut section = col().w_full().gap(16.0).py(6.0).child(
         text(format!("Dateien ({})", detail.assets.len()))
             .font(type_::TITLE)
             .color(t.text),
@@ -2699,7 +2764,7 @@ fn asset_card(
         info = info.child(
             text(mark.to_owned())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark))
+                .color(accent(2, dark))
                 .wrap(),
         );
     }
@@ -2818,7 +2883,7 @@ fn comment_editor(
                     .grow(1.0)
                     .child(text(status).font(type_::LABEL).color(
                         if draft.error.is_some() && !draft.busy {
-                            tok::accent(2, dark)
+                            accent(2, dark)
                         } else {
                             t.text_secondary
                         },
@@ -3121,7 +3186,7 @@ fn boards_view(state: &State, t: Theme, dark: bool) -> El {
         body = body.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark))
+                .color(accent(2, dark))
                 .wrap(),
         );
     }
@@ -3314,7 +3379,7 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                 .padding(6.0)
                 .radius(8.0)
                 .fill(if active {
-                    tok::accent(0, dark)
+                    accent(0, dark)
                 } else {
                     t.control_track
                 })
@@ -4325,7 +4390,7 @@ fn share_banner(state: &State, account: &str, t: Theme, dark: bool) -> El {
         .child(
             text(format!("Geteilter Inhalt für {account}"))
                 .font(type_::TITLE)
-                .color(tok::accent(0, dark)),
+                .color(accent(0, dark)),
         );
     if !share.headline().is_empty() {
         card = card.child(
