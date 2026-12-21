@@ -420,6 +420,10 @@ pub struct State {
     pub prep_seq: u64,
     /// The entry whose delete is armed (a second press deletes).
     pub prep_delete_armed: Option<String>,
+    /// The entry a running delete belongs to, so only its control reads busy.
+    pub prep_delete_busy: Option<String>,
+    /// The polite status line of the preparation: armed, running and finished.
+    pub prep_notice: Option<String>,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
     pub dictation_target: DictationTarget,
@@ -636,6 +640,8 @@ impl Default for State {
             prep_error: None,
             prep_seq: 0,
             prep_delete_armed: None,
+            prep_delete_busy: None,
+            prep_notice: None,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
             dictation_audio: None,
@@ -903,6 +909,8 @@ impl State {
         self.prep_editing = None;
         self.prep_error = None;
         self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
         self.leave_after_save = false;
         self.detail_leave_prompt = false;
         self.create_board_after_save = false;
@@ -1650,6 +1658,8 @@ impl State {
         self.prep_error = None;
         self.prep_seq = Self::next(&mut self.prep_seq);
         self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -1759,6 +1769,8 @@ impl State {
         self.prep_error = None;
         self.prep_seq = Self::next(&mut self.prep_seq);
         self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -2593,16 +2605,27 @@ impl State {
         })
     }
 
+    /// Whether the typed amount is not a valid quantity. An empty form is not
+    /// an error, it simply does nothing.
+    pub fn prep_quantity_invalid(&self) -> bool {
+        !self.prep_title.text.trim().is_empty()
+            && parse_quantity(&self.prep_quantity.text).is_none()
+    }
+
+    /// Whether the typed price is not a valid amount (shopping list only).
+    pub fn prep_price_invalid(&self) -> bool {
+        !self.prep_title.text.trim().is_empty()
+            && self.prep_kind == "shopping"
+            && parse_price_cents(&self.prep_price.text).is_none()
+    }
+
     /// A short German hint for an invalid draft field, `None` when it is ok.
     /// An empty form is not an error, it simply does nothing.
     pub fn prep_draft_error(&self) -> Option<&'static str> {
-        if self.prep_title.text.trim().is_empty() {
-            return None;
-        }
-        if parse_quantity(&self.prep_quantity.text).is_none() {
+        if self.prep_quantity_invalid() {
             return Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.");
         }
-        if self.prep_kind == "shopping" && parse_price_cents(&self.prep_price.text).is_none() {
+        if self.prep_price_invalid() {
             return Some("Der Preis muss eine Zahl wie 12,50 sein.");
         }
         None
@@ -2632,6 +2655,7 @@ impl State {
             .replace_text(item.price_cents.map(format_price_cents).unwrap_or_default());
         self.prep_error = None;
         self.prep_delete_armed = None;
+        self.prep_notice = None;
     }
 
     /// Empties the draft and leaves the edit mode.
@@ -2653,6 +2677,7 @@ impl State {
         self.prep_busy = true;
         self.prep_error = None;
         self.prep_delete_armed = None;
+        self.prep_notice = None;
         self.prep_seq = Self::next(&mut self.prep_seq);
         api::save_prep(self, &idea_id);
     }
@@ -2662,6 +2687,7 @@ impl State {
             return false;
         }
         self.prep_busy = false;
+        self.prep_delete_busy = None;
         match result {
             Ok(item) => {
                 if let Load::Ready(detail) = &mut self.detail {
@@ -2677,6 +2703,7 @@ impl State {
                 }
                 self.cancel_prep_edit();
                 self.prep_error = None;
+                self.prep_notice = Some("Eintrag gespeichert.".to_owned());
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.prep_error = Some(err.message()),
@@ -2691,16 +2718,28 @@ impl State {
         }
         if self.prep_delete_armed.as_deref() != Some(item_id) {
             self.prep_delete_armed = Some(item_id.to_owned());
+            self.prep_notice = None;
             return;
         }
         let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
             return;
         };
         let item_id = item_id.to_owned();
+        self.prep_delete_armed = None;
         self.prep_busy = true;
+        self.prep_delete_busy = Some(item_id.clone());
         self.prep_error = None;
+        self.prep_notice = None;
         self.prep_seq = Self::next(&mut self.prep_seq);
         api::delete_prep(self, &idea_id, &item_id);
+    }
+
+    /// Disarms a confirmed delete without removing anything.
+    pub fn cancel_prep_delete(&mut self, item_id: &str) {
+        if self.prep_delete_armed.as_deref() == Some(item_id) {
+            self.prep_delete_armed = None;
+            self.prep_notice = Some("Löschen abgebrochen.".to_owned());
+        }
     }
 
     pub fn apply_prep_deleted(
@@ -2713,9 +2752,17 @@ impl State {
             return false;
         }
         self.prep_busy = false;
+        self.prep_delete_busy = None;
         match result {
             Ok(()) => {
+                let mut removed_title = String::new();
                 if let Load::Ready(detail) = &mut self.detail {
+                    removed_title = detail
+                        .prep
+                        .iter()
+                        .find(|item| item.id == item_id)
+                        .map(|item| item.title.clone())
+                        .unwrap_or_default();
                     detail.prep.retain(|item| item.id != item_id);
                 }
                 if self.prep_editing.as_deref() == Some(item_id) {
@@ -2723,9 +2770,17 @@ impl State {
                 }
                 self.prep_delete_armed = None;
                 self.prep_error = None;
+                self.prep_notice = Some(if removed_title.is_empty() {
+                    "Eintrag gelöscht.".to_owned()
+                } else {
+                    format!("Eintrag „{removed_title}“ gelöscht.")
+                });
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.prep_error = Some(err.message()),
+            Err(err) => {
+                self.prep_notice = None;
+                self.prep_error = Some(err.message());
+            }
         }
         true
     }

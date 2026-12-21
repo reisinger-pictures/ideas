@@ -2624,6 +2624,94 @@ fn plan_view_offers_the_requirement_inputs_and_starts_the_request() {
 }
 
 #[test]
+fn leaving_the_plan_returns_focus_to_the_selection_bar() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // The selection survives, so the focus target of the inbox is the
+    // selection bar, not the "Moodboard zusammenstellen" toggle.
+    assert!(rt.find("select-mode").is_none());
+    rt.click("back");
+    assert_eq!(rt.state.route, Route::Inbox);
+    assert!(rt.state.selecting);
+    assert_eq!(focused_key(&rt).as_deref(), Some("plan-open"));
+}
+
+#[test]
+fn opening_the_plan_focuses_its_first_field() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "plan-open");
+    assert_eq!(rt.state.route, Route::Plan);
+    assert_eq!(focused_key(&rt).as_deref(), Some("plan-constraints"));
+}
+
+#[test]
+fn a_running_plan_keeps_its_button_focusable_and_announces_the_result() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "plan-create");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.plan_busy);
+    let create = element(&rt, "plan-create");
+    assert!(create.focusable, "the pressed control stays focusable");
+    assert!(create.disabled, "busy is announced, not the disabled state");
+    assert!(create.busy);
+    assert_eq!(
+        element_text(&rt, "plan-status-text"),
+        "Regieplan wird erstellt …"
+    );
+
+    let seq = rt.state.plan_seq;
+    let plan = DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Welches Objektiv?".to_owned(),
+            kind: "open".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        checklist: vec!["Akkus laden".to_owned()],
+        ..DirectingPlan::default()
+    };
+    assert!(rt.state.apply_plan(seq, Ok(plan)));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // The finished plan announces through the persistent status line and its
+    // sections are real headings.
+    assert_eq!(
+        element_text(&rt, "plan-status-text"),
+        "Regieplan fertig: 1 Schritt, 1 Frage, 1 Punkt auf der Checkliste."
+    );
+    assert_eq!(element(&rt, "plan-heading").level, Some(2));
+    assert_eq!(element(&rt, "plan-questions-heading").level, Some(3));
+    assert_eq!(element(&rt, "plan-checklist-heading").level, Some(3));
+}
+
+#[test]
 fn offline_status_shows_the_german_banner() {
     let mut rt = runtime(ready_state());
     rt.frame(0.0);
@@ -4333,4 +4421,144 @@ fn reader_prep_is_read_only_and_without_costs() {
     }
     let detail = rt.state.detail.ready().expect("detail");
     assert!(detail.prep.iter().all(|item| item.price_cents.is_none()));
+}
+
+#[test]
+fn prep_controls_name_their_entry_and_sections_are_headings() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250))];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(
+        element_label(&rt, "prep-edit-prep_1"),
+        "Sonnenblumen bearbeiten"
+    );
+    assert_eq!(
+        element_label(&rt, "prep-delete-prep_1"),
+        "Sonnenblumen löschen"
+    );
+    // The preparation note must not share the name of the idea's note.
+    assert_eq!(element_label(&rt, "prep-note"), "Notiz zum Eintrag");
+    assert_ne!(
+        element_label(&rt, "prep-note"),
+        element_label(&rt, "detail-body")
+    );
+    let heading = element(&rt, "prep-heading");
+    assert_eq!(heading.role, "heading");
+    assert_eq!(heading.level, Some(2));
+}
+
+#[test]
+fn prep_form_fields_carry_visible_captions() {
+    let mut state = detail_state();
+    state.prep_kind = "shopping".to_owned();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for expected in [
+        "Bezeichnung",
+        "Notiz zum Eintrag (optional)",
+        "Menge",
+        "Preis in Euro",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "missing caption {expected}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_prep_draft_shows_an_alert_next_to_the_fields() {
+    let mut state = detail_state();
+    state.prep_title.replace_text("Film");
+    state.prep_quantity.replace_text("0");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(element(&rt, "prep-draft-error").role, "alert");
+    assert!(rt.elements().into_iter().any(|element| {
+        element.text.as_deref() == Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.")
+    }));
+}
+
+#[test]
+fn prep_deletion_keeps_focus_and_reports_through_the_status_line() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250))];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prep-delete-prep_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "Erneut drücken löscht „Sonnenblumen“ dauerhaft. Escape bricht ab."
+    );
+
+    // The second press sends the delete: the control stays focusable and the
+    // focus moves to the editor, whose row disappears on success.
+    press_key(&mut rt, Key::Enter);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.prep_busy);
+    assert_eq!(rt.state.prep_delete_busy.as_deref(), Some("prep_1"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("prep-title"));
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "„Sonnenblumen“ wird gelöscht …"
+    );
+    let delete = element(&rt, "prep-delete-prep_1");
+    assert!(delete.focusable, "the busy delete stays focusable");
+    assert!(delete.disabled);
+    assert!(delete.busy);
+
+    let seq = rt.state.prep_seq;
+    assert!(rt.state.apply_prep_deleted(seq, "prep_1", Ok(())));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "Eintrag „Sonnenblumen“ gelöscht."
+    );
+    assert!(rt.find("prep-item-prep_1").is_none());
+}
+
+#[test]
+fn escape_cancels_an_armed_prep_delete() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "prop", "Stuhl", None)];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prep-delete-prep_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.prep_delete_armed.is_none());
+    assert_eq!(
+        rt.state.prep_notice.as_deref(),
+        Some("Löschen abgebrochen.")
+    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("prep-delete-prep_1"));
 }

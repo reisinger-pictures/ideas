@@ -262,7 +262,8 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
                     }
                     Route::Plan => {
                         s.close_plan();
-                        focus_after(tx, "select-mode");
+                        // The selection stays: the plan reopens from it.
+                        focus_after(tx, "plan-open");
                     }
                     Route::Inbox => {}
                 })
@@ -624,6 +625,46 @@ fn busy_danger_action(
         } else {
             t.text_secondary
         }))
+}
+
+/// A primary or secondary action that stays focusable while its request
+/// runs: `aria_disabled` tells assistive tech instead of dropping keyboard
+/// focus, and the press handler ignores extra presses.
+fn busy_action(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    busy: bool,
+    primary: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let fill = if !enabled {
+        t.control_off
+    } else if primary {
+        accent(0, dark)
+    } else {
+        t.control_track
+    };
+    let ink = if !enabled {
+        t.text_secondary
+    } else if primary {
+        t.knob
+    } else {
+        t.text
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .aria_disabled(!enabled)
+        .busy(busy)
+        .focusable(true)
+        .press_on_return()
+        .px(14.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(fill)
+        .child(text(label.to_owned()).font(type_::LABEL).color(ink))
 }
 
 /// Save, discard and stay handlers of a leaving question.
@@ -1355,14 +1396,51 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
                     }),
                 )
                 .child(
-                    action("plan-open", "Regieplan", selected > 0, false, t, dark)
-                        .on_press(|s: &mut State| s.open_plan()),
+                    action("plan-open", "Regieplan", selected > 0, false, t, dark).on_press(
+                        |s: &mut State, tx: &mut Tx| {
+                            s.open_plan();
+                            // The plan replaces the selection bar: focus enters
+                            // its first field.
+                            focus_after(tx, "plan-constraints");
+                        },
+                    ),
                 ),
         );
     if let Some(error) = &state.moodboard_error {
         card = card.child(error_line(error, dark));
     }
     card
+}
+
+/// The polite status line of the directing plan: running, finished or failed.
+fn plan_status(state: &State) -> String {
+    if state.plan_busy {
+        return "Regieplan wird erstellt …".to_owned();
+    }
+    match &state.plan {
+        Load::Ready(plan) => {
+            let count = |n: usize, one: &str, many: &str| {
+                if n == 1 {
+                    format!("1 {one}")
+                } else {
+                    format!("{n} {many}")
+                }
+            };
+            format!(
+                "Regieplan fertig: {}, {}, {}.",
+                count(plan.steps.len(), "Schritt", "Schritte"),
+                count(plan.questions.len(), "Frage", "Fragen"),
+                count(
+                    plan.checklist.len(),
+                    "Punkt auf der Checkliste",
+                    "Punkte auf der Checkliste",
+                )
+            )
+        }
+        Load::Failed(_) => "Regieplan konnte nicht erstellt werden.".to_owned(),
+        Load::Loading => "Regieplan wird erstellt …".to_owned(),
+        Load::Idle => String::new(),
+    }
 }
 
 /// The directing plan: requirement inputs, then the order with descriptions,
@@ -1380,6 +1458,9 @@ fn plan_view(state: &State, t: Theme, dark: bool) -> El {
             .fill(t.card)
             .child(
                 text("Regieplan aus der Auswahl")
+                    .key("plan-heading")
+                    .role("heading")
+                    .level(2)
                     .font(type_::TITLE)
                     .color(t.text),
             )
@@ -1432,7 +1513,7 @@ fn plan_view(state: &State, t: Theme, dark: bool) -> El {
                 .on_edit(|s: &mut State| &mut s.plan_instruction),
             )
             .child(
-                action(
+                busy_action(
                     "plan-create",
                     if state.plan_busy {
                         "Plan wird erstellt …"
@@ -1442,12 +1523,24 @@ fn plan_view(state: &State, t: Theme, dark: bool) -> El {
                         "Regieplan erstellen"
                     },
                     selected > 0 && !state.plan_busy,
+                    state.plan_busy,
                     true,
                     t,
                     dark,
                 )
                 .on_press(|s: &mut State| s.generate_plan()),
             ),
+    );
+    // Persistent: only its text changes, so the finished plan (or a failure)
+    // is announced without losing the region.
+    page = page.child(
+        el().key("plan-status").role("status").w_full().child(
+            text(plan_status(state))
+                .key("plan-status-text")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        ),
     );
     page = page.child(
         col()
@@ -1592,13 +1685,27 @@ fn plan_card(plan: &DirectingPlan, t: Theme, dark: bool) -> El {
         );
     }
     if !plan.questions.is_empty() {
-        card = card.child(text("Offene Punkte").font(type_::TITLE).color(t.text));
+        card = card.child(
+            text("Offene Punkte")
+                .key("plan-questions-heading")
+                .role("heading")
+                .level(3)
+                .font(type_::TITLE)
+                .color(t.text),
+        );
         for question in &plan.questions {
             card = card.child(question_line(question, t, dark));
         }
     }
     if !plan.checklist.is_empty() {
-        card = card.child(text("Checkliste").font(type_::TITLE).color(t.text));
+        card = card.child(
+            text("Checkliste")
+                .key("plan-checklist-heading")
+                .role("heading")
+                .level(3)
+                .font(type_::TITLE)
+                .color(t.text),
+        );
         for item in &plan.checklist {
             card = card.child(
                 row()
@@ -3797,6 +3904,29 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
     block
 }
 
+/// The polite status line of the preparation: armed, running, saved, deleted
+/// or cancelled. Only its text changes, so a reader keeps the region.
+fn prep_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if let Some(id) = &state.prep_delete_busy {
+        return match detail.prep.iter().find(|item| &item.id == id) {
+            Some(item) => format!("„{}“ wird gelöscht …", item.title),
+            None => "Eintrag wird gelöscht …".to_owned(),
+        };
+    }
+    if state.prep_busy {
+        return "Eintrag wird gespeichert …".to_owned();
+    }
+    if let Some(id) = &state.prep_delete_armed
+        && let Some(item) = detail.prep.iter().find(|item| &item.id == id)
+    {
+        return format!(
+            "Erneut drücken löscht „{}“ dauerhaft. Escape bricht ab.",
+            item.title
+        );
+    }
+    state.prep_notice.clone().unwrap_or_default()
+}
+
 /// Shooting preparation of an idea. The owner edits every list; a granted
 /// reader sees the same lists without costs and without any control.
 fn prep_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
@@ -3811,6 +3941,9 @@ fn prep_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dar
         .py(6.0)
         .child(
             text("Shootingvorbereitung")
+                .key("prep-heading")
+                .role("heading")
+                .level(2)
                 .font(type_::TITLE)
                 .color(t.text),
         )
@@ -3825,6 +3958,17 @@ fn prep_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dar
             )
             .font(type_::LABEL)
             .color(t.text_secondary),
+        )
+        // Persistent: announces the armed, running and finished delete
+        // without losing the region.
+        .child(
+            el().key("prep-status").role("status").w_full().child(
+                text(prep_status(state, detail))
+                    .key("prep-status-text")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
         );
     for group in prep_groups(&detail.prep) {
         if !owner && group.items.is_empty() {
@@ -3957,40 +4101,94 @@ fn prep_item_row(state: &State, item: &PrepItem, owner: bool, t: Theme, dark: bo
         );
     }
     if owner {
+        let name = if item.title.trim().is_empty() {
+            "Eintrag".to_owned()
+        } else {
+            item.title.clone()
+        };
         let edit_id = item.id.clone();
         let delete_id = item.id.clone();
+        let cancel_id = item.id.clone();
+        let escape_id = item.id.clone();
         let armed = state.prep_delete_armed.as_deref() == Some(item.id.as_str());
-        line = line.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .child(
-                    action(
-                        &format!("prep-edit-{}", item.id),
-                        "Bearbeiten",
-                        !state.prep_busy,
-                        false,
-                        t,
-                        dark,
-                    )
-                    .on_press(move |s: &mut State| s.begin_prep_edit(&edit_id)),
+        let busy = state.prep_delete_busy.as_deref() == Some(item.id.as_str());
+        let delete_name = if busy {
+            format!("{name}: wird gelöscht")
+        } else if armed {
+            format!("{name}: wirklich löschen")
+        } else {
+            format!("{name} löschen")
+        };
+        let mut actions = row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                action(
+                    &format!("prep-edit-{}", item.id),
+                    "Bearbeiten",
+                    !state.prep_busy,
+                    false,
+                    t,
+                    dark,
                 )
-                .child(
-                    danger_action(
-                        &format!("prep-delete-{}", item.id),
-                        if armed {
-                            "Wirklich löschen?"
-                        } else {
-                            "Löschen"
-                        },
-                        !state.prep_busy,
-                        t,
-                        dark,
-                    )
-                    .on_press(move |s: &mut State| s.delete_prep(&delete_id)),
-                ),
-        );
+                .label(format!("{name} bearbeiten"))
+                .on_press(move |s: &mut State| s.begin_prep_edit(&edit_id)),
+            )
+            .child(
+                busy_danger_action(
+                    &format!("prep-delete-{}", item.id),
+                    if busy {
+                        "Wird gelöscht …"
+                    } else if armed {
+                        "Wirklich löschen?"
+                    } else {
+                        "Löschen"
+                    },
+                    delete_name.as_str(),
+                    !state.prep_busy,
+                    busy,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let deleting = s.prep_delete_armed.as_deref() == Some(delete_id.as_str());
+                    s.delete_prep(&delete_id);
+                    if deleting {
+                        // The row leaves on success: park focus in the editor.
+                        focus_after(tx, "prep-title");
+                    }
+                }),
+            );
+        if armed {
+            actions = actions.child(
+                action(
+                    &format!("prep-delete-cancel-{}", item.id),
+                    "Abbrechen",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .focusable(true)
+                .press_on_return()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.cancel_prep_delete(&cancel_id);
+                    focus_after(tx, format!("prep-delete-{cancel_id}"));
+                }),
+            );
+        }
+        // Escape disarms the confirmation, as the Abbrechen button does, and
+        // hands focus back to the delete action.
+        actions = actions.on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape || s.prep_delete_armed.as_deref() != Some(escape_id.as_str()) {
+                return false;
+            }
+            s.cancel_prep_delete(&escape_id);
+            focus_after(tx, format!("prep-delete-{escape_id}"));
+            true
+        });
+        line = line.child(actions);
     }
     line
 }
@@ -4029,8 +4227,17 @@ fn prep_editor(state: &State, t: Theme, dark: bool) -> El {
             .on_press(move |s: &mut State| s.prep_kind = value.clone()),
         );
     }
+    let quantity_invalid = state.prep_quantity_invalid();
+    let price_invalid = state.prep_price_invalid();
+    let draft_error = state.prep_draft_error();
+    let mut quantity = field(&state.prep_quantity, "prep-quantity", "Menge", "1", true, t)
+        .on_edit(|s: &mut State| &mut s.prep_quantity);
+    if quantity_invalid {
+        quantity = quantity.invalid(true).described_by("prep-draft-error");
+    }
     card = card
         .child(kinds)
+        .child(caption("Bezeichnung", t))
         .child(
             field(
                 &state.prep_title,
@@ -4042,11 +4249,12 @@ fn prep_editor(state: &State, t: Theme, dark: bool) -> El {
             )
             .on_edit(|s: &mut State| &mut s.prep_title),
         )
+        .child(caption("Notiz zum Eintrag (optional)", t))
         .child(
             field(
                 &state.prep_note,
                 "prep-note",
-                "Notiz",
+                "Notiz zum Eintrag",
                 "Details, Skizze oder Kamerawerte",
                 false,
                 t,
@@ -4054,28 +4262,42 @@ fn prep_editor(state: &State, t: Theme, dark: bool) -> El {
             .on_edit(|s: &mut State| &mut s.prep_note),
         );
     let mut numbers = row().w_full().gap(8.0).flex_wrap().child(
-        field(&state.prep_quantity, "prep-quantity", "Menge", "1", true, t)
-            .on_edit(|s: &mut State| &mut s.prep_quantity),
+        col()
+            .gap(2.0)
+            .grow(1.0)
+            .child(caption("Menge", t))
+            .child(quantity),
     );
     if state.prep_kind == "shopping" {
+        let mut price = field(
+            &state.prep_price,
+            "prep-price",
+            "Preis (€)",
+            "12,50",
+            true,
+            t,
+        )
+        .on_edit(|s: &mut State| &mut s.prep_price);
+        if price_invalid {
+            price = price.invalid(true).described_by("prep-draft-error");
+        }
         numbers = numbers.child(
-            field(
-                &state.prep_price,
-                "prep-price",
-                "Preis (€)",
-                "12,50",
-                true,
-                t,
-            )
-            .on_edit(|s: &mut State| &mut s.prep_price),
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .child(caption("Preis in Euro", t))
+                .child(price),
         );
     }
     card = card.child(numbers);
-    if let Some(hint) = state.prep_draft_error() {
+    if let Some(hint) = draft_error {
         card = card.child(
-            text(hint.to_owned())
-                .font(type_::LABEL)
-                .color(accent(2, dark)),
+            el().key("prep-draft-error").role("alert").w_full().child(
+                text(hint.to_owned())
+                    .font(type_::LABEL)
+                    .color(accent(2, dark))
+                    .wrap(),
+            ),
         );
     }
     card = card.child(
