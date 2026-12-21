@@ -226,7 +226,7 @@ Container lauscht der Server immer auf `:8080`.
 
 Es gibt in v0.1.0 kein allgemeines Rate-Limiting in der App; begrenzt sind Passwortversuche auf
 Gastseiten und KI-Jobs pro Konto (HTTP 429, Fehlercode `ai_quota_exceeded`, `Retry-After` in
-Sekunden). Beide KI-Grenzen zählen nur KI-Jobs des Kontos: `0` deaktiviert die jeweilige Grenze,
+Sekunden). Beide KI-Grenzen zählen nur KI-Jobs des Kontos: `0` oder ein negativer Wert deaktiviert die jeweilige Grenze,
 die Standards sind bewusst knapp, weil alle Konten denselben Provider-Key nutzen. Der Proxy kann
 weiteres Rate-Limiting übernehmen. Hintergrundarbeit (Links, Transkription, KI, PDF) läuft als
 Job und soll Anfragen kurz halten.

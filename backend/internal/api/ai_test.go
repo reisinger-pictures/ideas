@@ -24,7 +24,7 @@ func aiApp(t *testing.T) *testApp {
 }
 
 // aiAppWithLimits configures the AI adapter with explicit per-account limits;
-// zero disables the respective limit.
+// zero or a negative value disables the respective limit.
 func aiAppWithLimits(t *testing.T, pending, perHour int) *testApp {
 	t.Helper()
 	return newTestAppWith(t, func(c *config.Config) {
@@ -229,6 +229,66 @@ func TestAIHourlyQuotaResetsWithTheWindow(t *testing.T) {
 	}
 	if resp := requestAIFor(t, a, alice, ideaID, "summary"); resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("after the window = %d, want 202", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+}
+
+// A negative limit is disabled, exactly like zero.
+func TestAIQuotaNegativeLimitsAreDisabled(t *testing.T) {
+	a := aiAppWithLimits(t, -1, -1)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Ohne Grenze")["id"].(string)
+
+	for _, kind := range []string{"variants", "title", "summary"} {
+		if resp := requestAIFor(t, a, alice, ideaID, kind); resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s with disabled limits = %d, want 202", kind, resp.StatusCode)
+		} else {
+			resp.Body.Close()
+		}
+	}
+}
+
+// The hourly quota counts per account: another account is served, a repeat of
+// queued work returns its job, and a refused request leaves no job behind.
+func TestAIHourlyQuotaIsPerAccountAndIdempotent(t *testing.T) {
+	a := aiAppWithLimits(t, 0, 1)
+	alice := a.login("alice@example.test")
+	bob := a.login("bob@example.test")
+	aliceIdea := a.createIdea(alice, "Alice")["id"].(string)
+	bobIdea := a.createIdea(bob, "Bob")["id"].(string)
+
+	first := decode(t, requestAIFor(t, a, alice, aliceIdea, "variants"))["job"].(map[string]any)
+	repeat := decode(t, requestAIFor(t, a, alice, aliceIdea, "variants"))["job"].(map[string]any)
+	if repeat["id"] != first["id"] {
+		t.Fatalf("repeat at the hourly quota created a new job: %v != %v", repeat["id"], first["id"])
+	}
+
+	countJobs := func(owner string) int {
+		t.Helper()
+		var n int
+		if err := a.store.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE owner_id = ?`, owner).Scan(&n); err != nil {
+			t.Fatalf("count jobs: %v", err)
+		}
+		return n
+	}
+	before := countJobs(alice.id)
+	resp := requestAIFor(t, a, alice, aliceIdea, "title")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second kind in the hour = %d, want 429", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("hourly 429 misses Retry-After")
+	}
+	if out := decode(t, resp); out["error"] != "ai_quota_exceeded" {
+		t.Fatalf("hourly quota error code = %v", out["error"])
+	}
+	if after := countJobs(alice.id); after != before {
+		t.Fatalf("a refused request created a job: %d -> %d", before, after)
+	}
+
+	if resp := requestAIFor(t, a, bob, bobIdea, "variants"); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("bob after alice hit the hourly quota = %d, want 202", resp.StatusCode)
 	} else {
 		resp.Body.Close()
 	}

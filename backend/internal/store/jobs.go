@@ -70,11 +70,48 @@ func jobIdeaError(err error, ideaID string) error {
 	return err
 }
 
+// The two quota predicates are the single definition of what a quota counts.
+// The atomic insert below and the count helpers use them, so enforcement and
+// the retry hint can never drift apart.
+const (
+	openJobsWhere   = `owner_id = ? AND kind = ? AND status IN ('pending', 'running')`
+	windowJobsWhere = `owner_id = ? AND kind = ? AND created_at >= ?`
+)
+
 // EnqueueJob is idempotent per owner when dedupeKey is set: a retried request
 // returns the existing job of that owner instead of creating a second one.
 // A payload with an idea_id binds the job to that idea: the row is deleted
 // with the idea and can never point at one that does not exist.
 func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string, payload any) (Job, error) {
+	return s.EnqueueJobWithinQuota(ctx, ownerID, kind, dedupeKey, payload, Quota{})
+}
+
+// Quota bounds the jobs of one kind an owner may start: MaxOpen limits how
+// many may be pending or running at the same time, MaxPerHour how many may be
+// created within Window. A value <= 0 disables that bound.
+type Quota struct {
+	MaxOpen    int
+	MaxPerHour int
+	Window     time.Duration
+}
+
+// ErrQuotaExceeded is the class of a refused enqueue.
+var ErrQuotaExceeded = errors.New("job quota exceeded")
+
+// QuotaError reports a refused enqueue. RetryAfter is the hint for the client.
+type QuotaError struct {
+	RetryAfter time.Duration
+}
+
+func (e *QuotaError) Error() string { return ErrQuotaExceeded.Error() }
+
+func (e *QuotaError) Unwrap() error { return ErrQuotaExceeded }
+
+// EnqueueJobWithinQuota is EnqueueJob with an atomic quota check: the counts
+// and the insert are one SQLite statement, so two parallel requests of the
+// same account cannot both pass the last free slot. A dedupe hit still
+// returns the existing job instead of a quota error.
+func (s *Store) EnqueueJobWithinQuota(ctx context.Context, ownerID, kind, dedupeKey string, payload any, q Quota) (Job, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return Job{}, err
@@ -85,18 +122,69 @@ func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 	}
 	now := Now()
 	id := NewID("job_")
-	_, err = s.DB.ExecContext(ctx, `
+	since := FormatTime(time.Now().Add(-q.Window))
+	res, err := s.DB.ExecContext(ctx, `
 		INSERT INTO jobs (id, owner_id, idea_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
-		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
+		SELECT ?, ?, NULLIF(?, ''), ?, ?, ?, 'pending', 0, 3, ?, ?, ?
+		WHERE (? <= 0 OR (SELECT COUNT(*) FROM jobs WHERE `+openJobsWhere+`) < ?)
+		  AND (? <= 0 OR (SELECT COUNT(*) FROM jobs WHERE `+windowJobsWhere+`) < ?)
 		ON CONFLICT (owner_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
-		id, ownerID, ideaID, kind, dedupeKey, string(raw), now, now, now)
+		id, ownerID, ideaID, kind, dedupeKey, string(raw), now, now, now,
+		q.MaxOpen, ownerID, kind, q.MaxOpen,
+		q.MaxPerHour, ownerID, kind, since, q.MaxPerHour)
 	if err != nil {
 		return Job{}, jobIdeaError(err, ideaID)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Job{}, err
+	}
+	if n == 0 {
+		// No row was written: either the dedupe key already exists (a
+		// finished job) or a quota is full. The existing job wins, exactly
+		// like the plain EnqueueJob.
+		if dedupeKey != "" {
+			if job, err := s.jobByDedupe(ctx, ownerID, dedupeKey); err == nil {
+				return job, nil
+			} else if !errors.Is(err, ErrNotFound) {
+				return Job{}, err
+			}
+		}
+		return Job{}, s.quotaError(ctx, ownerID, kind, q)
 	}
 	if dedupeKey != "" {
 		return s.jobByDedupe(ctx, ownerID, dedupeKey)
 	}
 	return s.Job(ctx, ownerID, id)
+}
+
+// quotaError builds the retry hint for a refused enqueue from the current
+// counts. They may already have moved back below the limit (a job finished in
+// between); then a short retry is an honest answer.
+func (s *Store) quotaError(ctx context.Context, ownerID, kind string, q Quota) error {
+	if q.MaxOpen > 0 {
+		open, err := s.CountOpenJobs(ctx, ownerID, kind)
+		if err != nil {
+			return err
+		}
+		if open >= q.MaxOpen {
+			return &QuotaError{RetryAfter: time.Minute}
+		}
+	}
+	if q.MaxPerHour > 0 {
+		count, oldest, err := s.CountJobsSince(ctx, ownerID, kind, time.Now().Add(-q.Window))
+		if err != nil {
+			return err
+		}
+		if count >= q.MaxPerHour {
+			retry := q.Window - time.Since(oldest)
+			if retry < time.Second {
+				retry = time.Second
+			}
+			return &QuotaError{RetryAfter: retry}
+		}
+	}
+	return &QuotaError{RetryAfter: time.Second}
 }
 
 // RequeueJob restarts a finished job with the same dedupe key (for example a
@@ -147,9 +235,8 @@ func (s *Store) OpenJobByDedupe(ctx context.Context, ownerID, key string) (Job, 
 // CountOpenJobs counts the pending or running jobs of one kind for an owner.
 func (s *Store) CountOpenJobs(ctx context.Context, ownerID, kind string) (int, error) {
 	var n int
-	err := s.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM jobs
-		WHERE owner_id = ? AND kind = ? AND status IN ('pending', 'running')`, ownerID, kind).Scan(&n)
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM jobs WHERE `+openJobsWhere, ownerID, kind).Scan(&n)
 	return n, err
 }
 
@@ -159,9 +246,8 @@ func (s *Store) CountOpenJobs(ctx context.Context, ownerID, kind string) (int, e
 func (s *Store) CountJobsSince(ctx context.Context, ownerID, kind string, since time.Time) (int, time.Time, error) {
 	var n int
 	var oldest sql.NullString
-	if err := s.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*), MIN(created_at) FROM jobs
-		WHERE owner_id = ? AND kind = ? AND created_at >= ?`,
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*), MIN(created_at) FROM jobs WHERE `+windowJobsWhere,
 		ownerID, kind, FormatTime(since)).Scan(&n, &oldest); err != nil {
 		return 0, time.Time{}, err
 	}

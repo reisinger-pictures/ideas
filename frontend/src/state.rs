@@ -286,6 +286,9 @@ impl AiVariants {
 
 /// German text for a server without an AI adapter.
 pub const AI_NOT_CONFIGURED: &str = "KI-Vorschläge sind derzeit nicht eingerichtet.";
+/// The per-account AI quota is full; the server sends Retry-After with the 429.
+pub const AI_QUOTA_EXCEEDED: &str =
+    "Das KI-Kontingent dieses Kontos ist gerade ausgeschöpft. Bitte später erneut versuchen.";
 pub const AI_SETUP_HINT: &str = "Zum Einrichten: Hans oder ein OpenAI-kompatibler Adapter mit IDEAS_AI_BASE_URL und IDEAS_AI_MODEL.";
 
 /// Everything one running app instance holds.
@@ -2738,6 +2741,10 @@ impl State {
             Err(ApiError::Client { code, .. }) if code == "ai_disabled" => {
                 self.ai.phase = AiPhase::Unconfigured;
                 self.ai.error = Some(AI_NOT_CONFIGURED.to_owned());
+            }
+            Err(ApiError::Client { code, .. }) if code == "ai_quota_exceeded" => {
+                self.ai.phase = AiPhase::Error;
+                self.ai.error = Some(AI_QUOTA_EXCEEDED.to_owned());
             }
             Err(err) => {
                 self.ai.phase = AiPhase::Error;

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,6 +260,78 @@ func TestJobDedupeIsScopedPerOwner(t *testing.T) {
 	again, err := st.EnqueueJob(ctx, a.ID, "link-import", "shared-key", map[string]string{"owner": "ignored"})
 	if err != nil || again.ID != first.ID {
 		t.Fatalf("repeat = %+v err=%v, want job %s", again, err, first.ID)
+	}
+}
+
+// The quota check and the insert are one SQLite statement: parallel requests
+// with a single free slot produce exactly one job, never two.
+func TestEnqueueJobWithinQuotaIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "quota@example.test")
+	quota := Quota{MaxOpen: 1, Window: time.Hour}
+
+	const requests = 8
+	var wg sync.WaitGroup
+	var accepted, refused int32
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := st.EnqueueJobWithinQuota(ctx, u.ID, "ai-variant",
+				fmt.Sprintf("quota-%d", i), map[string]string{}, quota)
+			var full *QuotaError
+			switch {
+			case err == nil:
+				atomic.AddInt32(&accepted, 1)
+			case errors.As(err, &full):
+				atomic.AddInt32(&refused, 1)
+			default:
+				t.Errorf("enqueue %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if accepted != 1 || refused != requests-1 {
+		t.Fatalf("accepted/refused = %d/%d, want 1/%d", accepted, refused, requests-1)
+	}
+}
+
+func TestEnqueueJobWithinQuotaCountsTheWindow(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "window@example.test")
+	quota := Quota{MaxPerHour: 2, Window: time.Hour}
+
+	first, err := st.EnqueueJobWithinQuota(ctx, u.ID, "ai-variant", "window-1", map[string]string{}, quota)
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	if _, err := st.EnqueueJobWithinQuota(ctx, u.ID, "ai-variant", "window-2", map[string]string{}, quota); err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	_, err = st.EnqueueJobWithinQuota(ctx, u.ID, "ai-variant", "window-3", map[string]string{}, quota)
+	var full *QuotaError
+	if !errors.As(err, &full) {
+		t.Fatalf("third = %v, want a QuotaError", err)
+	}
+	if full.RetryAfter <= 0 || full.RetryAfter > time.Hour {
+		t.Fatalf("RetryAfter = %v, want a hint within the window", full.RetryAfter)
+	}
+
+	// A dedupe hit returns the existing job even at the quota; it starts no work.
+	again, err := st.EnqueueJobWithinQuota(ctx, u.ID, "ai-variant", "window-1", map[string]string{}, quota)
+	if err != nil || again.ID != first.ID {
+		t.Fatalf("dedupe at the quota = %+v err=%v, want job %s", again, err, first.ID)
+	}
+
+	// Aging the oldest job past the window frees one slot.
+	if _, err := st.DB.Exec(`UPDATE jobs SET created_at = ? WHERE id = ?`,
+		FormatTime(time.Now().Add(-2*time.Hour)), first.ID); err != nil {
+		t.Fatalf("age job: %v", err)
+	}
+	if _, err := st.EnqueueJobWithinQuota(ctx, u.ID, "ai-variant", "window-3", map[string]string{}, quota); err != nil {
+		t.Fatalf("after the window: %v", err)
 	}
 }
 
@@ -727,7 +800,7 @@ func TestIdeaBindingMigrationRebuildsJobs(t *testing.T) {
 	}
 
 	indexes := jobIndexes(t, st)
-	for _, want := range []string{"jobs_ready", "jobs_owner_running", "jobs_owner_dedupe", "jobs_idea"} {
+	for _, want := range []string{"jobs_ready", "jobs_owner_running", "jobs_owner_dedupe", "jobs_idea", "jobs_owner_kind_status", "jobs_owner_kind_created"} {
 		if !indexes[want] {
 			t.Fatalf("index %s missing after the rebuild: %v", want, indexes)
 		}
