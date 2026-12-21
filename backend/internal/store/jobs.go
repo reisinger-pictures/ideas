@@ -23,8 +23,8 @@ type Job struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// EnqueueJob is idempotent when dedupeKey is set: a retried request returns
-// the existing job instead of creating a second one.
+// EnqueueJob is idempotent per owner when dedupeKey is set: a retried request
+// returns the existing job of that owner instead of creating a second one.
 func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string, payload any) (Job, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -35,7 +35,7 @@ func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 	_, err = s.DB.ExecContext(ctx, `
 		INSERT INTO jobs (id, owner_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
-		ON CONFLICT (dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
+		ON CONFLICT (owner_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
 		id, ownerID, kind, dedupeKey, string(raw), now, now, now)
 	if err != nil {
 		return Job{}, err
@@ -48,7 +48,8 @@ func (s *Store) EnqueueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 
 // RequeueJob restarts a finished job with the same dedupe key (for example a
 // failed link import) and returns the running one otherwise, so a retry never
-// stacks two jobs for the same work.
+// stacks two jobs for the same work. The key is owner-scoped: the upsert only
+// ever updates the caller's own job, never one of another account.
 func (s *Store) RequeueJob(ctx context.Context, ownerID, kind, dedupeKey string, payload any) (Job, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -58,7 +59,7 @@ func (s *Store) RequeueJob(ctx context.Context, ownerID, kind, dedupeKey string,
 	_, err = s.DB.ExecContext(ctx, `
 		INSERT INTO jobs (id, owner_id, kind, dedupe_key, payload, status, attempts, max_attempts, run_after, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)
-		ON CONFLICT (dedupe_key) WHERE dedupe_key <> '' DO UPDATE SET
+		ON CONFLICT (owner_id, dedupe_key) WHERE dedupe_key <> '' DO UPDATE SET
 			status = 'pending', attempts = 0, run_after = excluded.run_after,
 			lease_until = NULL, last_error = '', payload = excluded.payload,
 			updated_at = excluded.updated_at
