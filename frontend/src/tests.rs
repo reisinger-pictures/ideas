@@ -48,6 +48,7 @@ fn idea(id: &str, title: &str) -> Idea {
         title: title.to_owned(),
         body: "Eine Notiz".to_owned(),
         status: "inbox".to_owned(),
+        revision: 1,
         ..Idea::default()
     }
 }
@@ -2763,6 +2764,78 @@ fn ai_variants_are_requested_compared_and_applied() {
     state.undo_ai_variant();
     assert_eq!(state.detail_body.text, original);
     assert!(state.ai.undo.is_none());
+}
+
+#[test]
+fn ai_variants_of_an_older_revision_are_not_applied() {
+    let mut state = ai_ready_state("variants", r#"{"variants":["Meer bei Nacht"]}"#);
+    state.select_ai_variant(0);
+    assert!(
+        state.ai_can_apply(),
+        "a result of the current revision stays usable"
+    );
+
+    // An edit is saved: the answer carries the next revision of the idea.
+    state.detail_title.replace_text("Neuer Titel".to_owned());
+    state.note_detail_edit();
+    state.save_detail();
+    let seq = state.save_seq;
+    let mut saved = state.detail.ready().expect("detail").idea.clone();
+    saved.revision = 2;
+    assert!(state.apply_idea_saved(seq, Ok(saved)));
+
+    assert!(state.ai_is_stale());
+    assert!(!state.ai_can_apply(), "the stale suggestion is locked");
+    let original = state.detail_body.text.clone();
+    state.apply_ai_variant();
+    assert_eq!(state.detail_body.text, original);
+}
+
+#[test]
+fn unsaved_edits_lock_the_ai_apply() {
+    let mut state = ai_ready_state("variants", r#"{"variants":["Meer bei Nacht"]}"#);
+    state.select_ai_variant(0);
+    state.detail_body.replace_text("Eigene Notiz".to_owned());
+    state.note_detail_edit();
+    assert!(state.detail_dirty());
+    assert!(
+        !state.ai_can_apply(),
+        "an unsaved edit is never overwritten"
+    );
+    state.apply_ai_variant();
+    assert_eq!(state.detail_body.text, "Eigene Notiz");
+}
+
+#[test]
+fn a_late_result_of_an_older_revision_is_stale() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.idea.revision = 2;
+    }
+    state.request_ai("variants");
+    let seq = state.ai.seq;
+    assert!(state.apply_ai_requested(seq, Ok(())));
+    // The answer arrives after the idea moved on.
+    assert!(state.apply_ai_result(
+        seq,
+        Ok(ai_result("variants", r#"{"variants":["Meer bei Nacht"]}"#))
+    ));
+    assert!(state.ai_is_stale());
+    assert!(!state.ai_can_apply());
+}
+
+#[test]
+fn tag_suggestions_of_an_older_revision_are_hidden() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.idea.revision = 2;
+        detail
+            .ai_results
+            .push(ai_result("tags", r#"{"tags":["meer","nacht"]}"#));
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("tags-adjust").is_none());
 }
 
 #[test]

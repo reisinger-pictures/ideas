@@ -555,6 +555,75 @@ func TestCrossAccountDenial(t *testing.T) {
 	}
 }
 
+// TestIdeaRevisionBoundsAIResults proves the detail answer carries the current
+// idea revision next to its AI results: after an edit the stored result of the
+// old revision is distinguishable as stale, while a result of the current
+// revision stays usable.
+func TestIdeaRevisionBoundsAIResults(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Revisionsbindung")["id"].(string)
+	ctx := context.Background()
+
+	if rev, err := a.store.IdeaRevision(ctx, ideaID); err != nil || rev != 1 {
+		t.Fatalf("new idea revision = %d, %v; want 1", rev, err)
+	}
+	if err := a.store.SaveAIResult(ctx, ideaID, 1, "summary", `{"summary":"vom ersten Stand"}`); err != nil {
+		t.Fatalf("save ai result: %v", err)
+	}
+
+	detailRevisions := func() (ideaRev, resultRev float64) {
+		t.Helper()
+		answer := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas/"+ideaID, nil))
+		idea, ok := answer["idea"].(map[string]any)
+		if !ok {
+			t.Fatalf("no idea in the detail answer: %+v", answer)
+		}
+		ideaRev, ok = idea["revision"].(float64)
+		if !ok {
+			t.Fatalf("the idea carries no revision: %+v", idea)
+		}
+		results := answer["ai_results"].([]any)
+		if len(results) != 1 {
+			t.Fatalf("ai_results = %+v", results)
+		}
+		resultRev, ok = results[0].(map[string]any)["revision"].(float64)
+		if !ok {
+			t.Fatalf("the ai result carries no revision: %+v", results[0])
+		}
+		return ideaRev, resultRev
+	}
+	if current, result := detailRevisions(); current != 1 || result != 1 {
+		t.Fatalf("detail revisions = idea %v, result %v; want 1 and 1", current, result)
+	}
+
+	// The edit answers with the new revision right away, so the client can
+	// lock the old suggestion without reloading the detail.
+	resp := a.jsonRequest(alice, http.MethodPatch, "/api/ideas/"+ideaID, map[string]string{"title": "Neuer Stand"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch idea = %d", resp.StatusCode)
+	}
+	if saved := decode(t, resp)["idea"].(map[string]any); saved["revision"].(float64) != 2 {
+		t.Fatalf("save answer revision = %v, want 2", saved["revision"])
+	}
+	if current, result := detailRevisions(); current != 2 || result != 1 {
+		t.Fatalf("detail after edit = idea %v, result %v; want 2 and 1", current, result)
+	}
+
+	// A result of the current revision is delivered beside the stale one.
+	if err := a.store.SaveAIResultOnce(ctx, ideaID, 2, "summary", `{"summary":"vom zweiten Stand"}`); err != nil {
+		t.Fatalf("save current ai result: %v", err)
+	}
+	answer := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas/"+ideaID, nil))
+	revisions := map[float64]bool{}
+	for _, raw := range answer["ai_results"].([]any) {
+		revisions[raw.(map[string]any)["revision"].(float64)] = true
+	}
+	if !revisions[1] || !revisions[2] {
+		t.Fatalf("result revisions = %+v, want 1 and 2", revisions)
+	}
+}
+
 func (a *testApp) grants(t *testing.T, u *testUser, ideaID string) []any {
 	t.Helper()
 	resp := a.jsonRequest(u, http.MethodGet, "/api/ideas/"+ideaID+"/grants", nil)

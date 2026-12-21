@@ -173,6 +173,9 @@ pub struct Idea {
     pub tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Newest stored revision of the idea; AI results are bound to the
+    /// revision they were produced from.
+    pub revision: i32,
     /// First visible image, filled by the list endpoint for the photo card.
     pub cover_asset_id: String,
     /// Every visible image of the idea, oldest first; the picker offers them.
@@ -201,6 +204,7 @@ impl FromJson for Idea {
             tags: string_array(value, "tags"),
             created_at: string_field(value, "created_at"),
             updated_at: string_field(value, "updated_at"),
+            revision: i32_field(value, "revision"),
             cover_asset_id: string_field(value, "cover_asset_id"),
             image_asset_ids: string_array(value, "image_asset_ids"),
         })
@@ -562,6 +566,15 @@ impl AIResult {
     pub fn date_label(&self) -> &str {
         self.created_at.get(..10).unwrap_or(&self.created_at)
     }
+
+    /// The result was produced from an older idea revision than `current`:
+    /// its suggestion no longer matches the edited idea.
+    /// A result is usable only for exactly the revision it was made from.
+    /// Any difference counts as stale, even a newer one: a conservative
+    /// answer is safer than applying text to an idea it never saw.
+    pub fn is_stale(&self, current: i32) -> bool {
+        self.revision != current
+    }
 }
 
 /// Collects every string inside a JSON answer in document order.
@@ -634,6 +647,16 @@ impl IdeaDetail {
     /// Whether the account may edit and delete this idea.
     pub fn is_owner(&self) -> bool {
         self.role == "owner"
+    }
+
+    /// Newest revision of the idea; AI results of another revision are stale.
+    pub fn revision(&self) -> i32 {
+        self.idea.revision
+    }
+
+    /// Whether one stored AI result belongs to an older idea revision.
+    pub fn is_stale(&self, result: &AIResult) -> bool {
+        result.is_stale(self.revision())
     }
 
     /// The newest transcript result, when the transcription produced text.
@@ -1554,6 +1577,18 @@ mod tests {
             "ai_3"
         );
         assert!(detail.newest_ai_result("tags").is_none());
+    }
+
+    #[test]
+    fn ai_results_are_bound_to_the_idea_revision() {
+        let raw = r#"{"idea":{"id":"idea_1","revision":2},"ai_results":[
+            {"id":"ai_old","revision":1,"kind":"summary","content":"alt"},
+            {"id":"ai_new","revision":2,"kind":"summary","content":"neu"}
+        ]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert_eq!(detail.revision(), 2);
+        assert!(detail.is_stale(&detail.ai_results[0]));
+        assert!(!detail.is_stale(&detail.ai_results[1]));
     }
 
     #[test]
