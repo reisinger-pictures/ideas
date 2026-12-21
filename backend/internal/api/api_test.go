@@ -565,10 +565,10 @@ func TestIdeaRevisionBoundsAIResults(t *testing.T) {
 	ideaID := a.createIdea(alice, "Revisionsbindung")["id"].(string)
 	ctx := context.Background()
 
-	if rev, err := a.store.IdeaRevision(ctx, ideaID); err != nil || rev != 1 {
+	if rev, err := a.store.IdeaRevision(ctx, alice.id, ideaID); err != nil || rev != 1 {
 		t.Fatalf("new idea revision = %d, %v; want 1", rev, err)
 	}
-	if err := a.store.SaveAIResult(ctx, ideaID, 1, "summary", `{"summary":"vom ersten Stand"}`); err != nil {
+	if err := a.store.SaveAIResultOnce(ctx, alice.id, ideaID, 1, "summary", `{"summary":"vom ersten Stand"}`); err != nil {
 		t.Fatalf("save ai result: %v", err)
 	}
 
@@ -611,7 +611,7 @@ func TestIdeaRevisionBoundsAIResults(t *testing.T) {
 	}
 
 	// A result of the current revision is delivered beside the stale one.
-	if err := a.store.SaveAIResultOnce(ctx, ideaID, 2, "summary", `{"summary":"vom zweiten Stand"}`); err != nil {
+	if err := a.store.SaveAIResultOnce(ctx, alice.id, ideaID, 2, "summary", `{"summary":"vom zweiten Stand"}`); err != nil {
 		t.Fatalf("save current ai result: %v", err)
 	}
 	answer := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas/"+ideaID, nil))
