@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -91,31 +93,77 @@ func TestUnconfigured(t *testing.T) {
 	}
 }
 
-// A failed request must not echo the base URL: it may carry a query token.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A transport error must name the host but not echo the base URL: it may carry
+// a query token. The cause is a *net.OpError behind two *url.Error values, so a
+// single unwrap would leave a *url.Error (and its Post "..." prefix) behind.
 func TestCompleteDoesNotLeakBaseURLInErrors(t *testing.T) {
-	srv := chatServer(t, `{}`)
-	base := srv.URL + "/v1?token=secret-token"
-	srv.Close()
+	base := "http://127.0.0.1:8080/v1?token=secret-token"
+	cause := &net.OpError{
+		Op:   "dial",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080},
+		Err:  errors.New("connection refused"),
+	}
+	inner := &url.Error{Op: "Post", URL: base + "/chat/completions", Err: cause}
+	outer := &url.Error{Op: "Post", URL: base + "/chat/completions", Err: inner}
 	c := New(base, "", "test-model")
+	c.HTTP = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, outer
+	})}
 	_, err := c.Complete(context.Background(), "s", "u", Schema{})
 	if err == nil {
-		t.Fatal("a request to a closed server must fail")
+		t.Fatal("a failing transport must fail the request")
 	}
 	if strings.Contains(err.Error(), "secret-token") || strings.Contains(err.Error(), "token=") {
 		t.Fatalf("error leaks the base URL: %v", err)
 	}
+	if !strings.Contains(err.Error(), "127.0.0.1:8080") {
+		t.Fatalf("error must name the host: %v", err)
+	}
+	// A single unwrap would leave the inner *url.Error in the chain; only the
+	// loop removes every level.
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		t.Fatalf("error still wraps a *url.Error: %v", err)
+	}
+	if strings.Contains(err.Error(), `Post "`) || strings.Contains(err.Error(), "/chat/completions") {
+		t.Fatalf("error leaks the raw *url.Error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("error must keep the cause: %v", err)
+	}
 }
 
-// A base URL that http.NewRequest rejects must not be echoed either: its parse
-// error contains the full URL with the token.
-func TestCompleteDoesNotLeakBaseURLInRequestErrors(t *testing.T) {
-	c := New("https://host/%zz?token=secret", "", "test-model")
-	_, err := c.Complete(context.Background(), "s", "u", Schema{})
-	if err == nil {
-		t.Fatal("an invalid base URL must fail")
+// A request-creation error must keep the host and the cause but never echo the
+// URL: the parse error contains it, including userinfo or a query token.
+func TestRequestErrorKeepsHostAndCause(t *testing.T) {
+	cause := errors.New(`parse "https://host:8443/v1/chat/completions?token=secret": invalid URL escape "%zz"`)
+	cases := []struct {
+		name    string
+		baseURL string
+		host    string // empty: the base URL itself is not parseable
+	}{
+		{"parseable base", "https://host:8443/v1", "host:8443"},
+		{"unparseable base", "https://host/%zz?token=secret", ""},
 	}
-	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "token=") {
-		t.Fatalf("error leaks the base URL: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := requestError(tc.baseURL, cause)
+			if tc.host != "" && !strings.Contains(err.Error(), tc.host) {
+				t.Fatalf("error must name the host %q: %v", tc.host, err)
+			}
+			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "token=") ||
+				strings.Contains(err.Error(), "/chat/completions") {
+				t.Fatalf("error leaks the raw URL: %v", err)
+			}
+			if !errors.Is(err, cause) {
+				t.Fatalf("error must keep the cause: %v", err)
+			}
+		})
 	}
 }
 

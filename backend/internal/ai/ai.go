@@ -141,9 +141,7 @@ func (c *Client) Complete(ctx context.Context, system, user string, schema Schem
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/chat/completions", bytes.NewReader(raw))
 	if err != nil {
-		// The parse error echoes the URL, which may carry userinfo or a query
-		// token. Redact it like the transport error below.
-		return nil, fmt.Errorf("AI request: %w", redact.Wrap(err))
+		return nil, requestError(c.BaseURL, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -157,9 +155,10 @@ func (c *Client) Complete(ctx context.Context, system, user string, schema Schem
 	if err != nil {
 		// Transport errors embed the request URL, which may carry a query
 		// token. Return the host and the redacted cause only, never the full
-		// URL; a redirect error can nest another URL in the cause.
+		// URL; a redirect error can nest another *url.Error, so unwrap them
+		// all.
 		var uerr *url.Error
-		if errors.As(err, &uerr) {
+		for errors.As(err, &uerr) && uerr.Err != nil {
 			err = uerr.Err
 		}
 		return nil, fmt.Errorf("AI request to %s failed: %w", req.URL.Host, redact.Wrap(err))
@@ -200,6 +199,16 @@ func (c *Client) Complete(ctx context.Context, system, user string, schema Schem
 		return nil, fmt.Errorf("AI answer rejected: %w", err)
 	}
 	return out, nil
+}
+
+// requestError reports a failed request creation without echoing the URL: the
+// parse error contains it and it may carry userinfo or a query token. Only the
+// base URL host and the redacted cause are kept.
+func requestError(baseURL string, err error) error {
+	if u, perr := url.Parse(baseURL); perr == nil {
+		return fmt.Errorf("AI request to %s failed: %w", u.Host, redact.Wrap(err))
+	}
+	return fmt.Errorf("AI request failed: %w", redact.Wrap(err))
 }
 
 func extractObject(s string) (string, bool) {

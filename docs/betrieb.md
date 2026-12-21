@@ -80,8 +80,9 @@ Optional: `IDEAS_AI_BASE_URL` + `IDEAS_AI_MODEL` (+ `IDEAS_AI_API_KEY`) für KI,
 
 `IDEAS_AI_BASE_URL` muss eine absolute `https`-URL sein, sonst bricht der Start mit einem
 Fehler zum Feld ab: Ideentext und API-Key gingen sonst im Klartext über das Netz. Nur im
-Testmodus (`IDEAS_TEST_MODE=1`) ist `http` auf Loopback-Adressen (`127.0.0.1`, `::1`,
-`localhost`) oder privaten Netzen erlaubt. Zugangsdaten in der URL
+Testmodus (`IDEAS_TEST_MODE=1`) ist `http` auf Loopback (`127.0.0.1`, `::1`, `localhost`)
+oder privaten IP-Adressen erlaubt. Hostnamen werden bewusst nicht aufgelöst: eine
+DNS-Antwort könnte sich zwischen Prüfung und Aufruf ändern (TOCTOU). Zugangsdaten in der URL
 (`https://user:pass@host`) werden immer abgelehnt, ebenso Query und Fragment
 (`?token=…`, `#token=…`): die Basis-URL kann über Fehlermeldungen in Logs und den für
 Eigentümer sichtbaren Job-Status gelangen. Der API-Key gehört in `IDEAS_AI_API_KEY`.
@@ -269,7 +270,7 @@ Job und soll Anfragen kurz halten.
 | Upload wird abgewiesen | Datei zu groß, zu viele Pixel, beschädigtes Format | Grenzen prüfen; JPEG/PNG/GIF/WebP werden für Vorschauen unterstützt |
 | Diktat nicht verfügbar | `IDEAS_TRANSCRIBE_CMD` oder Modell fehlt | Kommando und `IDEAS_WHISPER_MODEL` setzen |
 | KI-Vorschläge fehlen | kein Adapter konfiguriert | `IDEAS_AI_BASE_URL` und `IDEAS_AI_MODEL` setzen |
-| Start bricht ab: „IDEAS_AI_BASE_URL must use https …“ | KI-Basis-URL ohne https | URL korrigieren; http nur auf Loopback/privaten Adressen im Testmodus |
+| Start bricht ab: „IDEAS_AI_BASE_URL must use https …“ | KI-Basis-URL ohne https | URL korrigieren; http nur auf Loopback/privaten IP-Adressen im Testmodus |
 | Start bricht ab: „IDEAS_AI_BASE_URL must not contain a query or fragment …“ | KI-Basis-URL mit Query/Fragment | Query/Fragment entfernen; Zugangsdaten in `IDEAS_AI_API_KEY` |
 | KI-Anfrage antwortet 429 | Konto hat das Limit offener oder stündlicher KI-Jobs erreicht | `Retry-After` abwarten; offene Jobs prüfen (`SELECT status, COUNT(*) FROM jobs GROUP BY status;`) oder die `IDEAS_AI_*`-Grenzen bewusst anpassen |
 | Leere oder erklärende Seite statt UI | Browser ohne WebGPU/WebGL2 | unterstützten Browser verwenden |
