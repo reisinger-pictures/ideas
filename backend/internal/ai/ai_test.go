@@ -175,6 +175,78 @@ func TestHandlerUnconfiguredFailsClearly(t *testing.T) {
 	}
 }
 
+// A job runs only on the idea of its own owner. A job of A that carries the
+// idea of B is refused before the provider is asked, even when A may read
+// B's idea through a grant.
+func TestHandlerRefusesForeignIdeaBeforeProviderCall(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	alice, err := st.UpsertUser(ctx, "test", "alice@example.test", "alice@example.test", "Alice")
+	if err != nil {
+		t.Fatalf("alice: %v", err)
+	}
+	bob, err := st.UpsertUser(ctx, "test", "bob@example.test", "bob@example.test", "Bob")
+	if err != nil {
+		t.Fatalf("bob: %v", err)
+	}
+	idea, err := st.CreateIdea(ctx, bob.ID, "Bobs Idee", "Notiz", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	if err := st.Grant(ctx, bob.ID, idea.ID, alice.ID); err != nil {
+		t.Fatalf("grant: %v", err)
+	}
+
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"role": "assistant", "content": `{"summary": "Kurz"}`}},
+			},
+		})
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "", "test-model")
+	c.HTTP = srv.Client()
+
+	rev, err := st.IdeaRevision(ctx, bob.ID, idea.ID)
+	if err != nil {
+		t.Fatalf("revision: %v", err)
+	}
+	payload, err := json.Marshal(JobPayload{IdeaID: idea.ID, Revision: rev, Kind: "summary"})
+	if err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	h := Handler(c, st)
+	if err := h(ctx, store.Job{OwnerID: alice.ID, Kind: "ai-variant", Payload: string(payload)}); err == nil {
+		t.Fatalf("a job of alice processed bob's idea")
+	}
+	if calls != 0 {
+		t.Fatalf("provider called %d times for a foreign idea", calls)
+	}
+	if results, err := st.AIResults(ctx, bob.ID, idea.ID); err != nil || len(results) != 0 {
+		t.Fatalf("foreign job stored results: %+v err=%v", results, err)
+	}
+
+	// The same payload under its owner is processed: the refusal is about the
+	// owner, not about the payload.
+	if err := h(ctx, store.Job{OwnerID: bob.ID, Kind: "ai-variant", Payload: string(payload)}); err != nil {
+		t.Fatalf("owner job: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("provider calls = %d, want 1", calls)
+	}
+	if results, err := st.AIResults(ctx, bob.ID, idea.ID); err != nil || len(results) != 1 {
+		t.Fatalf("owner results = %+v err=%v", results, err)
+	}
+}
+
 func TestPromptsContainOnlyIdeaText(t *testing.T) {
 	in := Input{Title: "Strand", Body: "Sonnenuntergang am Meer", Tags: []string{"urlaub"}}
 	for _, build := range []func(Input) (string, string){TitlePrompt, TagsPrompt, SummaryPrompt, PresentationPrompt, VariantsPrompt} {

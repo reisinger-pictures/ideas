@@ -595,3 +595,124 @@ func TestWorkerDeletesFinishedJobsAfterRetention(t *testing.T) {
 	}
 	t.Fatal("finished job was not deleted by the retention")
 }
+
+// A dedupe key is owner-scoped end to end: two owners queue the same key and
+// both jobs run with their own payload.
+func TestSameDedupeKeyRunsForTwoOwners(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	a := workerUser(t, st, "dedupe-a@example.test")
+	b := workerUser(t, st, "dedupe-b@example.test")
+	const key = "shared-key"
+	jobA, err := st.EnqueueJob(ctx, a.ID, "work", key, map[string]string{"owner": "a"})
+	if err != nil {
+		t.Fatalf("enqueue a: %v", err)
+	}
+	jobB, err := st.EnqueueJob(ctx, b.ID, "work", key, map[string]string{"owner": "b"})
+	if err != nil {
+		t.Fatalf("enqueue b: %v", err)
+	}
+	if jobA.ID == jobB.ID {
+		t.Fatalf("one dedupe key produced one job for both owners: %s", jobA.ID)
+	}
+
+	type run struct{ owner, payload string }
+	runs := make(chan run, 2)
+	w := &Worker{
+		Store:       st,
+		Poll:        5 * time.Millisecond,
+		Slots:       2,
+		MaxPerOwner: 1,
+		Handlers: map[string]Handler{"work": func(ctx context.Context, j store.Job) error {
+			runs <- run{owner: j.OwnerID, payload: j.Payload}
+			return nil
+		}},
+	}
+	runWorker(t, w)
+	got := map[string]string{}
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-runs:
+			got[r.owner] = r.payload
+		case <-time.After(5 * time.Second):
+			t.Fatalf("job %d did not run", i)
+		}
+	}
+	if got[a.ID] != `{"owner":"a"}` || got[b.ID] != `{"owner":"b"}` {
+		t.Fatalf("runs = %v, want one job per owner with its own payload", got)
+	}
+}
+
+// A provider error fails only its own job: another owner's job still runs to
+// completion instead of waiting behind a dead AI request.
+func TestProviderErrorDoesNotBlockAnotherOwner(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	aiOwner := workerUser(t, st, "ai-fail@example.test")
+	other := workerUser(t, st, "other-owner@example.test")
+	aiJob, err := st.EnqueueJob(ctx, aiOwner.ID, "ai-variant", "", map[string]string{"n": "ai"})
+	if err != nil {
+		t.Fatalf("enqueue ai: %v", err)
+	}
+	otherJob, err := st.EnqueueJob(ctx, other.ID, "link-import", "", map[string]string{"n": "other"})
+	if err != nil {
+		t.Fatalf("enqueue other: %v", err)
+	}
+
+	aiFailed := make(chan struct{})
+	otherDone := make(chan struct{})
+	w := &Worker{
+		Store:       st,
+		Poll:        5 * time.Millisecond,
+		Slots:       2,
+		MaxPerOwner: 1,
+		Handlers: map[string]Handler{
+			"ai-variant": func(ctx context.Context, j store.Job) error {
+				close(aiFailed)
+				return errors.New("provider down")
+			},
+			"link-import": func(ctx context.Context, j store.Job) error {
+				close(otherDone)
+				return nil
+			},
+		},
+	}
+	runWorker(t, w)
+	select {
+	case <-aiFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the failing AI job never ran")
+	}
+	select {
+	case <-otherDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a provider error blocked the job of another owner")
+	}
+
+	// The handler signals before the worker records the outcome, so wait for
+	// the job rows to settle.
+	waitForJob := func(ownerID, jobID, status string) store.Job {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			got, err := st.Job(ctx, ownerID, jobID)
+			if err != nil {
+				t.Fatalf("job %s: %v", jobID, err)
+			}
+			if got.Status == status {
+				return got
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("job %s did not reach %q: %+v", jobID, status, got)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	failed := waitForJob(aiOwner.ID, aiJob.ID, "pending")
+	if failed.LastError == "" {
+		t.Fatalf("failed job = %+v, want the provider error kept", failed)
+	}
+	if done := waitForJob(other.ID, otherJob.ID, "done"); done.Status != "done" {
+		t.Fatalf("other job status = %q, want done", done.Status)
+	}
+}
