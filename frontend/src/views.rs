@@ -1507,6 +1507,31 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
 
 // --- idea detail -----------------------------------------------------------
 
+/// The idea's first photo above the editor: the detail page opens like a page
+/// in a photo book, with the picture before the text.
+fn detail_cover(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    cx: &mut Cx<State>,
+) -> Option<El> {
+    let asset_id = &detail.idea.cover_asset_id;
+    if asset_id.is_empty() {
+        return None;
+    }
+    let cache = state.images.as_ref()?;
+    let preview = cache.url(
+        &format!("/api/assets/{asset_id}/preview"),
+        1200.0,
+        cx.env().scale,
+    );
+    Some(
+        el().key("detail-cover")
+            .w_full()
+            .radius(14.0)
+            .pixels(preview.pixels()),
+    )
+}
+
 fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
     match &state.detail {
@@ -1545,8 +1570,11 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 .min_h(0.0)
                 .gap(16.0)
                 .scroll(ScrollSpec::default())
-                .scroll_edge_fade(12.0)
-                .child(detail_editor(state, detail, t, dark));
+                .scroll_edge_fade(12.0);
+            if let Some(cover) = detail_cover(state, detail, cx) {
+                content = content.child(cover);
+            }
+            content = content.child(detail_editor(state, detail, t, dark));
             if detail.is_owner() {
                 content = content
                     .child(link_import_card(state, cx, t, dark))
