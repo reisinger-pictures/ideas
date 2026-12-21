@@ -98,7 +98,7 @@ func TestAIRequestIsOwnerBoundAndRevisionBound(t *testing.T) {
 	if err := json.Unmarshal([]byte(stored.Payload), &payload); err != nil {
 		t.Fatalf("job payload: %v", err)
 	}
-	revision, err := a.store.IdeaRevision(ctx, ideaID)
+	revision, err := a.store.IdeaRevision(ctx, alice.id, ideaID)
 	if err != nil {
 		t.Fatalf("revision: %v", err)
 	}

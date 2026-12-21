@@ -263,27 +263,33 @@ func (s *Store) FailJob(ctx context.Context, id string, attempts int, message st
 		message, FormatTime(time.Now().Add(backoff)), Now(), id, attempts)
 }
 
-func (s *Store) SaveAIResult(ctx context.Context, ideaID string, revision int, kind, content string) error {
-	_, err := s.DB.ExecContext(ctx, `
-		INSERT INTO ai_results (id, idea_id, revision, kind, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`, NewID("ai_"), ideaID, revision, kind, content, Now())
-	return err
-}
-
 // SaveAIResultOnce keeps job-produced results idempotent: a retried job
 // updates its earlier result for the same revision and kind instead of
 // stacking duplicates. The unique index on (idea_id, revision, kind) makes
 // parallel writes end in exactly one row; the row id stays stable and only
 // the content and its timestamp move to the latest write.
-func (s *Store) SaveAIResultOnce(ctx context.Context, ideaID string, revision int, kind, content string) error {
-	_, err := s.DB.ExecContext(ctx, `
+//
+// The write is owner-scoped: the idea row must belong to ownerID. A foreign
+// idea selects no row, so the call answers ErrNotFound instead of writing.
+func (s *Store) SaveAIResultOnce(ctx context.Context, ownerID, ideaID string, revision int, kind, content string) error {
+	res, err := s.DB.ExecContext(ctx, `
 		INSERT INTO ai_results (id, idea_id, revision, kind, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		SELECT ?, i.id, ?, ?, ?, ? FROM ideas i WHERE i.id = ? AND i.owner_id = ?
 		ON CONFLICT (idea_id, revision, kind) DO UPDATE SET
 			content = excluded.content,
 			created_at = excluded.created_at`,
-		NewID("ai_"), ideaID, revision, kind, content, Now())
-	return err
+		NewID("ai_"), revision, kind, content, Now(), ideaID, ownerID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) AIResults(ctx context.Context, ownerID, ideaID string) ([]map[string]any, error) {
@@ -307,8 +313,16 @@ func (s *Store) AIResults(ctx context.Context, ownerID, ideaID string) ([]map[st
 	return out, rows.Err()
 }
 
-func (s *Store) IdeaRevision(ctx context.Context, ideaID string) (int, error) {
+// IdeaRevision returns the current revision of an idea of ownerID. The owner
+// filter keeps a foreign idea out of reach: it answers ErrNotFound, exactly
+// like reading the idea itself.
+func (s *Store) IdeaRevision(ctx context.Context, ownerID, ideaID string) (int, error) {
 	var rev int
-	err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision), 0) FROM idea_revisions WHERE idea_id = ?`, ideaID).Scan(&rev)
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT MAX(r.revision) FROM idea_revisions r WHERE r.idea_id = i.id), 0)
+		FROM ideas i WHERE i.id = ? AND i.owner_id = ?`, ideaID, ownerID).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
 	return rev, err
 }

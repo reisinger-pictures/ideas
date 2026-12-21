@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -408,7 +409,7 @@ func TestSaveAIResultOnceIsUniqueUnderParallelWrites(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs <- st.SaveAIResultOnce(ctx, idea.ID, 1, "summary", fmt.Sprintf("content-%d", i))
+			errs <- st.SaveAIResultOnce(ctx, u.ID, idea.ID, 1, "summary", fmt.Sprintf("content-%d", i))
 		}(i)
 	}
 	wg.Wait()
@@ -432,7 +433,7 @@ func TestSaveAIResultOnceIsUniqueUnderParallelWrites(t *testing.T) {
 	}
 
 	// A later retry updates the row instead of adding one.
-	if err := st.SaveAIResultOnce(ctx, idea.ID, 1, "summary", "final"); err != nil {
+	if err := st.SaveAIResultOnce(ctx, u.ID, idea.ID, 1, "summary", "final"); err != nil {
 		t.Fatalf("retry save: %v", err)
 	}
 	var content string
@@ -442,5 +443,68 @@ func TestSaveAIResultOnceIsUniqueUnderParallelWrites(t *testing.T) {
 	}
 	if n := count(); n != 1 || content != "final" {
 		t.Fatalf("after the retry rows = %d content = %q, want 1/final", n, content)
+	}
+}
+
+// The revision read and the result write are owner-scoped: a foreign owner
+// gets ErrNotFound for both and no result row is written for the idea.
+func TestAIResultAndRevisionAreOwnerScoped(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "owner@example.test")
+	other := testUser(t, st, "other@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Owner idea", "", "")
+	if err != nil {
+		t.Fatalf("create idea: %v", err)
+	}
+
+	rev, err := st.IdeaRevision(ctx, owner.ID, idea.ID)
+	if err != nil {
+		t.Fatalf("own revision: %v", err)
+	}
+	if rev != 1 {
+		t.Fatalf("own revision = %d, want 1", rev)
+	}
+	if _, err := st.IdeaRevision(ctx, other.ID, idea.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign revision = %v, want ErrNotFound", err)
+	}
+
+	if err := st.SaveAIResultOnce(ctx, other.ID, idea.ID, rev, "summary", "foreign"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign save = %v, want ErrNotFound", err)
+	}
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ai_results WHERE idea_id = ?`, idea.ID).Scan(&n); err != nil {
+		t.Fatalf("count results: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("foreign save wrote %d rows, want 0", n)
+	}
+
+	// The owner still writes and updates its own result.
+	if err := st.SaveAIResultOnce(ctx, owner.ID, idea.ID, rev, "summary", "own"); err != nil {
+		t.Fatalf("own save: %v", err)
+	}
+	if err := st.SaveAIResultOnce(ctx, owner.ID, idea.ID, rev, "summary", "own again"); err != nil {
+		t.Fatalf("own retry: %v", err)
+	}
+	// The conflict-update path must be owner-scoped too: a foreign write on
+	// the existing row is refused and leaves its content untouched.
+	if err := st.SaveAIResultOnce(ctx, other.ID, idea.ID, rev, "summary", "overwrite"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign overwrite = %v, want ErrNotFound", err)
+	}
+	var content string
+	if err := st.DB.QueryRow(
+		`SELECT content FROM ai_results WHERE idea_id = ?`, idea.ID,
+	).Scan(&content); err != nil {
+		t.Fatalf("read result: %v", err)
+	}
+	if content != "own again" {
+		t.Fatalf("foreign overwrite changed content to %q", content)
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ai_results WHERE idea_id = ?`, idea.ID).Scan(&n); err != nil {
+		t.Fatalf("count own results: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("own results = %d, want 1", n)
 	}
 }
