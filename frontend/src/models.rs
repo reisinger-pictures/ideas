@@ -660,6 +660,199 @@ fn one_text(text: String) -> Vec<String> {
 /// Kind of the AI result that holds a dictation transcript.
 pub const TRANSCRIPT_KIND: &str = "transcript";
 
+/// One entry of a shooting-preparation list (`prep` of the detail answer).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrepItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub note: String,
+    pub quantity: i32,
+    /// Unit price in cents. `None` on a shared stand: the server sends costs
+    /// only to the owner.
+    pub price_cents: Option<i64>,
+    pub position: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl PrepItem {
+    /// German euro label of the unit price, `None` when the cost is hidden.
+    pub fn price_label(&self) -> Option<String> {
+        self.price_cents.map(format_price_cents)
+    }
+
+    /// Line total (quantity × unit price), `None` when the cost is hidden.
+    pub fn line_total_cents(&self) -> Option<i64> {
+        self.price_cents
+            .map(|cents| cents * i64::from(self.quantity.max(1)))
+    }
+}
+
+impl FromJson for PrepItem {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            kind: string_field(value, "kind"),
+            title: string_field(value, "title"),
+            note: string_field(value, "note"),
+            quantity: i32_field(value, "quantity"),
+            price_cents: value.get("price_cents").and_then(Value::as_i64),
+            position: i32_field(value, "position"),
+            created_at: string_field(value, "created_at"),
+            updated_at: string_field(value, "updated_at"),
+        })
+    }
+}
+
+/// The editable fields of a preparation entry, sent on create and update.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrepSubmission {
+    pub kind: String,
+    pub title: String,
+    pub note: String,
+    pub quantity: i32,
+    pub price_cents: i64,
+}
+
+impl PrepSubmission {
+    /// The JSON body of `POST`/`PATCH /api/ideas/{id}/prep`.
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("kind", Value::String(self.kind.clone())),
+            entry("title", Value::String(self.title.clone())),
+            entry("note", Value::String(self.note.clone())),
+            entry("quantity", Value::Int(i64::from(self.quantity))),
+            entry("price_cents", Value::Int(self.price_cents)),
+        ])
+    }
+}
+
+/// The preparation lists in display order: API value and German label.
+pub const PREP_KINDS: [(&str, &str); 7] = [
+    ("prop", "Requisiten"),
+    ("shopping", "Einkaufsliste"),
+    ("outfit", "Outfits"),
+    ("color", "Farben"),
+    ("location", "Locations"),
+    ("light", "Licht"),
+    ("camera", "Kamera"),
+];
+
+/// German label of one preparation kind; unknown kinds stay raw.
+pub fn prep_kind_label(kind: &str) -> &str {
+    PREP_KINDS
+        .iter()
+        .find(|(value, _)| *value == kind)
+        .map(|(_, label)| *label)
+        .unwrap_or(kind)
+}
+
+/// One preparation list with its entries, in display order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrepGroup {
+    pub kind: String,
+    pub label: String,
+    pub items: Vec<PrepItem>,
+}
+
+impl PrepGroup {
+    /// Sum of all line totals; costs hidden from the reader add nothing.
+    pub fn total_cents(&self) -> i64 {
+        self.items
+            .iter()
+            .filter_map(PrepItem::line_total_cents)
+            .sum()
+    }
+}
+
+/// Groups entries by kind in the fixed display order. Unknown kinds keep
+/// their own group at the end instead of disappearing.
+pub fn prep_groups(items: &[PrepItem]) -> Vec<PrepGroup> {
+    let mut groups: Vec<PrepGroup> = PREP_KINDS
+        .iter()
+        .map(|(kind, label)| PrepGroup {
+            kind: (*kind).to_owned(),
+            label: (*label).to_owned(),
+            items: Vec::new(),
+        })
+        .collect();
+    for item in items {
+        if let Some(group) = groups.iter_mut().find(|group| group.kind == item.kind) {
+            group.items.push(item.clone());
+        } else {
+            groups.push(PrepGroup {
+                kind: item.kind.clone(),
+                label: item.kind.clone(),
+                items: vec![item.clone()],
+            });
+        }
+    }
+    groups
+}
+
+/// Formats cents as German euros: 1250 becomes "12,50 €".
+pub fn format_price_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let cents = cents.abs();
+    format!("{sign}{},{:02} €", cents / 100, cents % 100)
+}
+
+/// Parses a price input ("12,50", "12.50", "12", "") into cents. Empty means
+/// free (0); negative values and more than two decimals are invalid.
+pub fn parse_price_cents(input: &str) -> Option<i64> {
+    let text: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '€')
+        .collect();
+    if text.is_empty() {
+        return Some(0);
+    }
+    if text.starts_with('-') || text.starts_with('+') {
+        return None;
+    }
+    let (euros, cents) = match text.rsplit_once(',') {
+        // A comma is the German decimal mark: dots before it group thousands.
+        Some((euros, cents)) => (euros.replace('.', ""), cents.to_owned()),
+        None => match text.rsplit_once('.') {
+            Some((euros, cents)) => (euros.to_owned(), cents.to_owned()),
+            None => (text, String::new()),
+        },
+    };
+    if !euros.chars().all(|c| c.is_ascii_digit())
+        || !cents.chars().all(|c| c.is_ascii_digit())
+        || cents.len() > 2
+    {
+        return None;
+    }
+    if euros.is_empty() && cents.is_empty() {
+        return None;
+    }
+    let euros: i64 = if euros.is_empty() {
+        0
+    } else {
+        euros.parse().ok()?
+    };
+    let cents: i64 = if cents.is_empty() {
+        0
+    } else if cents.len() == 1 {
+        cents.parse::<i64>().ok()? * 10
+    } else {
+        cents.parse().ok()?
+    };
+    euros.checked_mul(100)?.checked_add(cents)
+}
+
+/// Parses a quantity input; empty means one. Valid is 1 to 999.
+pub fn parse_quantity(input: &str) -> Option<i32> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Some(1);
+    }
+    let value: i32 = text.parse().ok()?;
+    (1..=999).contains(&value).then_some(value)
+}
+
 /// `GET /api/ideas/{id}`.
 #[derive(Clone, Debug, Default)]
 pub struct IdeaDetail {
@@ -672,6 +865,8 @@ pub struct IdeaDetail {
     pub ai_results: Vec<AIResult>,
     /// Read grants; only the owner receives them.
     pub grants: Vec<Grant>,
+    /// Shooting preparation. Cost fields are absent on a shared stand.
+    pub prep: Vec<PrepItem>,
 }
 
 impl IdeaDetail {
@@ -756,6 +951,11 @@ impl FromJson for IdeaDetail {
                 .unwrap_or_default(),
             grants: value
                 .get("grants")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            prep: value
+                .get("prep")
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
@@ -2073,5 +2273,78 @@ mod tests {
         assert_eq!(template_label("pairs"), "Bildpaare");
         assert_eq!(template_label("quiet"), "Ruhige Serie");
         assert_eq!(template_label("custom"), "custom");
+    }
+
+    fn prep(id: &str, kind: &str, title: &str, price: Option<i64>) -> PrepItem {
+        PrepItem {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            title: title.to_owned(),
+            price_cents: price,
+            ..PrepItem::default()
+        }
+    }
+
+    #[test]
+    fn prep_prices_parse_and_format_german() {
+        assert_eq!(parse_price_cents(""), Some(0));
+        assert_eq!(parse_price_cents("12"), Some(1200));
+        assert_eq!(parse_price_cents("12,5"), Some(1250));
+        assert_eq!(parse_price_cents("12,50"), Some(1250));
+        assert_eq!(parse_price_cents("1.234,56"), Some(123_456));
+        assert_eq!(parse_price_cents("12.50"), Some(1250));
+        assert_eq!(parse_price_cents("0,99 €"), Some(99));
+        assert_eq!(parse_price_cents("-1"), None);
+        assert_eq!(parse_price_cents("."), None);
+        assert_eq!(parse_price_cents("12,345"), None);
+        assert_eq!(parse_price_cents("abc"), None);
+        assert_eq!(format_price_cents(1250), "12,50 €");
+        assert_eq!(format_price_cents(0), "0,00 €");
+    }
+
+    #[test]
+    fn prep_quantities_default_and_reject_out_of_range() {
+        assert_eq!(parse_quantity(""), Some(1));
+        assert_eq!(parse_quantity(" 3 "), Some(3));
+        assert_eq!(parse_quantity("0"), None);
+        assert_eq!(parse_quantity("1000"), None);
+        assert_eq!(parse_quantity("zwei"), None);
+    }
+
+    #[test]
+    fn prep_groups_keep_list_order_and_sum_only_visible_costs() {
+        let items = vec![
+            prep("p1", "shopping", "Blumen", Some(1250)),
+            prep("p2", "prop", "Stuhl", None),
+            prep("p3", "shopping", "Film", Some(899)),
+            prep("p4", "mood", "Goldener Schimmer", None),
+        ];
+        let groups = prep_groups(&items);
+        // Seven known lists plus the unknown kind, which stays visible.
+        assert_eq!(groups.len(), 8);
+        assert_eq!(groups[0].kind, "prop");
+        assert_eq!(groups[0].items[0].title, "Stuhl");
+        let shopping = &groups[1];
+        assert_eq!(shopping.items.len(), 2);
+        assert_eq!(shopping.total_cents(), 1250 + 899);
+        assert_eq!(groups[7].kind, "mood");
+        assert_eq!(prep_kind_label("camera"), "Kamera");
+        assert_eq!(prep_kind_label("mood"), "mood");
+    }
+
+    #[test]
+    fn prep_items_parse_prices_only_when_sent() {
+        let detail: IdeaDetail = parse_json(
+            r#"{"idea":{},"prep":[
+                {"id":"p1","kind":"shopping","title":"Blumen","quantity":2,"price_cents":1250},
+                {"id":"p2","kind":"prop","title":"Stuhl"}
+            ]}"#,
+        )
+        .expect("detail");
+        assert_eq!(detail.prep.len(), 2);
+        assert_eq!(detail.prep[0].price_label().as_deref(), Some("12,50 €"));
+        assert_eq!(detail.prep[0].line_total_cents(), Some(2500));
+        assert_eq!(detail.prep[1].price_label(), None);
+        assert_eq!(detail.prep[1].line_total_cents(), None);
     }
 }

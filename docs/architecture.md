@@ -172,6 +172,7 @@ Tabellen hängen über `owner_id` an `users`.
 | `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
 | `person_links` | privater Vermerk zu einer Person; gewährt nie Zugriff | `owner_id` |
 | `idea_grants` | explizites Leserecht für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `prep_items` | Shootingvorbereitung einer Idee: Requisiten, Einkauf (Menge, Preis), Outfits, Farben, Locations, Licht, Kamera | über `idea_id`; Preise nur in eigentümergebundenen Abfragen |
 | `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-/Textblöcken | `owner_id` |
 | `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
 | `publication_assets` | bereinigte Ableitungen im Freigabestand | über `publication_id` |
@@ -193,7 +194,8 @@ legt die Kandidaten eines Linkimports ab (Bytes in der Zeile, damit ein verworfe
 nichts auf der Platte hinterlässt) und ergänzt Status und Fehlerhinweis an `sources`.
 `0013_invitations.sql` ersetzt die nie beschriebene `selections`-Tabelle durch eine Fassung je
 eingeladenem Empfänger und legt `share_recipients` an: zwei Gäste desselben Stands überschreiben
-einander nie.
+einander nie. `0019_shooting_prep.sql` legt die Vorbereitungslisten einer Idee an; die Preis-Spalte
+wird nur von eigentümergebundenen Abfragen gelesen, geteilte Stände wählen sie nie aus.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -214,6 +216,7 @@ registrierten Pfade:
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
 | Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
+| Shootingvorbereitung | Listen lesen und ändern (`/api/ideas/{id}/prep`), Einkaufsliste als PDF (`/api/ideas/{id}/prep/shopping.pdf`) | Eigentümer ändert und druckt; Leser liest ohne Kosten |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | Persönliche Einladung | Einladungen anlegen (`/api/publications/{id}/invitations`), Rückmeldungen lesen (`/api/publications/{id}/feedback`) | Eigentümer; Gast über seinen Einladungs-Token |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |

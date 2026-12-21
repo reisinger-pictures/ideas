@@ -14,9 +14,9 @@ use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
     INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route,
-    SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class, split_tags,
-    status_label,
+    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, PrepItem, PrepSubmission,
+    Published, Route, SCREEN_DESKTOP, Section, Session, Source, User, expired_at,
+    format_price_cents, parse_price_cents, parse_quantity, screen_class, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -405,6 +405,20 @@ pub struct State {
     pub grant_revoke_busy: Option<String>,
     pub grant_revoke_error: Option<String>,
     pub grant_revoke_seq: u64,
+    /// Shooting-preparation draft: the kind chip and the editable fields of
+    /// the entry that is being added or edited.
+    pub prep_kind: String,
+    pub prep_title: TextEdit,
+    pub prep_note: TextEdit,
+    pub prep_quantity: TextEdit,
+    pub prep_price: TextEdit,
+    /// The entry being edited; `None` means a new one.
+    pub prep_editing: Option<String>,
+    pub prep_busy: bool,
+    pub prep_error: Option<String>,
+    pub prep_seq: u64,
+    /// The entry whose delete is armed (a second press deletes).
+    pub prep_delete_armed: Option<String>,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
     pub dictation_target: DictationTarget,
@@ -602,6 +616,16 @@ impl Default for State {
             grant_revoke_busy: None,
             grant_revoke_error: None,
             grant_revoke_seq: 0,
+            prep_kind: "prop".to_owned(),
+            prep_title: TextEdit::new(""),
+            prep_note: TextEdit::new(""),
+            prep_quantity: TextEdit::new("1"),
+            prep_price: TextEdit::new(""),
+            prep_editing: None,
+            prep_busy: false,
+            prep_error: None,
+            prep_seq: 0,
+            prep_delete_armed: None,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
             dictation_audio: None,
@@ -848,6 +872,11 @@ impl State {
         self.grant_seq = self.grant_seq.wrapping_add(1);
         self.grant_revoke_busy = None;
         self.grant_revoke_seq = self.grant_revoke_seq.wrapping_add(1);
+        self.prep_busy = false;
+        self.prep_seq = self.prep_seq.wrapping_add(1);
+        self.prep_editing = None;
+        self.prep_error = None;
+        self.prep_delete_armed = None;
         self.leave_after_save = false;
         self.detail_leave_prompt = false;
         self.create_board_after_save = false;
@@ -1555,6 +1584,11 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        self.cancel_prep_edit();
+        self.prep_busy = false;
+        self.prep_error = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        self.prep_delete_armed = None;
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -1659,6 +1693,11 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        self.cancel_prep_edit();
+        self.prep_busy = false;
+        self.prep_error = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        self.prep_delete_armed = None;
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -2464,6 +2503,168 @@ impl State {
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.grant_revoke_error = Some(grant_error(&err)),
+        }
+        true
+    }
+
+    // --- shooting preparation --------------------------------------------
+
+    /// The draft as a request, `None` while the title is empty or a number
+    /// field is invalid.
+    pub fn prep_draft(&self) -> Option<PrepSubmission> {
+        let title = self.prep_title.text.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let quantity = parse_quantity(&self.prep_quantity.text)?;
+        // Costs belong to the shopping list; other lists stay free.
+        let price_cents = if self.prep_kind == "shopping" {
+            parse_price_cents(&self.prep_price.text)?
+        } else {
+            0
+        };
+        Some(PrepSubmission {
+            kind: self.prep_kind.clone(),
+            title: title.to_owned(),
+            note: self.prep_note.text.trim().to_owned(),
+            quantity,
+            price_cents,
+        })
+    }
+
+    /// A short German hint for an invalid draft field, `None` when it is ok.
+    /// An empty form is not an error, it simply does nothing.
+    pub fn prep_draft_error(&self) -> Option<&'static str> {
+        if self.prep_title.text.trim().is_empty() {
+            return None;
+        }
+        if parse_quantity(&self.prep_quantity.text).is_none() {
+            return Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.");
+        }
+        if self.prep_kind == "shopping" && parse_price_cents(&self.prep_price.text).is_none() {
+            return Some("Der Preis muss eine Zahl wie 12,50 sein.");
+        }
+        None
+    }
+
+    pub fn prep_can_save(&self) -> bool {
+        !self.prep_busy && !self.detail_read_only() && self.prep_draft().is_some()
+    }
+
+    /// Loads one stored entry into the draft.
+    pub fn begin_prep_edit(&mut self, item_id: &str) {
+        let item = self
+            .detail
+            .ready()
+            .and_then(|detail| detail.prep.iter().find(|item| item.id == item_id))
+            .cloned();
+        let Some(item) = item else {
+            return;
+        };
+        self.prep_editing = Some(item.id);
+        self.prep_kind = item.kind;
+        self.prep_title.replace_text(item.title);
+        self.prep_note.replace_text(item.note);
+        self.prep_quantity
+            .replace_text(item.quantity.max(1).to_string());
+        self.prep_price
+            .replace_text(item.price_cents.map(format_price_cents).unwrap_or_default());
+        self.prep_error = None;
+        self.prep_delete_armed = None;
+    }
+
+    /// Empties the draft and leaves the edit mode.
+    pub fn cancel_prep_edit(&mut self) {
+        self.prep_editing = None;
+        self.prep_title.clear();
+        self.prep_note.clear();
+        self.prep_quantity.replace_text("1");
+        self.prep_price.clear();
+    }
+
+    pub fn save_prep(&mut self) {
+        if !self.prep_can_save() {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.prep_busy = true;
+        self.prep_error = None;
+        self.prep_delete_armed = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        api::save_prep(self, &idea_id);
+    }
+
+    pub fn apply_prep_saved(&mut self, seq: u64, result: Result<PrepItem, ApiError>) -> bool {
+        if seq != self.prep_seq {
+            return false;
+        }
+        self.prep_busy = false;
+        match result {
+            Ok(item) => {
+                if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(existing) = detail
+                        .prep
+                        .iter_mut()
+                        .find(|existing| existing.id == item.id)
+                    {
+                        *existing = item;
+                    } else {
+                        detail.prep.push(item);
+                    }
+                }
+                self.cancel_prep_edit();
+                self.prep_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.prep_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Arms the delete on the first press; the second one removes the entry.
+    pub fn delete_prep(&mut self, item_id: &str) {
+        if self.prep_busy || self.detail_read_only() {
+            return;
+        }
+        if self.prep_delete_armed.as_deref() != Some(item_id) {
+            self.prep_delete_armed = Some(item_id.to_owned());
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let item_id = item_id.to_owned();
+        self.prep_busy = true;
+        self.prep_error = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        api::delete_prep(self, &idea_id, &item_id);
+    }
+
+    pub fn apply_prep_deleted(
+        &mut self,
+        seq: u64,
+        item_id: &str,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.prep_seq {
+            return false;
+        }
+        self.prep_busy = false;
+        match result {
+            Ok(()) => {
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.prep.retain(|item| item.id != item_id);
+                }
+                if self.prep_editing.as_deref() == Some(item_id) {
+                    self.cancel_prep_edit();
+                }
+                self.prep_delete_armed = None;
+                self.prep_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.prep_error = Some(err.message()),
         }
         true
     }

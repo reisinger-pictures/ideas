@@ -7,9 +7,9 @@ use rune::{
 };
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
-    STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, split_tags, status_label,
-    template_label,
+    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, PREP_KINDS,
+    PrepGroup, PrepItem, Route, STATUS_EDIT, STATUS_FILTERS, Session, Source, format_price_cents,
+    percent_encode, prep_groups, split_tags, status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -1717,6 +1717,7 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             }
             body = body.child(
                 content
+                    .child(prep_section(state, detail, t, dark))
                     .child(ai_results_section(detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark))
@@ -3488,6 +3489,317 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
             );
     }
     block
+}
+
+/// Shooting preparation of an idea. The owner edits every list; a granted
+/// reader sees the same lists without costs and without any control.
+fn prep_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    let owner = detail.is_owner();
+    if !owner && detail.prep.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .key("prep")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text("Shootingvorbereitung")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(
+                if owner {
+                    "Requisiten, Einkauf, Outfits, Farben, Locations, Licht und Kamera – alles an der Idee."
+                } else {
+                    "Vorbereitung der Idee – nur lesbar, ohne Kosten."
+                }
+                .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+        );
+    for group in prep_groups(&detail.prep) {
+        if !owner && group.items.is_empty() {
+            continue;
+        }
+        section = section.child(prep_group_card(state, detail, &group, t, dark));
+    }
+    if owner {
+        section = section.child(prep_editor(state, t, dark));
+    }
+    if let Some(error) = &state.prep_error {
+        section = section.child(error_line(error, dark));
+    }
+    section
+}
+
+/// One preparation list. Its card holds the entries and, for the shopping
+/// list of the owner, the total and the PDF action.
+fn prep_group_card(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    group: &PrepGroup,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let owner = detail.is_owner();
+    let mut card = col()
+        .key(format!("prep-group-{}", group.kind))
+        .w_full()
+        .gap(4.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(group.label.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(group.items.len().to_string())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    if group.items.is_empty() {
+        card = card.child(
+            text("Noch nichts vorbereitet.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for item in &group.items {
+        card = card.child(prep_item_row(state, item, owner, t, dark));
+    }
+    if group.kind == "shopping" && owner {
+        let pdf_path = format!("/api/ideas/{}/prep/shopping.pdf", detail.idea.id);
+        card = card
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text("Gesamt")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(format_price_cents(group.total_cents()))
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    ),
+            )
+            .child(
+                action("prep-pdf", "Einkaufsliste als PDF", true, false, t, dark).on_press(
+                    move |_s: &mut State, tx: &mut Tx| {
+                        // Same origin, new tab: printing happens in the browser.
+                        let _ = tx.open_url(&pdf_path);
+                    },
+                ),
+            );
+    }
+    card
+}
+
+/// One entry: its amount and title, the note and, for the owner, edit and
+/// delete. The price line only exists when the server sent one.
+fn prep_item_row(state: &State, item: &PrepItem, owner: bool, t: Theme, dark: bool) -> El {
+    let mut line = col()
+        .key(format!("prep-item-{}", item.id))
+        .w_full()
+        .gap(2.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(t.bg)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(if item.kind == "shopping" || item.quantity > 1 {
+                        format!("{} × {}", item.quantity.max(1), item.title)
+                    } else {
+                        item.title.clone()
+                    })
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap()
+                    .grow(1.0),
+                )
+                .child(match item.price_label() {
+                    Some(label) => text(label).font(type_::LABEL).color(t.text_secondary),
+                    None => text(String::new()),
+                }),
+        );
+    if !item.note.trim().is_empty() {
+        line = line.child(
+            text(item.note.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if owner {
+        let edit_id = item.id.clone();
+        let delete_id = item.id.clone();
+        let armed = state.prep_delete_armed.as_deref() == Some(item.id.as_str());
+        line = line.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    action(
+                        &format!("prep-edit-{}", item.id),
+                        "Bearbeiten",
+                        !state.prep_busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(move |s: &mut State| s.begin_prep_edit(&edit_id)),
+                )
+                .child(
+                    danger_action(
+                        &format!("prep-delete-{}", item.id),
+                        if armed {
+                            "Wirklich löschen?"
+                        } else {
+                            "Löschen"
+                        },
+                        !state.prep_busy,
+                        t,
+                        dark,
+                    )
+                    .on_press(move |s: &mut State| s.delete_prep(&delete_id)),
+                ),
+        );
+    }
+    line
+}
+
+/// The add/edit form of the owner: kind chips, text fields and, for the
+/// shopping list, quantity and price.
+fn prep_editor(state: &State, t: Theme, dark: bool) -> El {
+    let editing = state.prep_editing.is_some();
+    let mut card = col()
+        .key("prep-editor")
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.control_track)
+        .child(
+            text(if editing {
+                "Eintrag bearbeiten"
+            } else {
+                "Neuer Eintrag"
+            })
+            .font(type_::LABEL)
+            .color(t.text),
+        );
+    let mut kinds = row().w_full().gap(6.0).flex_wrap();
+    for (kind, label) in PREP_KINDS {
+        let value = kind.to_owned();
+        kinds = kinds.child(
+            chip(
+                &format!("prep-kind-{kind}"),
+                label,
+                state.prep_kind == kind,
+                t,
+                dark,
+            )
+            .on_press(move |s: &mut State| s.prep_kind = value.clone()),
+        );
+    }
+    card = card
+        .child(kinds)
+        .child(
+            field(
+                &state.prep_title,
+                "prep-title",
+                "Bezeichnung",
+                "z. B. Sonnenblumen",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.prep_title),
+        )
+        .child(
+            field(
+                &state.prep_note,
+                "prep-note",
+                "Notiz",
+                "Details, Skizze oder Kamerawerte",
+                false,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.prep_note),
+        );
+    let mut numbers = row().w_full().gap(8.0).flex_wrap().child(
+        field(&state.prep_quantity, "prep-quantity", "Menge", "1", true, t)
+            .on_edit(|s: &mut State| &mut s.prep_quantity),
+    );
+    if state.prep_kind == "shopping" {
+        numbers = numbers.child(
+            field(
+                &state.prep_price,
+                "prep-price",
+                "Preis (€)",
+                "12,50",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.prep_price),
+        );
+    }
+    card = card.child(numbers);
+    if let Some(hint) = state.prep_draft_error() {
+        card = card.child(
+            text(hint.to_owned())
+                .font(type_::LABEL)
+                .color(accent(2, dark)),
+        );
+    }
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                action(
+                    "prep-save",
+                    if state.prep_busy {
+                        "Speichert …"
+                    } else if editing {
+                        "Änderung speichern"
+                    } else {
+                        "Hinzufügen"
+                    },
+                    state.prep_can_save(),
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.save_prep()),
+            )
+            .child(
+                action("prep-cancel", "Abbrechen", !state.prep_busy, false, t, dark)
+                    .on_press(|s: &mut State| s.cancel_prep_edit()),
+            ),
+    );
+    card
 }
 
 fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {

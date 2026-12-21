@@ -213,8 +213,8 @@ mod web {
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
         INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job, LayoutSettings,
-        LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object,
-        to_json,
+        LinkStatus, Me, MoodboardPlan, PendingShare, PrepItem, Published, TRANSCRIPT_KIND, entry,
+        object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -280,6 +280,23 @@ mod web {
                 idea: value
                     .get("idea")
                     .map(Idea::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct PrepEnvelope {
+        item: PrepItem,
+    }
+
+    impl FromJson for PrepEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                item: value
+                    .get("item")
+                    .map(PrepItem::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -672,6 +689,57 @@ mod web {
                 .await
                 .map(|_| ());
             handle.update_if(move |s, _| s.apply_tags_saved(seq, result));
+        });
+    }
+
+    /// Creates or updates one preparation entry: the draft decides which.
+    pub fn save_prep(state: &mut State, idea_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Some(submission) = state.prep_draft() else {
+            return;
+        };
+        let seq = state.prep_seq;
+        let editing = state.prep_editing.clone();
+        let Ok(body) = to_json(&submission.to_value()) else {
+            return;
+        };
+        let path = match &editing {
+            Some(item_id) => format!("/api/ideas/{idea_id}/prep/{item_id}"),
+            None => format!("/api/ideas/{idea_id}/prep"),
+        };
+        let method = if editing.is_some() { "PATCH" } else { "POST" };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<PrepItem, ApiError> =
+                match send(method, &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<PrepEnvelope>(&raw).map(|answer| answer.item),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_prep_saved(seq, result));
+        });
+    }
+
+    /// Deletes one preparation entry and drops it from the open detail.
+    pub fn delete_prep(state: &mut State, idea_id: &str, item_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.prep_seq;
+        let item_id = item_id.to_owned();
+        let answer_id = item_id.clone();
+        let path = format!("/api/ideas/{idea_id}/prep/{item_id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_prep_deleted(seq, &answer_id, result));
         });
     }
 
@@ -1511,12 +1579,12 @@ mod web {
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_feedback,
-    load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
-    start_dictation, start_link_import, upload_link_screenshot,
+    delete_asset, delete_board, delete_dictation_asset, delete_idea, delete_prep,
+    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
+    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_layout, save_prep,
+    save_tags, set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1532,6 +1600,8 @@ mod native {
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
     pub fn save_idea(_: &mut State, _: &str) {}
     pub fn save_tags(_: &mut State, _: &str) {}
+    pub fn save_prep(_: &mut State, _: &str) {}
+    pub fn delete_prep(_: &mut State, _: &str, _: &str) {}
     pub fn set_idea_favorite(_: &mut State, _: &str, _: bool) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn delete_asset(_: &mut State, _: &str) {}
@@ -1566,12 +1636,12 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_feedback,
-    load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
-    start_dictation, start_link_import, upload_link_screenshot,
+    delete_asset, delete_board, delete_dictation_asset, delete_idea, delete_prep,
+    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
+    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
+    revoke_publication, save_board, save_capture, save_comment, save_idea, save_layout, save_prep,
+    save_tags, set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

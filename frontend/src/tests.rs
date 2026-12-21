@@ -13,8 +13,8 @@ use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection,
     INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section,
-    Session, Source, User, split_tags,
+    LinkCandidate, LinkStatus, Load, Me, PendingShare, PrepItem, Publication, Published, Route,
+    Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -629,6 +629,7 @@ fn detail_state() -> State {
         )]),
         ai_results: Vec::new(),
         grants: Vec::new(),
+        prep: Vec::new(),
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
@@ -3910,4 +3911,125 @@ fn closing_a_board_returns_focus_to_its_card() {
     rt.click("back");
     assert_eq!(rt.state.route, Route::Boards);
     assert_eq!(focused_key(&rt).as_deref(), Some("board-board_1"));
+}
+
+fn prep_entry(id: &str, kind: &str, title: &str, price: Option<i64>) -> PrepItem {
+    PrepItem {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        title: title.to_owned(),
+        quantity: 1,
+        price_cents: price,
+        ..PrepItem::default()
+    }
+}
+
+#[test]
+fn prep_draft_reads_kind_quantity_and_price() {
+    let mut state = detail_state();
+    state.prep_kind = "shopping".to_owned();
+    state.prep_title.replace_text("Film");
+    state.prep_quantity.replace_text("3");
+    state.prep_price.replace_text("4,99");
+    let draft = state.prep_draft().expect("draft");
+    assert_eq!(draft.kind, "shopping");
+    assert_eq!(draft.quantity, 3);
+    assert_eq!(draft.price_cents, 499);
+
+    // Costs belong to the shopping list; another list stays free.
+    state.prep_kind = "prop".to_owned();
+    assert_eq!(state.prep_draft().expect("draft").price_cents, 0);
+
+    state.prep_quantity.replace_text("0");
+    assert!(state.prep_draft().is_none());
+    assert_eq!(
+        state.prep_draft_error(),
+        Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.")
+    );
+}
+
+#[test]
+fn prep_list_edits_replace_and_delete_entries() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![
+            prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250)),
+            prep_entry("prep_2", "prop", "Stuhl", None),
+        ];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("prep-group-shopping").is_some());
+    assert!(rt.find("prep-item-prep_1").is_some());
+    assert!(rt.find("prep-editor").is_some());
+    assert!(rt.find("prep-pdf").is_some());
+
+    // Editing loads the stored entry into the draft.
+    rt.state.begin_prep_edit("prep_1");
+    assert_eq!(rt.state.prep_editing.as_deref(), Some("prep_1"));
+    assert_eq!(rt.state.prep_title.text, "Sonnenblumen");
+    assert_eq!(rt.state.prep_price.text, "12,50 €");
+
+    // Saving marks the request; the answer replaces the entry and clears
+    // the draft.
+    rt.state.prep_title.replace_text("Sonnenblumen groß");
+    rt.state.prep_price.replace_text("15,00");
+    rt.state.save_prep();
+    assert!(rt.state.prep_busy);
+    let seq = rt.state.prep_seq;
+    let saved = PrepItem {
+        title: "Sonnenblumen groß".to_owned(),
+        price_cents: Some(1500),
+        ..prep_entry("prep_1", "shopping", "", None)
+    };
+    assert!(rt.state.apply_prep_saved(seq, Ok(saved)));
+    assert!(!rt.state.prep_busy);
+    assert!(rt.state.prep_editing.is_none());
+    let detail = rt.state.detail.ready().expect("detail");
+    let item = detail
+        .prep
+        .iter()
+        .find(|item| item.id == "prep_1")
+        .expect("item");
+    assert_eq!(item.title, "Sonnenblumen groß");
+    assert_eq!(item.price_cents, Some(1500));
+
+    // The first delete press only arms; the second one removes the entry.
+    rt.state.delete_prep("prep_2");
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_2"));
+    rt.state.delete_prep("prep_2");
+    assert!(rt.state.prep_busy);
+    let seq = rt.state.prep_seq;
+    assert!(rt.state.apply_prep_deleted(seq, "prep_2", Ok(())));
+    let detail = rt.state.detail.ready().expect("detail");
+    assert!(detail.prep.iter().all(|item| item.id != "prep_2"));
+}
+
+#[test]
+fn reader_prep_is_read_only_and_without_costs() {
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![
+            prep_entry("prep_1", "shopping", "Sonnenblumen", None),
+            prep_entry("prep_2", "location", "Hafen", None),
+        ];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("prep-item-prep_1").is_some());
+    assert!(rt.find("prep-group-location").is_some());
+    for absent in [
+        "prep-editor",
+        "prep-save",
+        "prep-pdf",
+        "prep-edit-prep_1",
+        "prep-delete-prep_1",
+    ] {
+        assert!(
+            rt.find(absent).is_none(),
+            "{absent} must not render for a reader"
+        );
+    }
+    let detail = rt.state.detail.ready().expect("detail");
+    assert!(detail.prep.iter().all(|item| item.price_cents.is_none()));
 }
