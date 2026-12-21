@@ -78,6 +78,13 @@ Pflicht für den Produktivbetrieb:
 Optional: `IDEAS_AI_BASE_URL` + `IDEAS_AI_MODEL` (+ `IDEAS_AI_API_KEY`) für KI,
 `IDEAS_TRANSCRIBE_CMD` + `IDEAS_WHISPER_MODEL` für Diktat.
 
+`IDEAS_AI_BASE_URL` muss eine absolute `https`-URL sein, sonst bricht der Start mit einem
+Fehler zum Feld ab: Ideentext und API-Key gingen sonst im Klartext über das Netz. Nur im
+Testmodus (`IDEAS_TEST_MODE=1`) ist `http` auf Loopback-Adressen (`127.0.0.1`, `::1`,
+`localhost`) oder privaten Netzen erlaubt. Zugangsdaten in der URL
+(`https://user:pass@host`) werden immer abgelehnt; der API-Key gehört in
+`IDEAS_AI_API_KEY`.
+
 `IDEAS_PORT` wird nur von Compose für das Host-Port-Mapping gelesen (Standard `8080`); das
 Backend selbst lauscht im Container auf `IDEAS_ADDR` (`:8080`).
 
@@ -258,6 +265,7 @@ Job und soll Anfragen kurz halten.
 | Upload wird abgewiesen | Datei zu groß, zu viele Pixel, beschädigtes Format | Grenzen prüfen; JPEG/PNG/GIF/WebP werden für Vorschauen unterstützt |
 | Diktat nicht verfügbar | `IDEAS_TRANSCRIBE_CMD` oder Modell fehlt | Kommando und `IDEAS_WHISPER_MODEL` setzen |
 | KI-Vorschläge fehlen | kein Adapter konfiguriert | `IDEAS_AI_BASE_URL` und `IDEAS_AI_MODEL` setzen |
+| Start bricht ab: „IDEAS_AI_BASE_URL must use https …“ | KI-Basis-URL ohne https | URL korrigieren; http nur auf Loopback/privaten Adressen im Testmodus |
 | KI-Anfrage antwortet 429 | Konto hat das Limit offener oder stündlicher KI-Jobs erreicht | `Retry-After` abwarten; offene Jobs prüfen (`SELECT status, COUNT(*) FROM jobs GROUP BY status;`) oder die `IDEAS_AI_*`-Grenzen bewusst anpassen |
 | Leere oder erklärende Seite statt UI | Browser ohne WebGPU/WebGL2 | unterstützten Browser verwenden |
 | Teilen-Menü fehlt | PWA nicht installiert | Ideas auf Android installieren |

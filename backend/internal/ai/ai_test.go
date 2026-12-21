@@ -91,6 +91,21 @@ func TestUnconfigured(t *testing.T) {
 	}
 }
 
+// A failed request must not echo the base URL: it may carry a query token.
+func TestCompleteDoesNotLeakBaseURLInErrors(t *testing.T) {
+	srv := chatServer(t, `{}`)
+	base := srv.URL + "/v1?token=secret-token"
+	srv.Close()
+	c := New(base, "", "test-model")
+	_, err := c.Complete(context.Background(), "s", "u", Schema{})
+	if err == nil {
+		t.Fatal("a request to a closed server must fail")
+	}
+	if strings.Contains(err.Error(), "secret-token") || strings.Contains(err.Error(), "token=") {
+		t.Fatalf("error leaks the base URL: %v", err)
+	}
+}
+
 func TestHandlerStaleRevisionIsNoop(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())

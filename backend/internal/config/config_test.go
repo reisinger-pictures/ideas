@@ -57,6 +57,62 @@ func TestValidateRequiresHTTPSOutsideTestMode(t *testing.T) {
 	}
 }
 
+// The AI base URL may only leave the machine over TLS: plain http is allowed
+// for loopback or private hosts in the explicit test mode, and the URL never
+// carries credentials of its own.
+func TestValidateAIBaseURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		baseURL  string
+		testMode bool
+		wantErr  string // substring of the expected error; empty means valid
+	}{
+		{"empty disables AI", "", false, ""},
+		{"https", "https://ai.example.test/v1", false, ""},
+		{"https loopback", "https://127.0.0.1:8080/v1", false, ""},
+		{"http external", "http://ai.example.test/v1", false, "https"},
+		{"http external in test mode", "http://ai.example.test/v1", true, "https"},
+		{"http loopback outside test mode", "http://127.0.0.1:8080/v1", false, "https"},
+		{"http loopback in test mode", "http://127.0.0.1:8080/v1", true, ""},
+		{"http localhost in test mode", "http://localhost:8080/v1", true, ""},
+		{"http ipv6 loopback in test mode", "http://[::1]:8080/v1", true, ""},
+		{"http private in test mode", "http://192.168.1.10:8080/v1", true, ""},
+		{"http private outside test mode", "http://192.168.1.10:8080/v1", false, "https"},
+		{"http localhost lookalike", "http://localhost.evil.test/v1", true, "https"},
+		{"http loopback lookalike", "http://127.0.0.1.evil.test/v1", true, "https"},
+		{"userinfo with password", "https://user:pass@ai.example.test/v1", false, "credentials"},
+		{"userinfo without password", "https://user@ai.example.test/v1", false, "credentials"},
+		{"userinfo on loopback in test mode", "http://user:pass@127.0.0.1/v1", true, "credentials"},
+		{"relative", "ai.example.test/v1", false, "absolute"},
+		{"path only", "/v1", false, "absolute"},
+		{"broken", "https://[::1", false, "absolute"},
+		{"wrong scheme", "ftp://ai.example.test/v1", false, "https"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validProduction()
+			c.TestMode = tc.testMode
+			c.AI.BaseURL = tc.baseURL
+			err := c.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("base URL %q must validate: %v", tc.baseURL, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("base URL %q must be rejected", tc.baseURL)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error for %q = %v, want a %q message", tc.baseURL, err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "IDEAS_AI_BASE_URL") {
+				t.Fatalf("error for %q must name the field: %v", tc.baseURL, err)
+			}
+		})
+	}
+}
+
 // A production start without SSO must name the missing field, one by one.
 func TestValidateNamesMissingOIDCField(t *testing.T) {
 	cases := []struct {
