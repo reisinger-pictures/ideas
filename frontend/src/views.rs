@@ -786,17 +786,24 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(|s: &mut State| s.link_open = true),
         );
     }
-    file_row = file_row.child(
-        action(
-            "pick-file",
-            "Datei wählen",
-            !state.capture_busy,
-            false,
-            t,
-            dark,
+    // Two doors instead of one generic picker: a photo is what most ideas
+    // start with, a recording or a text file is the rarer case.
+    file_row = file_row
+        .child(
+            action("pick-file", "Bild", !state.capture_busy, false, t, dark)
+                .on_press(|s: &mut State| crate::bridge::pick_file(s, "image/*")),
         )
-        .on_press(|s: &mut State| crate::bridge::pick_file(s, "image/*,audio/*,text/plain")),
-    );
+        .child(
+            action(
+                "pick-audio",
+                "Audio / Text",
+                !state.capture_busy,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| crate::bridge::pick_file(s, "audio/*,text/plain")),
+        );
     if let Some(file) = &state.picked_file {
         file_row = file_row
             .child(
