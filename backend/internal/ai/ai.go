@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -151,7 +152,13 @@ func (c *Client) Complete(ctx context.Context, system, user string, schema Schem
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// Transport errors embed the request URL, which may carry a query
+		// token. Return the host and the cause only, never the full URL.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("AI request to %s failed: %w", req.URL.Host, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

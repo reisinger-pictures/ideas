@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -154,6 +155,11 @@ func (c Config) Validate() error {
 			errs = append(errs, errors.New("IDEAS_OIDC_CLIENT_SECRET is required"))
 		}
 	}
+	if c.AI.BaseURL != "" {
+		if err := validateAIBaseURL(c.AI.BaseURL, c.TestMode); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	// The worker's safe defaults only apply to unset fields; an explicit
 	// out-of-range value must stop the start instead of silently falling back.
 	if c.Jobs.Slots < 1 || c.Jobs.Slots > 16 {
@@ -163,6 +169,38 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("IDEAS_JOB_PER_OWNER must be between 1 and IDEAS_JOB_SLOTS (%d), got %d", c.Jobs.Slots, c.Jobs.PerOwner))
 	}
 	return errors.Join(errs...)
+}
+
+// validateAIBaseURL keeps idea text and the API key off plaintext links: the
+// AI endpoint must be https, except for loopback or private hosts in the
+// explicit test mode. Credentials never belong in the URL; the API key has its
+// own field. The raw URL is never echoed because it could carry a secret.
+func validateAIBaseURL(raw string, testMode bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("IDEAS_AI_BASE_URL must be an absolute URL")
+	}
+	if u.User != nil {
+		return errors.New("IDEAS_AI_BASE_URL must not contain credentials; set IDEAS_AI_API_KEY instead")
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	if strings.EqualFold(u.Scheme, "http") && testMode && localHost(u.Hostname()) {
+		return nil
+	}
+	return errors.New("IDEAS_AI_BASE_URL must use https (plain http is only allowed for loopback or private hosts in test mode)")
+}
+
+// localHost reports loopback or private-network hosts: the only places where
+// plain http cannot leak idea text beyond the machine or the local network. A
+// hostname that merely looks like one is not enough.
+func localHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
 func (c Config) RedirectURL() string { return c.PublicURL + "/auth/callback" }
