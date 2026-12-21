@@ -1629,9 +1629,9 @@ pub use web::{
     delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_feedback, load_idea, load_ideas,
     load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
-    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
-    save_layout, save_prep, save_tags, set_idea_favorite, start_dictation, start_link_import,
-    upload_link_screenshot,
+    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
+    save_idea, save_layout, save_prep, save_tags, set_idea_favorite, start_dictation,
+    start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1690,9 +1690,9 @@ pub use native::{
     delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
     import_link_candidates, load_board, load_boards, load_feedback, load_idea, load_ideas,
     load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
-    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
-    save_layout, save_prep, save_tags, set_idea_favorite, start_dictation, start_link_import,
-    upload_link_screenshot,
+    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
+    save_idea, save_layout, save_prep, save_tags, set_idea_favorite, start_dictation,
+    start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]
