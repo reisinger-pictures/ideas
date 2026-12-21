@@ -23,6 +23,13 @@ test.describe.serial('Moodboard-Editor', () => {
 
     await gotoApp(page);
 
+    // While a text field is focused, Rune's input bridge keeps a hidden edit
+    // buffer outside the mirror under the same aria-label, so a page-wide role
+    // query matches two textboxes. The mirror input is the control this test
+    // drives.
+    const boardTitle = () =>
+      mirror(page).getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
+
     const renamed = `Umgebautes Moodboard ${suffix}`;
     await test.step('Moodboard aus einer Idee anlegen und bearbeiten', async () => {
       await ideaCard(page, firstTitle).click();
@@ -30,7 +37,7 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Ins Moodboard', exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
 
-      const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
+      const title = boardTitle();
       await expect(title).toHaveValue(firstTitle);
       await title.fill(renamed);
       await page.getByRole('button', { name: 'Bildpaare', exact: true }).click();
@@ -70,7 +77,7 @@ test.describe.serial('Moodboard-Editor', () => {
     });
 
     await test.step('Zurück fragt bei ungespeicherten Änderungen', async () => {
-      const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
+      const title = boardTitle();
       await title.fill(`${renamed} Entwurf`);
       await page.getByRole('button', { name: 'Zurück', exact: true }).click();
       await expect(mirror(page)).toContainText('Ungespeicherte Änderungen am Moodboard.');
@@ -92,9 +99,7 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Moodboards öffnen', exact: true }).click();
       await page.getByRole('button', { name: renamed, exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
-      await expect(page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true })).toHaveValue(
-        renamed,
-      );
+      await expect(boardTitle()).toHaveValue(renamed);
       const blockTexts = page.getByRole('textbox', { name: 'Text', exact: true });
       await expect(blockTexts.nth(0)).toHaveValue('Zweiter Textblock');
       await expect(blockTexts.nth(1)).toHaveValue('Erster Textblock');
@@ -117,9 +122,7 @@ test.describe.serial('Moodboard-Editor', () => {
         .fill(generated);
       await page.getByRole('button', { name: 'Moodboard erstellen', exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
-      await expect(page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true })).toHaveValue(
-        generated,
-      );
+      await expect(boardTitle()).toHaveValue(generated);
 
       const listed = (await listBoards(page.request)).find((board) => board.title === generated);
       expect(listed, 'the generated board exists').toBeTruthy();
@@ -135,7 +138,7 @@ test.describe.serial('Moodboard-Editor', () => {
       await page.getByRole('button', { name: 'Neues Moodboard', exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
 
-      const title = page.getByRole('textbox', { name: 'Moodboard-Titel', exact: true });
+      const title = boardTitle();
       await expect(title).toHaveValue('Neues Moodboard');
       const direct = `Direkt ${suffix}`;
       await title.fill(direct);

@@ -116,14 +116,24 @@ fn header(state: &State, t: Theme) -> El {
             el().key("back")
                 .role("button")
                 .label("Zurück")
+                .focusable(true)
                 .px(10.0)
                 .py(8.0)
                 .radius(8.0)
                 .fill(t.control_track)
-                .on_press(|s: &mut State| match &s.route {
-                    Route::Idea(_) => s.close_detail(),
-                    Route::Board(_) => s.close_board(),
-                    Route::Boards => s.close_detail(),
+                .on_press(|s: &mut State, tx: &mut Tx| match s.route.clone() {
+                    Route::Idea(id) => {
+                        s.close_detail();
+                        focus_after(tx, format!("idea-{id}"));
+                    }
+                    Route::Board(id) => {
+                        s.close_board();
+                        focus_after(tx, format!("board-{id}"));
+                    }
+                    Route::Boards => {
+                        s.close_detail();
+                        focus_after(tx, "open-boards");
+                    }
                     Route::Inbox => {}
                 })
                 .child(text("‹ Zurück").font(type_::LABEL).color(t.text)),
@@ -142,11 +152,16 @@ fn header(state: &State, t: Theme) -> El {
             el().key("open-boards")
                 .role("button")
                 .label("Moodboards öffnen")
+                .focusable(true)
                 .px(10.0)
                 .py(8.0)
                 .radius(8.0)
                 .fill(t.control_track)
-                .on_press(|s: &mut State| s.open_boards())
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.open_boards();
+                    // The list replaces the inbox button: focus enters it.
+                    focus_after(tx, "back");
+                })
                 .child(text("Moodboards").font(type_::LABEL).color(t.text)),
         );
     }
@@ -188,13 +203,51 @@ pub(crate) fn short_account(account: &str) -> String {
     out
 }
 
+/// Moves focus to `key` once it shows, drawing its ring only when the
+/// keyboard, not the pointer, drove the action.
+fn focus_after(tx: &mut Tx, key: impl Into<String>) {
+    let ring = tx.focus_visible();
+    tx.focus_when_shown(key, ring);
+}
+
 fn notice(key: &str, message: &str, fill: rune::Color, ink: rune::Color) -> El {
+    message_box(key, message, fill, ink, "status")
+}
+
+/// An error message: assistive tech announces it at once (ARIA alert).
+fn alert(key: &str, message: &str, fill: rune::Color, ink: rune::Color) -> El {
+    message_box(key, message, fill, ink, "alert")
+}
+
+fn message_box(
+    key: &str,
+    message: &str,
+    fill: rune::Color,
+    ink: rune::Color,
+    role: &'static str,
+) -> El {
     el().key(key)
+        .role(role)
         .w_full()
         .padding(10.0)
         .radius(10.0)
         .fill(fill)
         .child(text(message.to_owned()).font(type_::LABEL).color(ink))
+}
+
+/// A message announced assertively by assistive tech (ARIA alert).
+fn alert_line(message: &str, color: rune::Color) -> El {
+    el().role("alert").w_full().child(
+        text(message.to_owned())
+            .font(type_::LABEL)
+            .color(color)
+            .wrap(),
+    )
+}
+
+/// A one-line error inside a card.
+fn error_line(message: &str, dark: bool) -> El {
+    alert_line(message, tok::accent(2, dark))
 }
 
 fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, _dark: bool) -> El {
@@ -232,11 +285,7 @@ fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool)
                 .color(tok::accent(2, dark))
                 .wrap(),
         )
-        .child(
-            text(message.to_owned())
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
+        .child(alert_line(message, t.text_secondary));
     if let Some(retry) = retry {
         card = card.child(retry);
     }
@@ -557,7 +606,7 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             page = page.child(selection_bar(state, t, dark));
         }
         if let Some(error) = &state.favorite_error {
-            page = page.child(notice(
+            page = page.child(alert(
                 "favorite-error",
                 error,
                 t.control_track,
@@ -616,8 +665,12 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
     // form open so nothing is hidden.
     if !empty_list && !state.capture_open && !has_draft {
         return row().w_full().gap(8.0).center_y().child(
-            action("capture-open", "+ Idee festhalten", true, false, t, dark)
-                .on_press(|s: &mut State| s.capture_open = true),
+            action("capture-open", "+ Idee festhalten", true, false, t, dark).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    s.capture_open = true;
+                    focus_after(tx, "capture-title");
+                },
+            ),
         );
     }
     // In the empty inbox the whole form is shown anyway: the source field
@@ -704,8 +757,12 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         .enumerate()
         {
             prompts = prompts.child(
-                chip(&format!("prompt-{i}"), prompt, false, t, dark)
-                    .on_press(move |s: &mut State| s.use_prompt(prompt)),
+                chip(&format!("prompt-{i}"), prompt, false, t, dark).on_press(
+                    move |s: &mut State, tx: &mut Tx| {
+                        s.use_prompt(prompt);
+                        focus_after(tx, "capture-title");
+                    },
+                ),
             );
         }
         card = card.child(prompts);
@@ -788,12 +845,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(error) = &state.capture_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }
@@ -1080,16 +1132,14 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
                         t,
                         dark,
                     )
-                    .on_press(|s: &mut State| s.generate_moodboard()),
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.generate_moodboard();
+                        focus_after(tx, "board-title");
+                    }),
                 ),
         );
     if let Some(error) = &state.moodboard_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }
@@ -1157,12 +1207,7 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 );
             }
             if let Some(error) = &state.inbox_more_error {
-                list = list.child(
-                    text(error.clone())
-                        .font(type_::LABEL)
-                        .color(tok::accent(2, dark))
-                        .wrap(),
-                );
+                list = list.child(error_line(error, dark));
             }
             list
         }
@@ -1262,14 +1307,16 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 if idea.archived { ", archiviert" } else { "" }
             )
         })
+        .focusable(true)
         .w_full()
         .gap(10.0)
         .center_y()
-        .on_press(move |s: &mut State| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             if s.selecting {
                 s.toggle_idea_selected(&head_id);
             } else {
                 s.open_idea(&head_id);
+                focus_after(tx, "detail-title");
             }
         });
     if !idea.cover_asset_id.is_empty()
@@ -1368,9 +1415,10 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 message,
                 Some(
                     action("retry-detail", "Erneut laden", true, false, t, dark).on_press(
-                        |s: &mut State| {
+                        |s: &mut State, tx: &mut Tx| {
                             if let Some(id) = s.current_idea_id().map(str::to_owned) {
                                 s.open_idea(&id);
+                                focus_after(tx, "detail-title");
                             }
                         },
                     ),
@@ -1587,7 +1635,10 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                     t,
                     dark,
                 )
-                .on_press(|s: &mut State| s.create_board()),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.create_board();
+                    focus_after(tx, "board-title");
+                }),
             );
     } else {
         actions = actions.child(
@@ -1619,20 +1670,10 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         );
     }
     if let Some(error) = &state.detail_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     if let Some(error) = &state.board_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }
@@ -1757,24 +1798,14 @@ fn tags_editor(
         );
     }
     if let Some(error) = &state.detail_tags_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }
 
 /// The saving/saved/error line of the detail autosave.
 fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
-    let mut line = row()
-        .key("detail-save-state")
-        .role("status")
-        .w_full()
-        .gap(8.0)
-        .center_y();
+    let mut line = row().key("detail-save-state").w_full().gap(8.0).center_y();
     let (label, color) = match &state.save_state {
         SaveState::Idle => (
             "Titel, Notiz und Status werden automatisch gespeichert.",
@@ -1789,18 +1820,19 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
         SaveState::Failed(_) => ("Speichern fehlgeschlagen.", tok::accent(2, dark)),
     };
     line = line.child(
-        text(label.to_owned())
-            .font(type_::LABEL)
-            .color(color)
-            .grow(1.0),
+        el().role("status")
+            .grow(1.0)
+            .child(text(label.to_owned()).font(type_::LABEL).color(color)),
     );
     if let SaveState::Failed(message) = &state.save_state {
         line = line
             .child(
-                text(message.clone())
-                    .font(type_::LABEL)
-                    .color(tok::accent(2, dark))
-                    .wrap(),
+                el().role("alert").child(
+                    text(message.clone())
+                        .font(type_::LABEL)
+                        .color(tok::accent(2, dark))
+                        .wrap(),
+                ),
             )
             .child(
                 action(
@@ -1888,12 +1920,7 @@ fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
         );
     }
     if let Some(error) = &state.link_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
         card = card.child(row().w_full().gap(8.0).flex_wrap().child(
             action("link-retry", "Erneut versuchen", !busy, true, t, dark).on_press(
                 |s: &mut State| {
@@ -1915,9 +1942,11 @@ fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
     }
     if let Some(notice) = &state.link_notice {
         card = card.child(
-            text(notice.clone())
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            el().role("status").w_full().child(
+                text(notice.clone())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
         );
     }
 
@@ -1958,9 +1987,11 @@ fn source_row(source: &Source, t: Theme) -> El {
             .wrap(),
     )
     .child(
-        text(status.to_owned())
-            .font(type_::LABEL)
-            .color(t.text_secondary),
+        el().role("status").child(
+            text(status.to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        ),
     )
 }
 
@@ -2123,9 +2154,11 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         .fill(t.card)
         .child(text("Diktat").font(type_::TITLE).color(t.text))
         .child(
-            text(status.to_owned())
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            el().role("status").w_full().child(
+                text(status.to_owned())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
         );
     if let Some(hint) = &state.dictation_hint {
         card = card.child(
@@ -2210,12 +2243,7 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(error) = &state.dictation_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
@@ -2413,12 +2441,7 @@ fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bo
         AiPhase::Idle | AiPhase::Error | AiPhase::Unconfigured => {}
     }
     if let Some(error) = &state.ai.error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     if state.ai.undo.is_some() {
         card = card.child(
@@ -2621,12 +2644,7 @@ fn assets_section(
         section = section.child(asset_card(state, asset, cx, detail.is_owner(), t, dark));
     }
     if let Some(error) = &state.yellow_error {
-        section = section.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        section = section.child(error_line(error, dark));
     }
     section
 }
@@ -2694,6 +2712,7 @@ fn asset_card(
             t,
             dark,
         )
+        .label(format!("Vorschau: {}", asset.display_name()))
         .on_press(move |_s: &mut State, tx: &mut Tx| {
             let _ = tx.open_url(&format!("/api/assets/{id}/preview"));
         }),
@@ -2711,13 +2730,28 @@ fn asset_card(
             return card;
         };
         let dirty = state.comment_dirty(&asset.id);
-        card = card.child(comment_editor(&asset.id, draft, dirty, t, dark));
+        card = card.child(comment_editor(
+            &asset.id,
+            asset.display_name(),
+            draft,
+            dirty,
+            t,
+            dark,
+        ));
     }
     card
 }
 
-fn comment_editor(asset_id: &str, draft: &CommentDraft, dirty: bool, t: Theme, dark: bool) -> El {
+fn comment_editor(
+    asset_id: &str,
+    asset_name: &str,
+    draft: &CommentDraft,
+    dirty: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
     let id = asset_id.to_owned();
+    let file = asset_name.to_owned();
     let mut fields = col().w_full().gap(6.0);
     for (name, label) in COMMENT_FIELDS {
         let edit = draft.field(name);
@@ -2780,14 +2814,15 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, dirty: bool, t: Theme, d
             .gap(8.0)
             .center_y()
             .child(
-                text(status)
-                    .font(type_::LABEL)
-                    .color(if draft.error.is_some() && !draft.busy {
-                        tok::accent(2, dark)
-                    } else {
-                        t.text_secondary
-                    })
-                    .grow(1.0),
+                el().role("status")
+                    .grow(1.0)
+                    .child(text(status).font(type_::LABEL).color(
+                        if draft.error.is_some() && !draft.busy {
+                            tok::accent(2, dark)
+                        } else {
+                            t.text_secondary
+                        },
+                    )),
             )
             .child(
                 action(
@@ -2798,6 +2833,7 @@ fn comment_editor(asset_id: &str, draft: &CommentDraft, dirty: bool, t: Theme, d
                     t,
                     dark,
                 )
+                .label(format!("Notizen speichern: {file}"))
                 .on_press(move |s: &mut State| s.save_comment(&id)),
             ),
     )
@@ -2877,6 +2913,15 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
                     t,
                     dark,
                 )
+                .label(format!(
+                    "{}: {}",
+                    if busy {
+                        "Wird freigegeben …"
+                    } else {
+                        "Gelbe Vorschau geprüft – freigeben"
+                    },
+                    asset.display_name()
+                ))
                 .on_press(move |s: &mut State| s.approve_yellow(&id)),
             );
     }
@@ -2956,20 +3001,10 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 ),
         );
     if let Some(error) = &state.grant_error {
-        add = add.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        add = add.child(error_line(error, dark));
     }
     if let Some(error) = &state.grant_revoke_error {
-        add = add.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        add = add.child(error_line(error, dark));
     }
     section.child(add)
 }
@@ -3018,6 +3053,7 @@ fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
                 t,
                 dark,
             )
+            .label(format!("Freigabe entfernen: {}", grant.label()))
             .on_press(move |s: &mut State| s.revoke_grant(&id)),
         );
     }
@@ -3151,12 +3187,16 @@ fn board_card(board: &Board, t: Theme) -> El {
         .key(format!("board-{id}"))
         .role("button")
         .label(title.clone())
+        .focusable(true)
         .w_full()
         .gap(8.0)
         .padding(14.0)
         .radius(12.0)
         .fill(t.card)
-        .on_press(move |s: &mut State| s.open_board(&id))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.open_board(&id);
+            focus_after(tx, "board-title");
+        })
         .child(text(title).font(type_::BODY).color(t.text).grow(1.0))
         .child(
             text(format!(
@@ -3191,9 +3231,10 @@ fn board_view(state: &State, scale: f32, t: Theme, dark: bool) -> El {
             message,
             Some(
                 action("retry-board", "Erneut laden", true, false, t, dark).on_press(
-                    |s: &mut State| {
+                    |s: &mut State, tx: &mut Tx| {
                         if let Route::Board(id) = s.route.clone() {
                             s.open_board(&id);
+                            focus_after(tx, "board-title");
                         }
                     },
                 ),
@@ -3345,7 +3386,8 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
         actions = actions.child(
             text("Gespeichert.")
                 .font(type_::LABEL)
-                .color(t.text_secondary),
+                .color(t.text_secondary)
+                .role("status"),
         );
     }
     card = card.child(actions);
@@ -3368,12 +3410,7 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(error) = &state.board_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     if state.board_sections.is_empty() {
         card = card.child(
@@ -3612,6 +3649,15 @@ fn block_editor(
                 t,
                 dark,
             )
+            .label(if block.pinned {
+                format!(
+                    "Fixiert: Fixierung von Block {} in Bereich {} lösen",
+                    index + 1,
+                    section + 1
+                )
+            } else {
+                format!("Fixieren: Block {} in Bereich {}", index + 1, section + 1)
+            })
             .on_press(move |s: &mut State| s.toggle_block_pinned(section, index)),
         )
         .child(
@@ -3905,12 +3951,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
         }
     }
     if let Some(error) = &state.inbox_more_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }
@@ -4047,25 +4088,25 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     format!(" · gültig bis {}", date_only(&p.expires_at))
                 };
                 let access = if p.has_password { " · Passwort" } else { "" };
+                let visible = format!("Link vom {}{validity}{access}", date_only(&p.created_at));
                 card = card.child(
                     row()
                         .w_full()
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text(format!(
-                                "Link vom {}{validity}{access}",
-                                date_only(&p.created_at)
-                            ))
-                            .font(type_::LABEL)
-                            .color(t.text)
-                            .grow(1.0)
-                            .shrink(),
+                            text(visible.clone())
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .grow(1.0)
+                                .shrink(),
                         )
                         .child(
-                            danger_action(&key, "Widerrufen", !state.board_busy, t, dark).on_press(
-                                move |s: &mut State| s.revoke_publication_by_id(&revoke_id),
-                            ),
+                            danger_action(&key, "Widerrufen", !state.board_busy, t, dark)
+                                .label(format!("{visible} widerrufen"))
+                                .on_press(move |s: &mut State| {
+                                    s.revoke_publication_by_id(&revoke_id)
+                                }),
                         ),
                 );
             }
@@ -4260,12 +4301,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(error) = &state.board_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }
@@ -4351,12 +4387,7 @@ fn share_banner(state: &State, account: &str, t: Theme, dark: bool) -> El {
             ),
     );
     if let Some(error) = &state.share_error {
-        card = card.child(
-            text(error.clone())
-                .font(type_::LABEL)
-                .color(tok::accent(2, dark))
-                .wrap(),
-        );
+        card = card.child(error_line(error, dark));
     }
     card
 }

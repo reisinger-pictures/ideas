@@ -60,7 +60,7 @@ test.describe.serial('Notizen je Datei', () => {
     await page.getByRole('button', { name: 'Weiter bearbeiten', exact: true }).click();
     await expect(rawNote).toHaveValue(note);
 
-    await page.getByRole('button', { name: 'Notizen speichern', exact: true }).click();
+    await page.getByRole('button', { name: /^Notizen speichern/ }).click();
     await expect(page.getByText(/Gespeichert\./).first()).toBeVisible();
 
     const detail = await page.request.get(routes.idea(ideaId));
