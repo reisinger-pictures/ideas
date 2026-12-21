@@ -110,6 +110,8 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("GET /api/layout", s.require(s.getLayout))
 	mux.HandleFunc("PUT /api/layout", s.require(s.putLayout))
+	mux.HandleFunc("GET /api/branding", s.require(s.getBranding))
+	mux.HandleFunc("PUT /api/branding", s.require(s.putBranding))
 
 	mux.HandleFunc("POST /api/boards", s.require(s.createBoard))
 	mux.HandleFunc("GET /api/boards", s.require(s.listBoards))

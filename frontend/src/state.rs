@@ -12,11 +12,11 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Branding, Grant,
     INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route,
-    SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class, split_tags,
-    status_label,
+    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, OrganisationBranding, PendingShare,
+    Published, Route, SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class,
+    split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -469,6 +469,20 @@ pub struct State {
     pub layout_screen: String,
     /// Sequence of layout requests; a save invalidates an older load.
     pub layout_seq: u64,
+    /// Organisation branding of the signed-in account, as last loaded.
+    pub branding: Branding,
+    /// Name of the caller's organisation; empty without one.
+    pub branding_organisation: String,
+    pub branding_name: TextEdit,
+    pub branding_tagline: TextEdit,
+    pub branding_accent: TextEdit,
+    /// A branding answer arrived (even an empty default one).
+    pub branding_loaded: bool,
+    pub branding_busy: bool,
+    pub branding_saved: bool,
+    pub branding_error: Option<String>,
+    /// Sequence of branding requests; a save invalidates an older load.
+    pub branding_seq: u64,
     /// The account menu in the top bar is open.
     pub account_menu_open: bool,
     pub selected_ideas: HashSet<String>,
@@ -646,6 +660,16 @@ impl Default for State {
             layouts: HashMap::new(),
             layout_screen: SCREEN_DESKTOP.to_owned(),
             layout_seq: 0,
+            branding: Branding::default(),
+            branding_organisation: String::new(),
+            branding_name: TextEdit::new(""),
+            branding_tagline: TextEdit::new(""),
+            branding_accent: TextEdit::new(""),
+            branding_loaded: false,
+            branding_busy: false,
+            branding_saved: false,
+            branding_error: None,
+            branding_seq: 0,
             account_menu_open: false,
             selected_ideas: HashSet::new(),
             selected_snapshots: Vec::new(),
@@ -790,6 +814,7 @@ impl State {
                     // Layouts are account-bound too: never show the previous
                     // account's choices under the new one.
                     self.reset_layout();
+                    self.reset_branding();
                 }
                 // The layout is loaded once per account and screen class;
                 // a failure leaves the defaults.
@@ -799,6 +824,7 @@ impl State {
                 }
                 if matches!(self.route, Route::Boards) && matches!(self.boards, Load::Idle) {
                     self.load_boards();
+                    self.load_branding();
                 }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -877,6 +903,7 @@ impl State {
         self.draft_url.clear();
         // The layout belongs to the account that chose it.
         self.reset_layout();
+        self.reset_branding();
     }
 
     /// Points the share queue and the draft at one account and loads both.
@@ -910,6 +937,107 @@ impl State {
         self.layout_seq = Self::next(&mut self.layout_seq);
         self.compact_list = false;
         self.tile = 0;
+    }
+
+    // --- organisation branding -------------------------------------------
+
+    /// Drops the branding of the previous account and returns to the neutral
+    /// defaults. The next account loads its own.
+    fn reset_branding(&mut self) {
+        self.branding_seq = Self::next(&mut self.branding_seq);
+        self.branding = Branding::default();
+        self.branding_organisation.clear();
+        self.branding_name = TextEdit::new("");
+        self.branding_tagline = TextEdit::new("");
+        self.branding_accent = TextEdit::new("");
+        self.branding_loaded = false;
+        self.branding_busy = false;
+        self.branding_saved = false;
+        self.branding_error = None;
+    }
+
+    /// Loads the organisation branding once. Without an organisation the API
+    /// answers with empty defaults, which is a valid loaded state.
+    pub fn load_branding(&mut self) {
+        if self.branding_loaded || self.branding_busy || self.csrf().is_none() {
+            return;
+        }
+        let seq = Self::next(&mut self.branding_seq);
+        self.branding_busy = true;
+        self.branding_error = None;
+        api::load_branding(self, seq);
+    }
+
+    /// Applies one branding answer (load or save). A stale or foreign answer
+    /// changes nothing; an expired session logs out like every other load.
+    pub fn apply_branding(
+        &mut self,
+        seq: u64,
+        result: Result<OrganisationBranding, ApiError>,
+    ) -> bool {
+        if seq != self.branding_seq {
+            return false;
+        }
+        self.branding_busy = false;
+        match result {
+            Ok(answer) => {
+                self.branding_organisation = answer.organisation;
+                self.branding = answer.branding;
+                self.branding_name = TextEdit::new(self.branding.name.clone());
+                self.branding_tagline = TextEdit::new(self.branding.tagline.clone());
+                self.branding_accent = TextEdit::new(self.branding.accent.clone());
+                self.branding_loaded = true;
+                self.branding_saved = false;
+                self.branding_error = None;
+            }
+            Err(ApiError::Unauthorized) => {
+                self.logged_out();
+                return false;
+            }
+            Err(err) => self.branding_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Applies the answer of a save and confirms it once it succeeded.
+    pub fn apply_branding_saved(
+        &mut self,
+        seq: u64,
+        result: Result<OrganisationBranding, ApiError>,
+    ) -> bool {
+        let applied = self.apply_branding(seq, result);
+        if applied && self.branding_error.is_none() {
+            self.branding_saved = true;
+        }
+        applied
+    }
+
+    /// The edited branding, trimmed like the backend stores it.
+    pub fn branding_draft(&self) -> Branding {
+        Branding {
+            name: self.branding_name.text.trim().to_owned(),
+            tagline: self.branding_tagline.text.trim().to_owned(),
+            accent: self.branding_accent.text.trim().to_owned(),
+        }
+    }
+
+    /// Whether the fields differ from the loaded branding.
+    pub fn branding_dirty(&self) -> bool {
+        self.branding_draft() != self.branding
+    }
+
+    /// Saves the edited branding of the caller's organisation. Without an
+    /// organisation there is nothing to save: the defaults stay.
+    pub fn save_branding(&mut self) {
+        if self.branding_busy || self.branding_organisation.is_empty() || !self.branding_dirty() {
+            return;
+        }
+        let draft = self.branding_draft();
+        let seq = Self::next(&mut self.branding_seq);
+        self.branding_busy = true;
+        self.branding_saved = false;
+        self.branding_error = None;
+        api::save_branding(self, seq, draft);
     }
 
     /// Loads the layout of the current screen class once. Failures are
@@ -3334,6 +3462,7 @@ impl State {
         if matches!(self.boards, Load::Idle) {
             self.load_boards();
         }
+        self.load_branding();
     }
 
     pub fn load_boards(&mut self) {

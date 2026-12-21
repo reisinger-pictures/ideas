@@ -11,10 +11,10 @@ use rune::{ElementInfo, Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEd
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route, Section,
-    Session, Source, User, split_tags,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Branding, Grant,
+    GuestSelection, INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited,
+    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, OrganisationBranding, PendingShare,
+    Publication, Published, Route, Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -543,6 +543,89 @@ fn another_account_never_sees_the_previous_layout() {
     assert!(state.layouts.is_empty());
     assert!(!state.compact_list);
     assert_eq!(state.tile, 0);
+}
+
+fn branding() -> OrganisationBranding {
+    OrganisationBranding {
+        organisation: "Studio Nord".to_owned(),
+        branding: Branding {
+            name: "Studio Nord".to_owned(),
+            tagline: "Fotografie mit Weitblick".to_owned(),
+            accent: "#AABBCC".to_owned(),
+        },
+    }
+}
+
+#[test]
+fn branding_loads_and_saves_per_organisation() {
+    let mut state = ready_state();
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    assert_eq!(state.branding_organisation, "Studio Nord");
+    assert_eq!(state.branding_name.text, "Studio Nord");
+    assert_eq!(state.branding_accent.text, "#AABBCC");
+    assert!(!state.branding_dirty());
+
+    state.branding_name = TextEdit::new("Nord neu");
+    assert!(state.branding_dirty());
+    state.save_branding();
+    assert!(state.branding_busy);
+    let seq = state.branding_seq;
+    let mut answer = branding();
+    answer.branding.name = "Nord neu".to_owned();
+    assert!(state.apply_branding_saved(seq, Ok(answer)));
+    assert!(!state.branding_busy);
+    assert!(state.branding_saved);
+    assert_eq!(state.branding.name, "Nord neu");
+    assert!(!state.branding_dirty());
+}
+
+#[test]
+fn branding_without_organisation_keeps_defaults() {
+    let mut state = ready_state();
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(OrganisationBranding::default())));
+    assert!(state.branding_organisation.is_empty());
+    assert!(state.branding.is_empty());
+    assert!(!state.branding_dirty());
+    let seq = state.branding_seq;
+    state.save_branding();
+    assert_eq!(state.branding_seq, seq, "no save without an organisation");
+}
+
+#[test]
+fn a_stale_branding_answer_changes_nothing() {
+    let mut state = ready_state();
+    state.branding_seq = 2;
+    assert!(!state.apply_branding(1, Ok(branding())));
+    assert!(state.branding_organisation.is_empty());
+    assert!(state.branding_name.text.is_empty());
+
+    assert!(state.apply_branding(2, Err(ApiError::Network)));
+    assert!(!state.branding_busy);
+    assert!(state.branding_error.is_some());
+}
+
+#[test]
+fn an_expired_session_while_loading_branding_logs_out() {
+    let mut state = ready_state();
+    state.branding_seq = 1;
+    assert!(!state.apply_branding(1, Err(ApiError::Unauthorized)));
+    assert_eq!(state.session, Session::LoggedOut);
+}
+
+#[test]
+fn the_branding_card_saves_an_organisation_change() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    state.branding_tagline = TextEdit::new("Neu");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "branding-save");
+    assert!(rt.state.branding_busy);
 }
 
 #[test]
@@ -2173,6 +2256,8 @@ fn board_drafts_start_clean_and_track_every_edit() {
     press(&mut rt, "template-pairs");
     assert_eq!(rt.state.board_template, "pairs");
     assert!(rt.state.board_dirty());
+    press(&mut rt, "template-mosaic");
+    assert_eq!(rt.state.board_template, "mosaic");
 }
 
 #[test]
