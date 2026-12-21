@@ -65,7 +65,7 @@ zu sichern und zu debuggen. *Status: Dienst mit getrennten Paketen im Baum.*
 WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
 die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
 transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
-(`store.Open`, `migrations/0001_init.sql` bis `migrations/0013_invitations.sql`).*
+(`store.Open`, `migrations/0001_init.sql` bis `migrations/0018_visual_index.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
 Der Webserver liefert nur ausdrücklich erzeugte, bereinigte Ableitungen aus. Die einzige

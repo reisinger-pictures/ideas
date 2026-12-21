@@ -21,6 +21,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"github.com/reisinger-pictures/ideas/backend/internal/fingerprint"
 	"github.com/reisinger-pictures/ideas/backend/internal/objectstore"
 )
 
@@ -49,8 +50,11 @@ type Result struct {
 	Width        int
 	Height       int
 	SHA256       string
-	Red          bool
-	Yellow       bool
+	// Fingerprint is the perceptual hash of an image (see the fingerprint
+	// package); it stays empty for audio and other files.
+	Fingerprint string
+	Red         bool
+	Yellow      bool
 }
 
 func (im *Importer) mediaDir(sub string) (string, error) {
@@ -225,6 +229,9 @@ func (im *Importer) prepareImage(res *Result, data []byte, maxPixels int64) erro
 	img = applyOrientation(img, exifOrientation(data))
 	res.Width, res.Height = img.Bounds().Dx(), img.Bounds().Dy()
 	res.Kind = "image"
+	// The fingerprint is taken from the upright pixels, so two uploads of the
+	// same photo compare equal regardless of their EXIF orientation.
+	res.Fingerprint = fingerprint.Of(img)
 
 	previewDir, err := im.mediaDir("preview")
 	if err != nil {

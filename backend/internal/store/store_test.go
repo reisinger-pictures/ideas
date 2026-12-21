@@ -69,6 +69,7 @@ func TestMigrationsCreateSchema(t *testing.T) {
 		"jobs", "layouts", "link_candidates", "person_links", "publication_assets",
 		"publications", "schema_migrations", "sections", "selections", "sessions",
 		"share_links", "share_recipients", "shootings", "sources", "tags", "users",
+		"visual_index",
 	}
 	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
 	if err != nil {

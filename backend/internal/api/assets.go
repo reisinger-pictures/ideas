@@ -85,6 +85,7 @@ func (s *Server) storeImportedAsset(ctx context.Context, ownerID, ideaID string,
 		Width:        res.Width,
 		Height:       res.Height,
 		Sha256:       res.SHA256,
+		Fingerprint:  res.Fingerprint,
 		Red:          res.Red,
 		Yellow:       res.Yellow,
 		CreatedAt:    store.Now(),
@@ -127,6 +128,10 @@ func (s *Server) transcribeAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.Kind != "audio" {
 		s.fail(w, r, http.StatusUnprocessableEntity, "not_audio", "transcription needs an audio asset")
+		return
+	}
+	if a.Red || (a.Yellow && !a.YellowApproved) {
+		s.fail(w, r, http.StatusUnprocessableEntity, "asset_blocked", "a blocked asset cannot be transcribed")
 		return
 	}
 	var req struct {
@@ -271,10 +276,6 @@ func (s *Server) deleteAsset(w http.ResponseWriter, r *http.Request) {
 	refs, err := s.store.AssetRefs(r.Context(), a.StoredName)
 	if err == nil && refs == 0 {
 		s.media.Remove(a.StoredName)
-	}
-	if err := s.store.ReindexIdea(r.Context(), a.IdeaID); err != nil {
-		s.internal(w, r, err)
-		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

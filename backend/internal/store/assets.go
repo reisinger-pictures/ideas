@@ -18,8 +18,11 @@ type Asset struct {
 	Width        int    `json:"width"`
 	Height       int    `json:"height"`
 	Sha256       string `json:"sha256"`
-	Red          bool   `json:"red"`
-	Yellow       bool   `json:"yellow"`
+	// Fingerprint is the perceptual hash of an image; it is internal to the
+	// visual index and never part of an API answer.
+	Fingerprint string `json:"-"`
+	Red         bool   `json:"red"`
+	Yellow      bool   `json:"yellow"`
 	// YellowApproved records the owner's explicit confirmation of the
 	// anonymized preview. It is only meaningful when Yellow is set; red is
 	// never shareable regardless of it.
@@ -31,15 +34,18 @@ type Asset struct {
 // marked, or yellow without the owner's approval.
 var ErrAssetBlocked = errors.New("asset is blocked")
 
-// blockedAssetSQL matches assets that may not be shared. The alias must be a.
-const blockedAssetSQL = `(a.red = 1 OR (a.yellow = 1 AND a.yellow_approved = 0))`
+// blockedAsset matches assets that may not be shared. It is parameterized by
+// the table alias so every query uses the same definition.
+func blockedAsset(alias string) string {
+	return `(` + alias + `.red = 1 OR (` + alias + `.yellow = 1 AND ` + alias + `.yellow_approved = 0))`
+}
 
-const assetCols = `id, owner_id, idea_id, kind, original_name, stored_name, mime, bytes, width, height, sha256, red, yellow, yellow_approved, created_at`
+const assetCols = `id, owner_id, idea_id, kind, original_name, stored_name, mime, bytes, width, height, sha256, red, yellow, yellow_approved, created_at, fingerprint`
 
 func scanAsset(row scanner) (Asset, error) {
 	var a Asset
 	err := row.Scan(&a.ID, &a.OwnerID, &a.IdeaID, &a.Kind, &a.OriginalName, &a.StoredName, &a.Mime,
-		&a.Bytes, &a.Width, &a.Height, &a.Sha256, &a.Red, &a.Yellow, &a.YellowApproved, &a.CreatedAt)
+		&a.Bytes, &a.Width, &a.Height, &a.Sha256, &a.Red, &a.Yellow, &a.YellowApproved, &a.CreatedAt, &a.Fingerprint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Asset{}, ErrNotFound
 	}
@@ -60,10 +66,10 @@ func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, bool, error) {
 
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO assets (`+assetCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (owner_id, idea_id, sha256) DO NOTHING`,
 		a.ID, a.OwnerID, a.IdeaID, a.Kind, a.OriginalName, a.StoredName, a.Mime, a.Bytes,
-		a.Width, a.Height, a.Sha256, a.Red, a.Yellow, a.YellowApproved, a.CreatedAt)
+		a.Width, a.Height, a.Sha256, a.Red, a.Yellow, a.YellowApproved, a.CreatedAt, a.Fingerprint)
 	if err != nil {
 		return Asset{}, false, err
 	}
@@ -75,9 +81,10 @@ func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, bool, error) {
 	stored := a
 	if !created {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE assets SET red = MAX(red, ?), yellow = MAX(yellow, ?)
+			UPDATE assets SET red = MAX(red, ?), yellow = MAX(yellow, ?),
+				fingerprint = CASE WHEN fingerprint = '' THEN ? ELSE fingerprint END
 			WHERE owner_id = ? AND idea_id = ? AND sha256 = ?`,
-			a.Red, a.Yellow, a.OwnerID, a.IdeaID, a.Sha256); err != nil {
+			a.Red, a.Yellow, a.Fingerprint, a.OwnerID, a.IdeaID, a.Sha256); err != nil {
 			return Asset{}, false, err
 		}
 		stored, err = scanAsset(tx.QueryRowContext(ctx, `
@@ -91,6 +98,14 @@ func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, bool, error) {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO idea_assets (idea_id, asset_id, created_at) VALUES (?, ?, ?)
 		ON CONFLICT (idea_id, asset_id) DO NOTHING`, stored.IdeaID, stored.ID, Now()); err != nil {
+		return Asset{}, false, err
+	}
+	// A raised mark must leave both indexes in the same transaction: the
+	// visual index drops the asset, the text index drops its comments.
+	if err := syncVisualIndexTx(ctx, tx, stored.OwnerID, stored.IdeaID); err != nil {
+		return Asset{}, false, err
+	}
+	if err := reindexIdeaTx(ctx, tx, stored.IdeaID); err != nil {
 		return Asset{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -135,15 +150,36 @@ func (s *Store) AssetAnyUser(ctx context.Context, id string) (Asset, error) {
 
 // SetYellowApproved records the owner's confirmation that the cleaned preview
 // of a yellow marked asset may be shared. It is owner-only and returns the
-// updated asset; a foreign or unknown id is ErrNotFound.
+// updated asset; a foreign or unknown id is ErrNotFound. The visual and text
+// indexes are updated in the same transaction: a newly approved preview enters
+// both, a withdrawn approval leaves both.
 func (s *Store) SetYellowApproved(ctx context.Context, ownerID, id string, approved bool) (Asset, error) {
-	res, err := s.DB.ExecContext(ctx,
-		`UPDATE assets SET yellow_approved = ? WHERE id = ? AND owner_id = ?`, approved, id, ownerID)
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Asset{}, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer tx.Rollback()
+	var ideaID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT idea_id FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID).Scan(&ideaID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return Asset{}, ErrNotFound
+	}
+	if err != nil {
+		return Asset{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE assets SET yellow_approved = ? WHERE id = ? AND owner_id = ?`, approved, id, ownerID); err != nil {
+		return Asset{}, err
+	}
+	if err := syncVisualIndexTx(ctx, tx, ownerID, ideaID); err != nil {
+		return Asset{}, err
+	}
+	if err := reindexIdeaTx(ctx, tx, ideaID); err != nil {
+		return Asset{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Asset{}, err
 	}
 	return s.Asset(ctx, ownerID, id)
 }
@@ -184,7 +220,21 @@ func (s *Store) DeleteAsset(ctx context.Context, ownerID, id string) (Asset, err
 	if err != nil {
 		return Asset{}, err
 	}
-	if _, err := s.DB.ExecContext(ctx, `DELETE FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Asset{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+		return Asset{}, err
+	}
+	if err := syncVisualIndexTx(ctx, tx, ownerID, a.IdeaID); err != nil {
+		return Asset{}, err
+	}
+	if err := reindexIdeaTx(ctx, tx, a.IdeaID); err != nil {
+		return Asset{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return Asset{}, err
 	}
 	return a, nil

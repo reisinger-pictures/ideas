@@ -321,12 +321,29 @@ func ftsQuery(q string) string {
 }
 
 func (s *Store) ReindexIdea(ctx context.Context, id string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := reindexIdeaTx(ctx, tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// reindexIdeaTx rebuilds the search row of one idea inside an existing
+// transaction. Comments of blocked assets are left out: a red image (or an
+// unapproved yellow one) must not become findable through its note, and the
+// same rule keeps it out of the visual index.
+func reindexIdeaTx(ctx context.Context, tx *sql.Tx, id string) error {
 	var text string
-	err := s.DB.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(i.title, '') || ' ' || COALESCE(i.body, '') || ' ' ||
 		       COALESCE((SELECT group_concat(t.name, ' ') FROM idea_tags it JOIN tags t ON t.id = it.tag_id WHERE it.idea_id = i.id), '') || ' ' ||
 		       COALESCE((SELECT group_concat(ia.raw_comment || ' ' || ia.comment_take || ' ' || ia.comment_change || ' ' || ia.comment_avoid, ' ')
-		                 FROM idea_assets ia WHERE ia.idea_id = i.id), '') || ' ' ||
+		                 FROM idea_assets ia JOIN assets a ON a.id = ia.asset_id
+		                 WHERE ia.idea_id = i.id AND NOT `+blockedAsset("a")+`), '') || ' ' ||
 		       COALESCE((SELECT group_concat(c.body, ' ') FROM idea_comments c WHERE c.idea_id = i.id), '') || ' ' ||
 		       COALESCE((SELECT group_concat(r.content, ' ') FROM ai_results r WHERE r.idea_id = i.id AND r.kind = 'transcript'), '')
 		FROM ideas i WHERE i.id = ?`, id).Scan(&text)
@@ -336,18 +353,11 @@ func (s *Store) ReindexIdea(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM idea_search WHERE idea_id = ?`, id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO idea_search (idea_id, text) VALUES (?, ?)`, id, text); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.ExecContext(ctx, `INSERT INTO idea_search (idea_id, text) VALUES (?, ?)`, id, text)
+	return err
 }
 
 func (s *Store) ideaTags(ctx context.Context, ideaID string) ([]string, error) {
