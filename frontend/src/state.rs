@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{AppHandle, ImageCache, TextEdit, Tx};
+use rune::{AppHandle, ImageCache, Key, KeyEvent, TextEdit, Tx};
 
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
@@ -46,8 +46,10 @@ fn grant_error(err: &ApiError) -> String {
 pub struct BlockDraft {
     pub kind: String,
     pub asset_id: String,
+    pub asset_ids: Vec<String>,
     pub idea_id: String,
     pub text: TextEdit,
+    pub display: String,
     pub pinned: bool,
 }
 
@@ -56,9 +58,27 @@ impl BlockDraft {
         Self {
             kind: block.kind.clone(),
             asset_id: block.asset_id.clone(),
+            asset_ids: block.asset_ids.clone(),
             idea_id: block.idea_id.clone(),
             text: TextEdit::new(block.text.clone()),
+            display: block.display.clone(),
             pinned: block.pinned,
+        }
+    }
+
+    /// Whether the block shows pictures.
+    pub fn is_image(&self) -> bool {
+        matches!(self.kind.as_str(), "image" | "gallery")
+    }
+
+    /// The German name of the block kind.
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "text" => "Textblock",
+            "link" => "Linkblock",
+            "gallery" => "Galerieblock",
+            _ if self.display == "gallery" => "Galerieblock",
+            _ => "Bildblock",
         }
     }
 }
@@ -476,6 +496,13 @@ pub struct State {
     pub board_target: usize,
     /// Image block the next picked picture fills; `None` appends a block.
     pub board_target_block: Option<usize>,
+    /// The block a drag started on, and where it would land.
+    pub board_drag: Option<(usize, usize)>,
+    pub board_drag_target: Option<usize>,
+    /// The link block whose import panel is open.
+    pub board_link_block: Option<(usize, usize)>,
+    /// The next accepted link candidates become one gallery block.
+    pub link_as_gallery: bool,
     /// Inbox selection mode for generating a moodboard.
     pub selecting: bool,
     /// The collection is a dense list instead of the photo grid.
@@ -680,6 +707,10 @@ impl Default for State {
             board_leave_after_save: false,
             board_target: 0,
             board_target_block: None,
+            board_drag: None,
+            board_drag_target: None,
+            board_link_block: None,
+            link_as_gallery: false,
             selecting: false,
             compact_list: false,
             tile: 0,
@@ -3121,6 +3152,42 @@ impl State {
 
     // --- link import ------------------------------------------------------
 
+    /// The idea whose link candidates the import uses: the open idea on the
+    /// detail, the board's own idea (or the idea of its first block) on a board.
+    fn link_scope_idea(&self) -> Option<String> {
+        if matches!(self.route, Route::Board(_)) {
+            return self.board_scope_idea();
+        }
+        self.current_idea_id().map(str::to_owned)
+    }
+
+    fn board_scope_idea(&self) -> Option<String> {
+        if let Load::Ready(board) = &self.board
+            && !board.idea_id.is_empty()
+        {
+            return Some(board.idea_id.clone());
+        }
+        self.board_sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .find_map(|block| (!block.idea_id.is_empty()).then(|| block.idea_id.clone()))
+    }
+
+    /// Opens the link import of one link block. The block's URL is the link.
+    pub fn start_board_link_import(&mut self, section: usize, block: usize) {
+        self.board_link_block = Some((section, block));
+        self.link_as_gallery = false;
+        if let Some(text) = self
+            .board_sections
+            .get(section)
+            .and_then(|section| section.blocks.get(block))
+            .map(|block| block.text.text.trim().to_owned())
+        {
+            self.link_url.replace_text(text);
+        }
+        self.start_link_import();
+    }
+
     /// Drops the link import card of the previous idea.
     fn reset_link_import(&mut self) {
         self.link_phase = LinkPhase::Idle;
@@ -3178,7 +3245,14 @@ impl State {
         if matches!(self.link_phase, LinkPhase::Importing | LinkPhase::Saving) {
             return;
         }
-        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+        let Some(idea_id) = self.link_scope_idea() else {
+            if matches!(self.route, Route::Board(_)) {
+                self.link_phase = LinkPhase::Error;
+                self.link_error = Some(
+                    "Dieses Moodboard ist mit keiner Idee verknüpft. Füge zuerst eine Idee als Block hinzu."
+                        .to_owned(),
+                );
+            }
             return;
         };
         let url = self.link_url.text.trim().to_owned();
@@ -3285,7 +3359,7 @@ impl State {
 
     /// Polls the stored link without restarting the fetch.
     pub fn poll_link_import(&mut self) {
-        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+        let Some(idea_id) = self.link_scope_idea() else {
             return;
         };
         self.link_seq = Self::next(&mut self.link_seq);
@@ -3299,6 +3373,7 @@ impl State {
         }
         match result {
             Ok(status) => {
+                self.link_notice = None;
                 self.link_sources = status.sources;
                 let previous = std::mem::take(&mut self.link_selected);
                 self.link_candidates = status.candidates;
@@ -3325,6 +3400,17 @@ impl State {
                     self.link_phase = LinkPhase::Importing;
                 } else if !self.link_sources.is_empty() {
                     self.link_phase = LinkPhase::Ready;
+                }
+                // A page without pictures must say so: no empty block is
+                // created, the owner just learns the link had nothing.
+                if matches!(self.route, Route::Board(_))
+                    && self.link_candidates.is_empty()
+                    && self.link_sources.iter().any(Source::is_ready)
+                {
+                    self.link_notice = Some(
+                        "Keine Bilder auf der Seite gefunden. Es wurde kein Block angelegt."
+                            .to_owned(),
+                    );
                 }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -3378,7 +3464,7 @@ impl State {
         if self.link_phase != LinkPhase::Ready || self.link_selected.is_empty() {
             return;
         }
-        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+        let Some(idea_id) = self.link_scope_idea() else {
             return;
         };
         self.link_seq = Self::next(&mut self.link_seq);
@@ -3391,6 +3477,29 @@ impl State {
     pub fn apply_link_imported(&mut self, seq: u64, result: Result<Vec<Asset>, ApiError>) -> bool {
         if seq != self.link_seq {
             return false;
+        }
+        if matches!(self.route, Route::Board(_)) {
+            match result {
+                Ok(assets) => {
+                    self.add_link_assets_to_board(&assets);
+                    self.link_candidates.clear();
+                    self.link_selected.clear();
+                    self.link_phase = LinkPhase::Idle;
+                    self.link_error = None;
+                    self.link_notice = Some(if assets.is_empty() {
+                        "Keine Bilder übernommen.".to_owned()
+                    } else {
+                        "Bilder als Blöcke übernommen.".to_owned()
+                    });
+                }
+                Err(ApiError::Unauthorized) => self.logged_out(),
+                Err(err) => {
+                    self.link_as_gallery = false;
+                    self.link_phase = LinkPhase::Ready;
+                    self.link_error = Some(err.message());
+                }
+            }
+            return true;
         }
         match result {
             Ok(assets) => {
@@ -3422,12 +3531,60 @@ impl State {
         true
     }
 
+    /// Hands accepted link candidates to the board: one block per picture, or
+    /// one gallery block when the owner chose the gallery.
+    fn add_link_assets_to_board(&mut self, assets: &[Asset]) {
+        if assets.is_empty() {
+            return;
+        }
+        let Some((section, block)) = self.board_link_block else {
+            return;
+        };
+        let Some(target) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        if block >= target.blocks.len() {
+            return;
+        }
+        let gallery = self.link_as_gallery && (2..=4).contains(&assets.len());
+        self.link_as_gallery = false;
+        if gallery {
+            let ids: Vec<String> = assets.iter().map(|asset| asset.id.clone()).collect();
+            target.blocks.insert(
+                block + 1,
+                BlockDraft {
+                    kind: "gallery".to_owned(),
+                    asset_id: ids[0].clone(),
+                    asset_ids: ids,
+                    idea_id: assets[0].idea_id.clone(),
+                    display: "gallery".to_owned(),
+                    ..BlockDraft::default()
+                },
+            );
+        } else {
+            for (offset, asset) in assets.iter().enumerate() {
+                target.blocks.insert(
+                    block + 1 + offset,
+                    BlockDraft {
+                        kind: "image".to_owned(),
+                        asset_id: asset.id.clone(),
+                        idea_id: asset.idea_id.clone(),
+                        ..BlockDraft::default()
+                    },
+                );
+            }
+        }
+        self.board_target_block = None;
+        self.board_saved = false;
+    }
+
     /// Drops the pending candidates; the source link stays.
     pub fn dismiss_link_candidates(&mut self) {
         if !matches!(self.link_phase, LinkPhase::Ready) {
             return;
         }
-        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+        self.link_as_gallery = false;
+        let Some(idea_id) = self.link_scope_idea() else {
             return;
         };
         self.link_seq = Self::next(&mut self.link_seq);
@@ -3876,6 +4033,8 @@ impl State {
         self.reset_invitation_answers();
         self.feedback_seq = Self::next(&mut self.feedback_seq);
         self.feedback = Load::Idle;
+        self.reset_link_import();
+        self.link_as_gallery = false;
         self.load_publications();
         // The idea picker of the board editor needs the inbox list.
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
@@ -3917,6 +4076,8 @@ impl State {
         self.board = Load::Idle;
         self.board_seq = Self::next(&mut self.board_seq);
         self.reset_board_drafts();
+        self.reset_link_import();
+        self.link_as_gallery = false;
         if matches!(self.boards, Load::Idle) {
             self.load_boards();
         }
@@ -3981,6 +4142,9 @@ impl State {
             self.board_target = 0;
         }
         self.board_target_block = None;
+        self.board_drag = None;
+        self.board_drag_target = None;
+        self.board_link_block = None;
     }
 
     /// Whether the draft differs from the loaded board.
@@ -4009,8 +4173,10 @@ impl State {
                         .any(|(block, draft)| {
                             block.kind != draft.kind
                                 || block.asset_id != draft.asset_id
+                                || block.asset_ids != draft.asset_ids
                                 || block.idea_id != draft.idea_id
                                 || block.text != draft.text.text
+                                || block.display != draft.display
                                 || block.pinned != draft.pinned
                         })
             })
@@ -4034,8 +4200,10 @@ impl State {
                         .map(|block| Block {
                             kind: block.kind.clone(),
                             asset_id: block.asset_id.clone(),
+                            asset_ids: block.asset_ids.clone(),
                             idea_id: block.idea_id.clone(),
                             text: block.text.text.clone(),
+                            display: block.display.clone(),
                             pinned: block.pinned,
                         })
                         .collect(),
@@ -4182,6 +4350,138 @@ impl State {
         self.board_saved = false;
     }
 
+    /// Moves one block to an absolute place in its section; the drag & drop
+    /// and the keyboard alternative both land here.
+    pub fn move_block_to(&mut self, section: usize, from: usize, to: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        if from >= section.blocks.len() {
+            return;
+        }
+        let to = to.min(section.blocks.len() - 1);
+        if from == to {
+            return;
+        }
+        let block = section.blocks.remove(from);
+        section.blocks.insert(to, block);
+        self.board_target_block = None;
+        self.board_saved = false;
+    }
+
+    /// Inserts a text block at `index`, so it can sit between two images.
+    pub fn insert_text_block_at(&mut self, section: usize, index: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        let index = index.min(section.blocks.len());
+        section.blocks.insert(
+            index,
+            BlockDraft {
+                kind: "text".to_owned(),
+                ..BlockDraft::default()
+            },
+        );
+        self.board_saved = false;
+    }
+
+    /// Sets how one block is shown: `single`, `gallery`, `text` or empty.
+    pub fn set_block_display(&mut self, section: usize, block: usize, display: &str) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        let Some(block) = section.blocks.get_mut(block) else {
+            return;
+        };
+        block.display = match display {
+            "single" | "gallery" | "text" => display.to_owned(),
+            _ => String::new(),
+        };
+        self.board_saved = false;
+    }
+
+    /// Switches one picture block through single image, gallery and text.
+    pub fn cycle_block_display(&mut self, section: usize, block: usize) {
+        let Some(draft) = self
+            .board_sections
+            .get(section)
+            .and_then(|section| section.blocks.get(block))
+        else {
+            return;
+        };
+        let next = match draft.display.as_str() {
+            "" | "single" => "gallery",
+            "gallery" => "text",
+            _ => "",
+        };
+        self.set_block_display(section, block, next);
+    }
+
+    /// Alt+Up/Down moves the focused block instead of dragging it.
+    pub fn handle_block_key(&mut self, section: usize, block: usize, key: &KeyEvent) -> bool {
+        if !key.mods.alt {
+            return false;
+        }
+        match &key.key {
+            Key::Up => {
+                self.move_block(section, block, -1);
+                true
+            }
+            Key::Down => {
+                self.move_block(section, block, 1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Starts grabbing one block.
+    pub fn begin_block_drag(&mut self, section: usize, block: usize) {
+        if block
+            < self
+                .board_sections
+                .get(section)
+                .map(|section| section.blocks.len())
+                .unwrap_or(0)
+        {
+            self.board_drag = Some((section, block));
+            self.board_drag_target = Some(block);
+        }
+    }
+
+    /// Follows the pointer: `dy` places over a block of `height`.
+    pub fn move_block_drag(&mut self, dy: f32, height: f32) {
+        let Some((section, from)) = self.board_drag else {
+            return;
+        };
+        let Some(count) = self.board_sections.get(section).map(|s| s.blocks.len()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let step = if height > 0.0 {
+            (dy / height).round() as isize
+        } else {
+            0
+        };
+        let target = (from as isize + step).clamp(0, count as isize - 1) as usize;
+        self.board_drag_target = Some(target);
+    }
+
+    /// Drops the grabbed block where the drag pointed; a cancelled gesture
+    /// leaves the order alone.
+    pub fn end_block_drag(&mut self, cancelled: bool) {
+        let Some((section, from)) = self.board_drag.take() else {
+            self.board_drag_target = None;
+            return;
+        };
+        let target = self.board_drag_target.take().unwrap_or(from);
+        if !cancelled {
+            self.move_block_to(section, from, target);
+        }
+    }
+
     pub fn remove_block(&mut self, section: usize, block: usize) {
         let Some(section) = self.board_sections.get_mut(section) else {
             return;
@@ -4199,6 +4499,31 @@ impl State {
         };
         section.blocks.push(BlockDraft {
             kind: "text".to_owned(),
+            ..BlockDraft::default()
+        });
+        self.board_saved = false;
+    }
+
+    /// Adds an empty link block: its URL is the source of the later import.
+    pub fn add_link_block(&mut self, section: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        section.blocks.push(BlockDraft {
+            kind: "link".to_owned(),
+            ..BlockDraft::default()
+        });
+        self.board_saved = false;
+    }
+
+    /// Adds an empty gallery block; the material picker fills it.
+    pub fn add_gallery_block(&mut self, section: usize) {
+        let Some(section) = self.board_sections.get_mut(section) else {
+            return;
+        };
+        section.blocks.push(BlockDraft {
+            kind: "gallery".to_owned(),
+            display: "gallery".to_owned(),
             ..BlockDraft::default()
         });
         self.board_saved = false;
@@ -4263,13 +4588,23 @@ impl State {
         let Some(section) = self.board_sections.get_mut(self.board_target) else {
             return;
         };
-        // The block the user clicked wins over any other empty frame.
+        // The block the user clicked wins over any other empty frame. A
+        // gallery collects up to four pictures instead of replacing one.
         if let Some(block) = self
             .board_target_block
             .and_then(|index| section.blocks.get_mut(index))
-            && block.kind == "image"
+            && block.is_image()
         {
-            block.asset_id = asset;
+            if block.kind == "gallery" {
+                if block.asset_ids.len() < 4 && !block.asset_ids.contains(&asset) {
+                    if block.asset_id.is_empty() {
+                        block.asset_id = asset.clone();
+                    }
+                    block.asset_ids.push(asset);
+                }
+            } else {
+                block.asset_id = asset;
+            }
             block.idea_id = idea.id;
             if block.text.text.trim().is_empty() {
                 block.text = TextEdit::new(idea.title);
@@ -4283,7 +4618,7 @@ impl State {
             asset_id: asset,
             idea_id: idea.id,
             text: TextEdit::new(idea.title),
-            pinned: false,
+            ..BlockDraft::default()
         });
         self.board_saved = false;
     }

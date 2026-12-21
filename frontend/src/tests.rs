@@ -2295,6 +2295,163 @@ fn the_picker_offers_to_clear_an_active_filter() {
 }
 
 #[test]
+fn board_blocks_reorder_insert_text_and_switch_display() {
+    let mut state = board_state();
+    // The section starts as [text "Hallo", image "Bild"].
+    state.move_block_to(0, 0, 1);
+    assert_eq!(state.board_sections[0].blocks[0].kind, "image");
+    assert_eq!(state.board_sections[0].blocks[1].kind, "text");
+
+    // A text inserted at index 1 sits between the image and the old text.
+    state.insert_text_block_at(0, 1);
+    let blocks = &state.board_sections[0].blocks;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].kind, "text");
+
+    // The display switch cycles single image, gallery and text.
+    state.set_block_display(0, 0, "single");
+    assert_eq!(state.board_sections[0].blocks[0].display, "single");
+    state.cycle_block_display(0, 0);
+    assert_eq!(state.board_sections[0].blocks[0].display, "gallery");
+    state.cycle_block_display(0, 0);
+    assert_eq!(state.board_sections[0].blocks[0].display, "text");
+    state.cycle_block_display(0, 0);
+    assert_eq!(state.board_sections[0].blocks[0].display, "");
+
+    // The order and the display reach the PUT body as they stand.
+    let content = state.board_content();
+    let kinds: Vec<&str> = content.sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["image", "text", "text"]);
+}
+
+#[test]
+fn board_block_keyboard_and_drag_move_the_same_order() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut state = board_state();
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    let before = state.board_sections[0].blocks[0].text.text.clone();
+    assert!(state.handle_block_key(
+        0,
+        0,
+        &KeyEvent {
+            key: Key::Down,
+            mods: alt
+        }
+    ));
+    assert_eq!(state.board_sections[0].blocks[1].text.text, before);
+    assert!(state.handle_block_key(
+        0,
+        1,
+        &KeyEvent {
+            key: Key::Up,
+            mods: alt
+        }
+    ));
+    assert_eq!(state.board_sections[0].blocks[0].text.text, before);
+
+    // Drag: grab the first block, move two rows down, drop.
+    state.begin_block_drag(0, 0);
+    state.move_block_drag(80.0, 40.0);
+    assert_eq!(state.board_drag_target, Some(1));
+    state.end_block_drag(false);
+    assert_eq!(state.board_sections[0].blocks[1].text.text, before);
+    assert_eq!(state.board_drag, None);
+    assert_eq!(state.board_drag_target, None);
+
+    // A cancelled gesture puts nothing back and keeps the order.
+    let order: Vec<String> = state.board_sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.text.clone())
+        .collect();
+    state.begin_block_drag(0, 0);
+    state.move_block_drag(80.0, 40.0);
+    state.end_block_drag(true);
+    let after: Vec<String> = state.board_sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.text.clone())
+        .collect();
+    assert_eq!(after, order);
+}
+
+#[test]
+fn link_candidates_become_board_blocks() {
+    let mut state = board_state();
+    // A board without its own idea borrows the idea of its first block.
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(1);
+    let link = state.board_sections[1].blocks.len() - 1;
+    state.board_sections[1].blocks[link].text =
+        TextEdit::new("https://example.test/seite".to_owned());
+    state.start_board_link_import(1, link);
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+
+    let seq = state.link_seq;
+    assert!(state.apply_link_status(
+        seq,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/1.jpg"),
+                candidate("lcan_2", "https://example.test/2.jpg"),
+            ],
+        }),
+    ));
+    assert_eq!(state.link_selected.len(), 1);
+    state.select_all_link_candidates(true);
+    state.link_as_gallery = true;
+    state.import_link_candidates();
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Ok(vec![asset("asset_2"), asset("asset_3")])));
+
+    // One gallery block follows the link block, in candidate order.
+    let blocks = &state.board_sections[1].blocks;
+    assert_eq!(blocks[link + 1].kind, "gallery");
+    assert_eq!(
+        blocks[link + 1].asset_ids,
+        vec!["asset_2".to_owned(), "asset_3".to_owned()]
+    );
+    assert_eq!(blocks[link + 1].display, "gallery");
+    assert!(state.link_candidates.is_empty());
+}
+
+#[test]
+fn a_link_without_images_creates_no_block() {
+    let mut state = board_state();
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(1);
+    let link = state.board_sections[1].blocks.len() - 1;
+    state.start_board_link_import(1, link);
+    let before = state.board_sections[1].blocks.len();
+    let seq = state.link_seq;
+    assert!(state.apply_link_status(
+        seq,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: Vec::new(),
+        }),
+    ));
+    assert_eq!(state.board_sections[1].blocks.len(), before);
+    assert!(
+        state
+            .link_notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Keine Bilder")
+    );
+}
+
+#[test]
 fn a_single_section_has_no_sort_or_remove_actions() {
     let mut state = board_state();
     state.board_sections.truncate(1);

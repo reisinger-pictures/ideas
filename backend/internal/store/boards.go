@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -27,13 +28,42 @@ type Section struct {
 }
 
 type Block struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	AssetID  string `json:"asset_id,omitempty"`
-	IdeaID   string `json:"idea_id,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Position int    `json:"position"`
-	Pinned   bool   `json:"pinned"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	AssetID string `json:"asset_id,omitempty"`
+	// AssetIDs holds the pictures of a gallery block, in display order.
+	AssetIDs []string `json:"asset_ids,omitempty"`
+	IdeaID   string   `json:"idea_id,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	Position int      `json:"position"`
+	Pinned   bool     `json:"pinned"`
+	// Display is how the block is shown: "" (auto), "single", "gallery" or "text".
+	Display string `json:"display,omitempty"`
+}
+
+// encodeAssetIDs stores a gallery's asset ids as one JSON column value.
+func encodeAssetIDs(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// decodeAssetIDs reads the gallery column; an unreadable value means no
+// pictures, never a stored row that fails the whole board load.
+func decodeAssetIDs(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	return ids
 }
 
 type Publication struct {
@@ -108,7 +138,7 @@ func (s *Store) Board(ctx context.Context, ownerID, id string) (Board, error) {
 
 func (s *Store) blocks(ctx context.Context, sectionID string) ([]Block, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, kind, COALESCE(asset_id, ''), COALESCE(idea_id, ''), text, position, pinned
+		SELECT id, kind, COALESCE(asset_id, ''), COALESCE(idea_id, ''), text, position, pinned, display, asset_ids
 		FROM blocks WHERE section_id = ? ORDER BY position`, sectionID)
 	if err != nil {
 		return nil, err
@@ -117,9 +147,11 @@ func (s *Store) blocks(ctx context.Context, sectionID string) ([]Block, error) {
 	out := []Block{}
 	for rows.Next() {
 		var b Block
-		if err := rows.Scan(&b.ID, &b.Kind, &b.AssetID, &b.IdeaID, &b.Text, &b.Position, &b.Pinned); err != nil {
+		var assetIDs string
+		if err := rows.Scan(&b.ID, &b.Kind, &b.AssetID, &b.IdeaID, &b.Text, &b.Position, &b.Pinned, &b.Display, &assetIDs); err != nil {
 			return nil, err
 		}
+		b.AssetIDs = decodeAssetIDs(assetIDs)
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -186,12 +218,20 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 			return err
 		}
 		for bi, b := range sec.Blocks {
-			var assetID any
+			// Every referenced asset must be the owner's: a foreign id is a
+			// not-found board write, exactly like a foreign board id.
+			assetIDs := append([]string{}, b.AssetIDs...)
 			if b.AssetID != "" {
+				assetIDs = append(assetIDs, b.AssetID)
+			}
+			for _, assetID := range assetIDs {
 				var owner string
-				if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM assets WHERE id = ?`, b.AssetID).Scan(&owner); err != nil || owner != ownerID {
+				if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM assets WHERE id = ?`, assetID).Scan(&owner); err != nil || owner != ownerID {
 					return ErrNotFound
 				}
+			}
+			var assetID any
+			if b.AssetID != "" {
 				assetID = b.AssetID
 			}
 			var ideaID any
@@ -203,9 +243,9 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 				ideaID = b.IdeaID
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO blocks (id, section_id, position, kind, asset_id, idea_id, text, pinned)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				NewID("blk_"), sectionID, bi, b.Kind, assetID, ideaID, b.Text, b.Pinned); err != nil {
+				INSERT INTO blocks (id, section_id, position, kind, asset_id, idea_id, text, pinned, display, asset_ids)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				NewID("blk_"), sectionID, bi, b.Kind, assetID, ideaID, b.Text, b.Pinned, b.Display, encodeAssetIDs(b.AssetIDs)); err != nil {
 				return err
 			}
 		}
