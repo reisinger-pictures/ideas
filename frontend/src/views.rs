@@ -246,28 +246,58 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(user) = state.user() {
+        // A round avatar instead of the full address: the account details open
+        // on demand, so the top bar stays light on a phone.
+        let initial = user
+            .account()
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
         bar = bar.child(
-            text(short_account(user.account()))
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                // The visual line is shortened; assistive tech still gets the
-                // full address.
-                .label(user.account().to_owned())
-                .shrink(),
-        );
-        bar = bar.child(
-            el().key("logout")
+            el().key("account-menu")
                 .role("button")
-                .label("Abmelden")
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
+                .label(format!("Konto {}", user.account()))
+                .focusable(true)
+                .w(30.0)
+                .h(30.0)
+                .radius(15.0)
+                .center()
                 .fill(t.control_track)
-                .on_press(|_s: &mut State, tx: &mut Tx| {
-                    let _ = tx.open_url_same_tab("/auth/logout");
-                })
-                .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
+                .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
+                .child(text(initial).font(type_::LABEL).color(t.text)),
         );
+        if state.account_menu_open {
+            bar = bar.child(
+                row()
+                    .key("account-panel")
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(short_account(user.account()))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            // The visual line is shortened; assistive tech still
+                            // gets the full address.
+                            .label(user.account().to_owned())
+                            .shrink(),
+                    )
+                    .child(
+                        el().key("logout")
+                            .role("button")
+                            .label("Abmelden")
+                            .px(10.0)
+                            .py(8.0)
+                            .radius(8.0)
+                            .fill(t.control_track)
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab("/auth/logout");
+                            })
+                            .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
+                    ),
+            );
+        }
     }
     bar
 }

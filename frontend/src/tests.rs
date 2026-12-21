@@ -380,6 +380,16 @@ fn tile_size_choice_is_kept_in_the_state() {
 }
 
 #[test]
+fn account_menu_opens_and_offers_logout() {
+    let mut rt = runtime(signed_in());
+    rt.frame(0.0);
+    assert!(rt.find("logout").is_none());
+    press(&mut rt, "account-menu");
+    assert!(rt.state.account_menu_open);
+    assert!(rt.find("logout").is_some());
+}
+
+#[test]
 fn shared_inbox_shows_granted_ideas_without_owner_controls() {
     let mut state = ready_state();
     state.inbox = Load::Ready(vec![idea("idea_1", "Eigene")]);
