@@ -433,6 +433,8 @@ pub struct State {
     pub board_target_block: Option<usize>,
     /// Inbox selection mode for generating a moodboard.
     pub selecting: bool,
+    /// The collection is a dense list instead of the photo grid.
+    pub compact_list: bool,
     pub selected_ideas: HashSet<String>,
     /// Selected ideas as last seen, including ones the filter hides.
     pub selected_snapshots: Vec<Idea>,
@@ -581,6 +583,7 @@ impl Default for State {
             board_target: 0,
             board_target_block: None,
             selecting: false,
+            compact_list: false,
             selected_ideas: HashSet::new(),
             selected_snapshots: Vec::new(),
             moodboard_title: TextEdit::new(""),

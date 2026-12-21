@@ -1045,6 +1045,17 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         chip("filter-toggle", "Filter", expanded, t, dark)
             .on_press(|s: &mut State| s.filter_open = !s.filter_open),
     );
+    // Two views of the same collection: the photo grid for browsing, the dense
+    // list for scanning many ideas.
+    first = first
+        .child(
+            chip("view-grid", "Raster", !state.compact_list, t, dark)
+                .on_press(|s: &mut State| s.compact_list = false),
+        )
+        .child(
+            chip("view-list", "Liste", state.compact_list, t, dark)
+                .on_press(|s: &mut State| s.compact_list = true),
+        );
     if state.filter.is_active() {
         // Reset stays in reach even when the extra filters are collapsed.
         first = first.child(
@@ -1290,11 +1301,21 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             // A responsive card grid: three columns on a desktop, one on a
             // phone. Cards carry a minimum width and share the free space of
             // their line, so the collection breathes instead of stretching.
-            let mut grid = row().w_full().gap(16.0).flex_wrap();
-            for idea in ideas {
-                grid = grid.child(idea_card(idea, state, cx, t, dark));
-            }
-            let mut list = col().w_full().gap(16.0).py(8.0).child(grid);
+            // The dense list keeps one column and drops the covers.
+            let cards = if state.compact_list {
+                let mut stack = col().w_full().gap(8.0);
+                for idea in ideas {
+                    stack = stack.child(idea_card(idea, state, cx, t, dark));
+                }
+                stack
+            } else {
+                let mut grid = row().w_full().gap(16.0).flex_wrap();
+                for idea in ideas {
+                    grid = grid.child(idea_card(idea, state, cx, t, dark));
+                }
+                grid
+            };
+            let mut list = col().w_full().gap(16.0).py(8.0).child(cards);
             if state.inbox_has_more {
                 list = list.child(
                     action(
@@ -1426,7 +1447,8 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 focus_after(tx, "detail-title");
             }
         });
-    if !idea.cover_asset_id.is_empty()
+    if !state.compact_list
+        && !idea.cover_asset_id.is_empty()
         && let Some(cache) = state.images.as_ref()
     {
         // Only the width is set: the height follows the photo's aspect ratio.

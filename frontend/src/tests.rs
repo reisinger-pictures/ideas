@@ -353,6 +353,18 @@ fn status_filter_starts_a_new_list_request() {
 }
 
 #[test]
+fn view_toggle_switches_between_grid_and_list() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "view-list");
+    assert!(rt.state.compact_list);
+    press(&mut rt, "view-grid");
+    assert!(!rt.state.compact_list);
+}
+
+#[test]
 fn shared_inbox_shows_granted_ideas_without_owner_controls() {
     let mut state = ready_state();
     state.inbox = Load::Ready(vec![idea("idea_1", "Eigene")]);
