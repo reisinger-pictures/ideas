@@ -1077,3 +1077,52 @@ func TestOpenJobByDedupe(t *testing.T) {
 		t.Fatalf("finished job = %v, want ErrNotFound", err)
 	}
 }
+
+// An idea owns its AI results: deleting it cascades to ai_results, so no
+// orphan row survives and nothing stays reachable by the old idea ID.
+func TestDeleteIdeaRemovesAIResults(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "delete-ai-owner@example.test")
+	other := testUser(t, st, "delete-ai-other@example.test")
+	idea, err := st.CreateIdea(ctx, owner.ID, "Mit Ergebnis", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	rev, err := st.IdeaRevision(ctx, owner.ID, idea.ID)
+	if err != nil {
+		t.Fatalf("revision: %v", err)
+	}
+	if err := st.SaveAIResultOnce(ctx, owner.ID, idea.ID, rev, "summary", `{"summary":"kurz"}`); err != nil {
+		t.Fatalf("save result: %v", err)
+	}
+	countResults := func() int {
+		t.Helper()
+		var n int
+		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ai_results WHERE idea_id = ?`, idea.ID).Scan(&n); err != nil {
+			t.Fatalf("count results: %v", err)
+		}
+		return n
+	}
+	if n := countResults(); n != 1 {
+		t.Fatalf("ai_results before deletion = %d, want 1", n)
+	}
+
+	// A foreign delete is refused and leaves the result in place.
+	if err := st.DeleteIdea(ctx, other.ID, idea.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign delete = %v, want ErrNotFound", err)
+	}
+	if n := countResults(); n != 1 {
+		t.Fatalf("foreign delete removed %d results", 1-n)
+	}
+
+	if err := st.DeleteIdea(ctx, owner.ID, idea.ID); err != nil {
+		t.Fatalf("delete idea: %v", err)
+	}
+	if n := countResults(); n != 0 {
+		t.Fatalf("ai_results after idea deletion = %d, want 0", n)
+	}
+	if results, err := st.AIResults(ctx, owner.ID, idea.ID); err != nil || len(results) != 0 {
+		t.Fatalf("results after deletion = %+v err=%v", results, err)
+	}
+}

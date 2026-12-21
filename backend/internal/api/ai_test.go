@@ -283,3 +283,88 @@ func auditEntries(t *testing.T, raw string) []map[string]any {
 	}
 	return out
 }
+
+// grantRead shares the idea with reader as a read-only grant.
+func grantRead(t *testing.T, a *testApp, owner, reader *testUser, ideaID string) {
+	t.Helper()
+	resp := a.jsonRequest(owner, http.MethodPost, "/api/ideas/"+ideaID+"/grants", map[string]string{"email": reader.email})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant = %d, want 201", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// A read grant is not an AI grant: the reader may open the idea but gets the
+// owner-only 404 for AI requests, and no job is queued for the owner.
+func TestAIRequestDeniedToGrantReader(t *testing.T) {
+	a := aiApp(t)
+	owner := a.login("owner@example.test")
+	reader := a.login("reader@example.test")
+	ideaID := a.createIdea(owner, "Geteilte Idee")["id"].(string)
+	grantRead(t, a, owner, reader, ideaID)
+
+	if resp := a.jsonRequest(reader, http.MethodGet, "/api/ideas/"+ideaID, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("granted read = %d, want 200", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := requestAIFor(t, a, reader, ideaID, "variants"); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("grant reader AI request = %d, want 404", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	var queued int
+	if err := a.store.DB.QueryRow(`SELECT COUNT(*) FROM jobs WHERE owner_id = ?`, owner.id).Scan(&queued); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if queued != 0 {
+		t.Fatalf("the reader queued %d jobs for the owner", queued)
+	}
+}
+
+// Job state is owner-only as well: a grant reader gets the same 404 as for an
+// unknown job, while the owner still reads it.
+func TestJobStatusDeniedToGrantReader(t *testing.T) {
+	a := aiApp(t)
+	owner := a.login("owner@example.test")
+	reader := a.login("reader@example.test")
+	ideaID := a.createIdea(owner, "Job-Idee")["id"].(string)
+	grantRead(t, a, owner, reader, ideaID)
+	jobID := decode(t, requestAIFor(t, a, owner, ideaID, "variants"))["job"].(map[string]any)["id"].(string)
+
+	if resp := a.do(reader.client, http.MethodGet, "/api/jobs/"+jobID, nil, nil, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("grant reader job status = %d, want 404", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp := a.do(owner.client, http.MethodGet, "/api/jobs/"+jobID, nil, nil, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner job status = %d, want 200", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+}
+
+// The hourly limit also covers the retry path of an existing dedupe key: a
+// finished job must not run again for free just because its key still exists.
+func TestAIHourlyQuotaCoversTheRetryPath(t *testing.T) {
+	a := aiAppWithLimits(t, 0, 1)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Wiederholung")["id"].(string)
+	job := decode(t, requestAIFor(t, a, alice, ideaID, "variants"))["job"].(map[string]any)
+
+	claimed, err := a.store.ClaimJob(context.Background(), time.Minute)
+	if err != nil || claimed.ID != job["id"] {
+		t.Fatalf("claim job = %+v err=%v", claimed, err)
+	}
+	if err := a.store.CompleteJob(context.Background(), claimed.ID, claimed.Attempts); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+
+	// The dedupe key now points at a finished job: without the quota check the
+	// request would take the :again_ path and start a second provider call.
+	resp := requestAIFor(t, a, alice, ideaID, "variants")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("repeat after a finished job at the hourly limit = %d, want 429", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
