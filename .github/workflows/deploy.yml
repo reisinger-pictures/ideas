@@ -1,0 +1,57 @@
+# Deploy only: release.yml builds the image and pushes it to GHCR; the
+# deploy-agent on the host pulls the compose file from the host-side mirror
+# and runs `docker compose up -d --wait`. No SSH key, no long-lived secret.
+# Known limit: a push-triggered run races release.yml, so it may roll out
+# the compose change before the matching image exists; use workflow_dispatch
+# with an explicit image_tag for a deterministic rollout.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/compose.yaml', '.github/workflows/deploy.yml']
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Image tag to deploy (empty = latest)'
+        required: false
+        default: ''
+
+permissions:
+  id-token: write    # OIDC token from GitHub
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Stay silent until the deploy-agent is reachable; the API only accepts main.
+    if: vars.DEPLOY_URL != '' && github.ref == 'refs/heads/main'
+    env:
+      DEPLOY_URL: ${{ vars.DEPLOY_URL }}
+    steps:
+      - name: Request OIDC token
+        run: |
+          TOKEN=$(curl -sS -f --max-time 30 --retry 2 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=deploy-vps" | jq -er .value)
+          echo "::add-mask::$TOKEN"
+          echo "DEPLOY_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      - name: Request deploy
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          jq -n --arg stack ideas --arg tag "$IMAGE_TAG" \
+            '{stack: $stack} + (if $tag == "" then {} else {image_tag: $tag} end)' \
+            > body.json
+          # A deploy can take minutes (image pull + up --wait): generous
+          # timeout, deliberately NO --retry - an aborted request may have
+          # run server-side and a retry would deploy twice.
+          curl -fsS --max-time 600 -X POST "$DEPLOY_URL/v1/deploy" \
+            -H "Authorization: Bearer $DEPLOY_TOKEN" \
+            -H 'Content-Type: application/json' \
+            --data @body.json

@@ -1,0 +1,48 @@
+# Production compose for the deploy-agent (OIDC auto-deploy).
+#
+# This file replaces the former host-side override in /opt/stacks/ideas:
+#  - the image comes from GHCR (release.yml), tagged via DEPLOY_IMAGE_TAG
+#    so a deploy can pin a specific build (default latest),
+#  - the app is published on loopback only; Caddy terminates TLS,
+#  - the app joins the proxy stack's edge network as `ideas`,
+#  - test mode is explicitly off in production.
+#
+# The deploy-agent writes this file to /opt/stacks/ideas/compose.yaml and
+# runs `docker compose -p ideas -f compose.yaml pull && up -d --wait`.
+# The project name stays `ideas`, so the existing `ideas-data` volume is
+# reused. `.env` is optional (see .env.example).
+
+name: ideas
+
+services:
+  app:
+    image: ghcr.io/reisinger-pictures/ideas:${DEPLOY_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    ports:
+      - "127.0.0.1:${IDEAS_PORT:-8080}:8080"
+    environment:
+      IDEAS_TEST_MODE: "0"
+      IDEAS_TEST_ALLOW_PRIVATE: "0"
+    volumes:
+      - ideas-data:/data
+    networks:
+      default: {}
+      webnet:
+        aliases:
+          - ideas
+
+volumes:
+  ideas-data:
+
+networks:
+  webnet:
+    external: true
