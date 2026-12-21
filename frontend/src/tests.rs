@@ -12,8 +12,8 @@ use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, INBOX_PAGE_SIZE, Idea,
-    IdeaDetail, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published, Route,
-    Section, Session, Source, User, split_tags,
+    IdeaDetail, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication,
+    Published, Route, Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -353,6 +353,181 @@ fn status_filter_starts_a_new_list_request() {
 }
 
 #[test]
+fn view_toggle_switches_between_grid_and_list() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "view-list");
+    assert!(rt.state.compact_list);
+    press(&mut rt, "view-grid");
+    assert!(!rt.state.compact_list);
+}
+
+#[test]
+fn tile_size_choice_is_kept_in_the_state() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Erster")]);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "tile-cycle");
+    assert_eq!(rt.state.tile, 1);
+    press(&mut rt, "tile-cycle");
+    press(&mut rt, "tile-cycle");
+    assert_eq!(rt.state.tile, 3);
+    press(&mut rt, "tile-cycle");
+    assert_eq!(rt.state.tile, 0);
+}
+
+#[test]
+fn a_saved_layout_is_applied_to_the_collection() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layout_seq = 1;
+    assert!(state.apply_layout(
+        1,
+        "desktop",
+        Ok(LayoutSettings {
+            view: "list".to_owned(),
+            tile: 2,
+        })
+    ));
+    assert!(state.compact_list);
+    assert_eq!(state.tile, 2);
+
+    // An answer for the other screen class is kept but not shown.
+    assert!(!state.apply_layout(
+        1,
+        "mobile",
+        Ok(LayoutSettings {
+            view: "grid".to_owned(),
+            tile: 3,
+        })
+    ));
+    assert!(state.compact_list);
+    assert_eq!(state.tile, 2);
+    assert_eq!(state.layouts["mobile"].tile, 3);
+}
+
+#[test]
+fn switching_the_view_saves_only_real_changes() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state
+        .layouts
+        .insert("desktop".to_owned(), LayoutSettings::default());
+
+    state.set_compact_list(true);
+    assert!(state.compact_list);
+    assert_eq!(state.layouts["desktop"].view, "list");
+    let seq = state.layout_seq;
+    state.set_compact_list(true);
+    assert_eq!(state.layout_seq, seq, "no save without a change");
+
+    state.cycle_tile();
+    assert_eq!(state.tile, 1);
+    assert_eq!(state.layouts["desktop"].tile, 1);
+    assert!(state.layout_seq > seq, "a change saves");
+}
+
+#[test]
+fn a_failed_or_stale_layout_answer_keeps_the_defaults() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layout_seq = 2;
+
+    assert!(!state.apply_layout(2, "desktop", Err(ApiError::Network)));
+    assert!(!state.compact_list);
+    assert_eq!(state.tile, 0);
+
+    // An answer of an older request is dropped.
+    assert!(!state.apply_layout(
+        1,
+        "desktop",
+        Ok(LayoutSettings {
+            view: "list".to_owned(),
+            tile: 3,
+        })
+    ));
+    assert!(!state.compact_list);
+    assert_eq!(state.tile, 0);
+}
+
+#[test]
+fn the_screen_class_follows_the_window_width() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    assert!(state.apply_screen_width(390.0));
+    assert_eq!(state.layout_screen, "mobile");
+    assert!(!state.apply_screen_width(420.0), "same class: no change");
+    // The breakpoint itself counts as desktop.
+    assert!(state.apply_screen_width(700.0));
+    assert_eq!(state.layout_screen, "desktop");
+    assert!(state.apply_screen_width(699.0));
+    assert_eq!(state.layout_screen, "mobile");
+}
+
+#[test]
+fn a_cached_layout_is_applied_when_switching_back() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layouts.insert(
+        "mobile".to_owned(),
+        LayoutSettings {
+            view: "list".to_owned(),
+            tile: 3,
+        },
+    );
+    assert!(state.apply_screen_width(390.0));
+    assert_eq!(state.layout_screen, "mobile");
+    assert!(state.compact_list, "the cached mobile layout applies");
+    assert_eq!(state.tile, 3);
+}
+
+#[test]
+fn an_expired_session_while_loading_the_layout_logs_out() {
+    let mut state = ready_state();
+    state.layout_screen = "desktop".to_owned();
+    state.layout_seq = 1;
+    assert!(!state.apply_layout(1, "desktop", Err(ApiError::Unauthorized)));
+    assert_eq!(state.session, Session::LoggedOut);
+}
+
+#[test]
+fn another_account_never_sees_the_previous_layout() {
+    let mut state = ready_state();
+    state.me_seq = 1;
+    assert!(state.apply_me(1, Ok(me())));
+    state.layouts.insert(
+        "desktop".to_owned(),
+        LayoutSettings {
+            view: "list".to_owned(),
+            tile: 3,
+        },
+    );
+    state.compact_list = true;
+    state.tile = 3;
+
+    let mut other = me();
+    other.user.id = "user_2".to_owned();
+    state.me_seq = 2;
+    assert!(state.apply_me(2, Ok(other)));
+    assert!(state.layouts.is_empty());
+    assert!(!state.compact_list);
+    assert_eq!(state.tile, 0);
+}
+
+#[test]
+fn account_menu_opens_and_offers_logout() {
+    let mut rt = runtime(signed_in());
+    rt.frame(0.0);
+    assert!(rt.find("logout").is_none());
+    press(&mut rt, "account-menu");
+    assert!(rt.state.account_menu_open);
+    assert!(rt.find("logout").is_some());
+}
+
+#[test]
 fn shared_inbox_shows_granted_ideas_without_owner_controls() {
     let mut state = ready_state();
     state.inbox = Load::Ready(vec![idea("idea_1", "Eigene")]);
@@ -364,8 +539,8 @@ fn shared_inbox_shows_granted_ideas_without_owner_controls() {
 
     let mut rt = runtime(state);
     rt.frame(0.0);
-    assert!(rt.find("scope-shared").is_some());
-    assert!(rt.find("scope-own").is_some());
+    assert!(rt.find("nav-shared").is_some());
+    assert!(rt.find("nav-ideas").is_some());
     assert!(rt.find("idea-card-idea_2").is_some());
     // No capture form, favourite or selection for ideas one may only read.
     assert!(rt.find("capture-title").is_none());
@@ -760,6 +935,40 @@ fn leaving_with_an_unsaved_file_note_asks_and_discards_on_choice() {
         state.comment_draft("asset_1").expect("draft").raw.text,
         "Notiz"
     );
+}
+
+#[test]
+fn ai_tag_suggestions_can_be_taken_over() {
+    let mut state = ready_state();
+    state.route = Route::Idea("idea_1".to_owned());
+    state.detail_seq = 1;
+    let detail = IdeaDetail {
+        idea: idea("idea_1", "Titel"),
+        role: "owner".to_owned(),
+        ai_results: vec![AIResult {
+            id: "ai_1".to_owned(),
+            revision: 1,
+            kind: "tags".to_owned(),
+            content: r#"{"tags":["Nebel","Wald"]}"#.to_owned(),
+            created_at: String::new(),
+        }],
+        ..IdeaDetail::default()
+    };
+    assert!(state.apply_idea(1, Ok(detail)));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("tags-adjust").is_some());
+    press(&mut rt, "tags-adjust");
+    assert!(rt.state.detail_tags.text.contains("Nebel"));
+    assert!(rt.state.detail_tags.text.contains("Wald"));
+}
+
+#[test]
+fn takeaways_show_the_asset_comments() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert!(rt.find("takeaways").is_some());
+    assert!(rt.find("takeaway-asset_1").is_some());
 }
 
 #[test]

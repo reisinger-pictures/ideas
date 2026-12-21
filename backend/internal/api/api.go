@@ -102,6 +102,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/assets/{id}", s.require(s.deleteAsset))
 	mux.HandleFunc("GET /api/tags", s.require(s.listTags))
 
+	mux.HandleFunc("GET /api/layout", s.require(s.getLayout))
+	mux.HandleFunc("PUT /api/layout", s.require(s.putLayout))
+
 	mux.HandleFunc("POST /api/boards", s.require(s.createBoard))
 	mux.HandleFunc("GET /api/boards", s.require(s.listBoards))
 	mux.HandleFunc("GET /api/boards/{id}", s.require(s.getBoard))

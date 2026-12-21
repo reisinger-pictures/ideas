@@ -96,7 +96,7 @@ test.describe.serial('Moodboard-Editor', () => {
       // Wait until the inbox is loaded: switching routes during the initial
       // load can leave the boards list empty on a busy server.
       await expect(ideaCard(page, firstTitle)).toBeVisible();
-      await page.getByRole('button', { name: 'Moodboards öffnen', exact: true }).click();
+      await page.getByRole('button', { name: 'Moodboards', exact: true }).click();
       await page.getByRole('button', { name: renamed, exact: true }).click();
       await expect(mirror(page)).toContainText('Moodboard bearbeiten');
       await expect(boardTitle()).toHaveValue(renamed);

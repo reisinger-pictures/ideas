@@ -363,6 +363,10 @@ func TestUploadSameAssetIsIdempotent(t *testing.T) {
 	if assets := detail["assets"].([]any); len(assets) != 1 {
 		t.Fatalf("idea lists %d assets after a repeated upload", len(assets))
 	}
+	// The detail page opens with the photo, so the first image is its cover.
+	if cover := detail["idea"].(map[string]any)["cover_asset_id"]; cover != firstID {
+		t.Fatalf("detail cover = %v, want %s", cover, firstID)
+	}
 }
 
 func TestPrivateDataDirNotServedAndPreviewRequiresSession(t *testing.T) {

@@ -132,12 +132,11 @@ test.describe.serial('Lesezugriff über eine Freigabe', () => {
         // The shared list reloads on the next visit and no longer shows it.
         // The chip row moves when the view switches, so wait for each view to
         // settle before the next click: a click on stale coordinates misses.
-        await readerPage.getByRole('button', { name: '‹ Meine Ideen', exact: true }).click();
+        await readerPage.getByRole('button', { name: 'Meine Ideen', exact: true }).click();
         await expect(
           readerPage.getByText('Was möchtest du einmal fotografieren?').first(),
         ).toBeVisible({ timeout: 20_000 });
         await readerPage.getByRole('button', { name: 'Mit mir geteilt', exact: true }).click();
-        await expect(readerPage.getByText('Nur lesbar.').first()).toBeVisible({ timeout: 20_000 });
         await expect(readerPage.getByText('Noch nichts mit dir geteilt.').first()).toBeVisible({
           timeout: 20_000,
         });

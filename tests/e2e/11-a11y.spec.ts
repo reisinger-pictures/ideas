@@ -56,6 +56,8 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     await page.setViewportSize(PHONE);
     await gotoApp(page);
 
+    // Logout lives behind the account avatar now: open it first.
+    await page.getByRole('button', { name: /^Konto / }).click();
     const logout = page.getByRole('button', { name: 'Abmelden', exact: true });
     await expect(logout, 'logout is reachable on a phone').toBeVisible();
     for (const viewport of [PHONE, LANDSCAPE]) {
@@ -127,7 +129,7 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     });
 
     await test.step('Board: per Tastatur öffnen und schließen', async () => {
-      const boards = page.getByRole('button', { name: 'Moodboards öffnen', exact: true });
+      const boards = page.getByRole('button', { name: 'Moodboards', exact: true });
       await boards.focus();
       await page.keyboard.press('Enter');
       const board = page.getByRole('button', { name: boardTitle, exact: true });
@@ -154,7 +156,7 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     const title = `Übermütige Größe ${randomUUID().slice(0, 8)}`;
     const capture = await waitForTextbox(page, 'Neue Idee');
     await capture.fill(title);
-    await page.getByRole('button', { name: 'Speichern', exact: true }).click();
+    await page.getByRole('button', { name: 'Festhalten', exact: true }).click();
     await expect(ideaCard(page, title)).toBeVisible();
     // The confirmation is a live region, so a reader hears it without
     // moving focus to it.
@@ -181,7 +183,8 @@ test.describe.serial('Zugänglichkeit und mobile Bedienung', () => {
     await gotoApp(page);
 
     // WCAG 2.5.8: at least 24 by 24 CSS pixels.
-    for (const name of ['Moodboards öffnen', 'Abmelden']) {
+    await page.getByRole('button', { name: /^Konto / }).click();
+    for (const name of ['Moodboards', 'Abmelden']) {
       const box = await page.getByRole('button', { name, exact: true }).boundingBox();
       expect(box, `${name} has a box`).not.toBeNull();
       expect(box!.height, `${name} is at least 24 px high`).toBeGreaterThanOrEqual(24);

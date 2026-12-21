@@ -208,8 +208,8 @@ mod web {
     use crate::bridge;
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
-        INBOX_PAGE_SIZE, Idea, IdeaDetail, Job, LinkStatus, Me, MoodboardPlan, PendingShare,
-        Published, TRANSCRIPT_KIND, entry, object, to_json,
+        INBOX_PAGE_SIZE, Idea, IdeaDetail, Job, LayoutSettings, LinkStatus, Me, MoodboardPlan,
+        PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -345,6 +345,24 @@ mod web {
                     .map(Job::from_json)
                     .transpose()?
                     .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct LayoutEnvelope {
+        layout: LayoutSettings,
+    }
+
+    impl FromJson for LayoutEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            // A 200 without the layout is not a default layout: treating it as
+            // one would cache the wrong answer until the session changes.
+            let layout = value
+                .get("layout")
+                .ok_or_else(|| "missing layout".to_owned())?;
+            Ok(Self {
+                layout: LayoutSettings::from_json(layout)?,
             })
         }
     }
@@ -496,6 +514,37 @@ mod web {
                 Err(err) => Err(err),
             };
             handle.update_if(move |s, _| s.apply_me(seq, result));
+        });
+    }
+
+    /// Loads the saved layout of one screen class.
+    pub fn load_layout(state: &mut State, screen: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/layout?screen={screen}");
+        let screen = screen.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<LayoutSettings, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<LayoutEnvelope>(&raw).map(|answer| answer.layout),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_layout(seq, &screen, result));
+        });
+    }
+
+    /// Saves one screen's layout. No answer handling: the choice is already
+    /// applied locally and a failed save must not disturb the app.
+    pub fn save_layout(state: &mut State, screen: &str, settings: LayoutSettings) {
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Ok(body) = to_json(&settings.request_value(screen)) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = send("PUT", "/api/layout", Some(&csrf), Some(body), None).await;
         });
     }
 
@@ -1372,18 +1421,21 @@ mod web {
 pub use web::{
     accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
-    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
+    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_layout, load_me,
     load_more_ideas, load_publications, poll_link_status_now, publish_board, request_ai,
-    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
-    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
+    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
+    upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{CaptureSubmission, State};
-    use crate::models::{AssetComment, BoardContent, MoodboardPlan, PendingShare};
+    use crate::models::{AssetComment, BoardContent, LayoutSettings, MoodboardPlan, PendingShare};
 
     pub fn load_me(_: &mut State, _: u64) {}
+    pub fn load_layout(_: &mut State, _: &str, _: u64) {}
+    pub fn save_layout(_: &mut State, _: &str, _: LayoutSettings) {}
     pub fn load_ideas(_: &mut State, _: u64) {}
     pub fn load_more_ideas(_: &mut State, _: u64, _: usize) {}
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
@@ -1421,10 +1473,11 @@ mod native {
 pub use native::{
     accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_board,
     delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset, forget_share,
-    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_me,
+    import_link_candidates, load_board, load_boards, load_idea, load_ideas, load_layout, load_me,
     load_more_ideas, load_publications, poll_link_status_now, publish_board, request_ai,
-    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea, save_tags,
-    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
+    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
+    upload_link_screenshot,
 };
 
 #[cfg(test)]

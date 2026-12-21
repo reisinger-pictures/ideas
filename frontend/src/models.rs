@@ -1150,6 +1150,69 @@ impl IdeaFilter {
     }
 }
 
+/// Width in view points below which the window counts as a phone layout.
+pub const MOBILE_WIDTH: f32 = 700.0;
+
+/// The screen classes the backend stores layouts for.
+pub const SCREEN_DESKTOP: &str = "desktop";
+pub const SCREEN_MOBILE: &str = "mobile";
+
+/// The screen class of a window width: phones below the breakpoint.
+pub fn screen_class(width: f32) -> String {
+    if width < MOBILE_WIDTH {
+        SCREEN_MOBILE.to_owned()
+    } else {
+        SCREEN_DESKTOP.to_owned()
+    }
+}
+
+/// The saved collection layout of one screen class: the photo grid or the
+/// dense list and the tile size (0 auto, 1 small, 2 medium, 3 large).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutSettings {
+    pub view: String,
+    pub tile: u8,
+}
+
+impl Default for LayoutSettings {
+    fn default() -> Self {
+        Self {
+            view: "grid".to_owned(),
+            tile: 0,
+        }
+    }
+}
+
+impl LayoutSettings {
+    /// The dense list is shown instead of the photo grid.
+    pub fn compact_list(&self) -> bool {
+        self.view == "list"
+    }
+
+    /// The JSON body of `PUT /api/layout` together with its screen class.
+    pub fn request_value(&self, screen: &str) -> Value {
+        object([
+            entry("screen", Value::String(screen.to_owned())),
+            entry("view", Value::String(self.view.clone())),
+            entry("tile", Value::Int(i64::from(self.tile.min(3)))),
+        ])
+    }
+}
+
+impl FromJson for LayoutSettings {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        // The backend validates on write; clamping keeps a hand-edited or
+        // older row from breaking the collection.
+        let view = if string_field(value, "view") == "list" {
+            "list".to_owned()
+        } else {
+            "grid".to_owned()
+        };
+        let tile = u8::try_from(i64_field(value, "tile").clamp(0, 3)).unwrap_or(0);
+        Ok(Self { view, tile })
+    }
+}
+
 /// Splits the comma-separated tag input into trimmed, unique tag names.
 ///
 /// Empty entries are dropped and the order of first appearance is kept. The
@@ -1261,6 +1324,22 @@ mod tests {
             filter.page_query_string(50, 100),
             "?status=inbox&archived=true&favorite=true&tag=Meer%20%26%20See&q=Meer%20%26%20See&limit=50&offset=100"
         );
+    }
+
+    #[test]
+    fn layouts_parse_clamped_and_serialize_with_the_screen() {
+        let layout: LayoutSettings = parse_json(r#"{"view":"list","tile":9}"#).expect("layout");
+        assert!(layout.compact_list());
+        assert_eq!(layout.tile, 3);
+
+        let unknown: LayoutSettings =
+            parse_json(r#"{"view":"masonry","tile":-2}"#).expect("layout");
+        assert_eq!(unknown, LayoutSettings::default());
+
+        let json = to_json(&unknown.request_value("mobile")).expect("json");
+        assert!(json.contains(r#""screen":"mobile""#));
+        assert!(json.contains(r#""view":"grid""#));
+        assert!(json.contains(r#""tile":0"#));
     }
 
     #[test]

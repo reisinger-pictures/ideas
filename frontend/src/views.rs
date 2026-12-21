@@ -1,7 +1,9 @@
 //! The Rune views: session gate, inbox, idea detail and moodboard detail.
 
 use rune::tok::{self, Theme, type_};
-use rune::{Align, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{
+    Align, Color, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, hex, row, text, text_input,
+};
 
 use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
@@ -13,10 +15,89 @@ use crate::state::{
     State,
 };
 
+/// The app's own design tokens: warm paper, sage green, quiet ink. The values
+/// follow the agreed mockup direction instead of the neutral Rune defaults.
+fn theme(dark: bool) -> Theme {
+    let c = |s: &str| hex(s).expect("valid design token");
+    if dark {
+        Theme {
+            bg: c("#141613"),
+            card: c("#1C1F1B"),
+            card_border: c("#FFFFFF14"),
+            text: c("#EFEEE8"),
+            text_secondary: c("#A6A99F"),
+            separator: c("#FFFFFF17"),
+            control_track: c("#FFFFFF12"),
+            control_off: c("#FFFFFF1F"),
+            indicator: c("#3E6650"),
+            knob: c("#F5F4EF"),
+            hover: c("#FFFFFF0A"),
+            press: c("#FFFFFF14"),
+            shadow: c("#0000006B"),
+            shadow_soft: c("#00000047"),
+            edge: c("#0000004D"),
+            knob_shadow: c("#0000004D"),
+        }
+    } else {
+        Theme {
+            bg: c("#F7F6F2"),
+            card: c("#FFFEFB"),
+            card_border: c("#0000000F"),
+            text: c("#242622"),
+            text_secondary: c("#646860"),
+            separator: c("#E5E3DC"),
+            control_track: c("#ECEAE3"),
+            control_off: c("#E1DFD7"),
+            indicator: c("#FFFFFF"),
+            knob: c("#FFFFFF"),
+            hover: c("#2426220D"),
+            press: c("#2426221F"),
+            shadow: c("#24262229"),
+            shadow_soft: c("#24262212"),
+            edge: c("#24262233"),
+            knob_shadow: c("#2426224D"),
+        }
+    }
+}
+
+/// The accent palette: sage green for actions, terracotta for creative marks.
+/// Error red stays the system red so warnings remain unmistakable.
+fn accent(i: usize, dark: bool) -> Color {
+    let c = |s: &str| hex(s).expect("valid design token");
+    match i % 6 {
+        0 => {
+            if dark {
+                c("#3E6650")
+            } else {
+                c("#365B4A")
+            }
+        }
+        2 => {
+            // The second accent is terracotta, not the default magenta.
+            if dark { c("#D99B87") } else { c("#B46453") }
+        }
+        3 => {
+            if dark {
+                c("#D69A6B")
+            } else {
+                c("#B85F43")
+            }
+        }
+        4 => {
+            if dark {
+                c("#7FA98F")
+            } else {
+                c("#365B4A")
+            }
+        }
+        _ => tok::accent(i, dark),
+    }
+}
+
 /// Entry view of the app.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
-    let t = tok::theme(dark);
+    let t = theme(dark);
     let [top, right, bottom, left] = cx.safe_area();
 
     let mut page = col()
@@ -29,7 +110,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pb(16.0 + bottom)
         .pl(16.0 + left)
         .fill(t.bg)
-        .child(header(state, t));
+        .child(header(state, t, dark));
 
     if cx.network_status().is_offline() {
         page = page.child(notice(
@@ -104,14 +185,56 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .center()
         .fill(t.bg)
+        // The window width picks the screen class whose layout is shown and
+        // saved. Rune reports the laid-out rect; each report re-runs the view.
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            s.apply_screen_width(rect[2]);
+        })
         .child(page.child(content))
 }
 
-fn header(state: &State, t: Theme) -> El {
+fn header(state: &State, t: Theme, dark: bool) -> El {
     // A long account address must never push the logout button off a narrow
     // screen: the bar wraps instead.
     let mut bar = row().w_full().center_y().gap(8.0).flex_wrap();
-    if !matches!(state.route, Route::Inbox) {
+    // On a phone the wordmark and the account share the first line and the
+    // three nav tabs get their own, instead of leaving the avatar alone.
+    let stacked = matches!(state.route, Route::Inbox)
+        && state.layout_screen == "mobile"
+        && state.user().is_some();
+    if matches!(state.route, Route::Inbox) {
+        // The wordmark carries the app's identity, the nav next to it is the
+        // compact top bar from the design direction instead of page titles.
+        bar = bar.child(text("Ideen").font(type_::TITLE).color(t.text).grow(1.0));
+        if stacked && let Some(user) = state.user() {
+            bar = bar.child(account_button(user, t));
+        }
+        if state.user().is_some() {
+            let mut nav = row().gap(8.0);
+            if stacked {
+                nav = nav.w_full();
+            }
+            bar = bar.child(
+                nav.child(
+                    nav_button("nav-ideas", "Meine Ideen", !state.shared_inbox, t, dark)
+                        .on_press(|s: &mut State| s.show_shared_ideas(false)),
+                )
+                .child(
+                    nav_button("nav-shared", "Mit mir geteilt", state.shared_inbox, t, dark)
+                        .on_press(|s: &mut State| s.show_shared_ideas(true)),
+                )
+                .child(
+                    nav_button("open-boards", "Moodboards", false, t, dark).on_press(
+                        |s: &mut State, tx: &mut Tx| {
+                            s.open_boards();
+                            // The list replaces the inbox: focus enters it.
+                            focus_after(tx, "back");
+                        },
+                    ),
+                ),
+            );
+        }
+    } else {
         bar = bar.child(
             el().key("back")
                 .role("button")
@@ -138,35 +261,54 @@ fn header(state: &State, t: Theme) -> El {
                 })
                 .child(text("‹ Zurück").font(type_::LABEL).color(t.text)),
         );
-    }
-    bar = bar.child(
-        text(state.route_title())
-            .font(type_::TITLE)
-            .color(t.text)
-            .grow(1.0),
-    );
-    // The boards list needs a session: before the login the button would only
-    // promise something that is not reachable yet.
-    if matches!(state.route, Route::Inbox) && state.user().is_some() {
         bar = bar.child(
-            el().key("open-boards")
-                .role("button")
-                .label("Moodboards öffnen")
-                .focusable(true)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.open_boards();
-                    // The list replaces the inbox button: focus enters it.
-                    focus_after(tx, "back");
-                })
-                .child(text("Moodboards").font(type_::LABEL).color(t.text)),
+            text(state.route_title())
+                .font(type_::TITLE)
+                .color(t.text)
+                .grow(1.0),
         );
     }
-    if let Some(user) = state.user() {
-        bar = bar.child(
+    if !stacked && let Some(user) = state.user() {
+        bar = bar.child(account_button(user, t));
+    }
+    if state.account_menu_open
+        && let Some(user) = state.user()
+    {
+        bar = bar.child(account_panel(user, t));
+    }
+    bar
+}
+
+/// A round avatar instead of the full address: the account details open on
+/// demand, so the top bar stays light on a phone.
+fn account_button(user: &crate::models::User, t: Theme) -> El {
+    let initial = user
+        .account()
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    el().key("account-menu")
+        .role("button")
+        .label(format!("Konto {}", user.account()))
+        .focusable(true)
+        .w(30.0)
+        .h(30.0)
+        .radius(15.0)
+        .center()
+        .fill(t.control_track)
+        .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
+        .child(text(initial).font(type_::LABEL).color(t.text))
+}
+
+/// The open account menu: who is signed in and the way out.
+fn account_panel(user: &crate::models::User, t: Theme) -> El {
+    row()
+        .key("account-panel")
+        .gap(8.0)
+        .center_y()
+        .child(
             text(short_account(user.account()))
                 .font(type_::LABEL)
                 .color(t.text_secondary)
@@ -174,8 +316,8 @@ fn header(state: &State, t: Theme) -> El {
                 // full address.
                 .label(user.account().to_owned())
                 .shrink(),
-        );
-        bar = bar.child(
+        )
+        .child(
             el().key("logout")
                 .role("button")
                 .label("Abmelden")
@@ -187,9 +329,35 @@ fn header(state: &State, t: Theme) -> El {
                     let _ = tx.open_url_same_tab("/auth/logout");
                 })
                 .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
-        );
-    }
-    bar
+        )
+}
+
+/// A quiet top-bar link. The active one is drawn in the accent ink so the
+/// current scope is visible without a second title line.
+fn nav_button(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if active {
+            t.control_track
+        } else {
+            t.control_off
+        })
+        .child(text(label.to_owned()).font(type_::LABEL).color(if active {
+            // Dark green on dark grey is unreadable: the active tab uses the
+            // light sage in the dark theme.
+            if dark {
+                accent(4, dark)
+            } else {
+                accent(0, dark)
+            }
+        } else {
+            t.text_secondary
+        }))
 }
 
 /// Keeps a long account address from pushing the header past the screen edge.
@@ -247,7 +415,7 @@ fn alert_line(message: &str, color: rune::Color) -> El {
 
 /// A one-line error inside a card.
 fn error_line(message: &str, dark: bool) -> El {
-    alert_line(message, tok::accent(2, dark))
+    alert_line(message, accent(2, dark))
 }
 
 fn centered_card(key: &str, title: &str, detail: Option<&str>, t: Theme, _dark: bool) -> El {
@@ -282,7 +450,7 @@ fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool)
         .child(
             text("Etwas ist schiefgelaufen")
                 .font(type_::TITLE)
-                .color(tok::accent(2, dark))
+                .color(accent(2, dark))
                 .wrap(),
         )
         .child(alert_line(message, t.text_secondary));
@@ -296,7 +464,7 @@ fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: 
     let fill = if !enabled {
         t.control_off
     } else if primary {
-        tok::accent(0, dark)
+        accent(0, dark)
     } else {
         t.control_track
     };
@@ -327,7 +495,7 @@ fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
         .py(7.0)
         .radius(8.0)
         .fill(if active {
-            tok::accent(0, dark)
+            accent(0, dark)
         } else {
             t.control_track
         })
@@ -401,7 +569,7 @@ fn danger_action(key: &str, label: &str, enabled: bool, t: Theme, dark: bool) ->
         .border(
             1.0,
             if enabled {
-                tok::accent(2, dark)
+                accent(2, dark)
             } else {
                 t.control_off
             },
@@ -509,7 +677,7 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
             .child(
                 text("Aus einem Gedanken wird ein Bild.")
                     .font(type_::TITLE)
-                    .color(tok::accent(0, dark))
+                    .color(accent(0, dark))
                     .align(Align::Center),
             )
             .child(
@@ -525,9 +693,9 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                     .gap(10.0)
                     .center_y()
                     .justify_center()
-                    .child(motive("Licht", tok::accent(0, dark), 112.0))
-                    .child(motive("Farbe", tok::accent(2, dark), 136.0))
-                    .child(motive("Ruhe", tok::accent(3, dark), 100.0)),
+                    .child(motive("Licht", accent(0, dark), 112.0))
+                    .child(motive("Farbe", accent(2, dark), 136.0))
+                    .child(motive("Ruhe", accent(3, dark), 100.0)),
             )
             .child(
                 col()
@@ -541,7 +709,7 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                             .px(16.0)
                             .py(10.0)
                             .radius(10.0)
-                            .fill(tok::accent(0, dark))
+                            .fill(accent(0, dark))
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let _ = tx.open_url_same_tab("/auth/login");
                             })
@@ -550,7 +718,8 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         text("Mit deinem freigeschalteten Konto anmelden.".to_owned())
                             .font(type_::LABEL)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .align(Align::Center),
                     ),
             ),
     )
@@ -582,12 +751,9 @@ fn login_failed(message: &str, t: Theme, dark: bool) -> El {
 
 fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let empty = matches!(&state.inbox, Load::Ready(ideas) if ideas.is_empty());
-    let mut page = col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .gap(10.0)
-        .child(scope_bar(state, t, dark));
+    // The own/shared switch lives in the top bar now: no second row of the
+    // same chips here.
+    let mut page = col().w_full().grow(1.0).shrink().gap(10.0);
     // The shared inbox is a quiet reading list: no capture form, filters or
     // selection that would only apply to the own ideas.
     if !state.shared_inbox {
@@ -610,7 +776,7 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 "favorite-error",
                 error,
                 t.control_track,
-                tok::accent(2, dark),
+                accent(2, dark),
             ));
         }
     }
@@ -627,30 +793,6 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     )
 }
 
-/// Switches between the own ideas and the ones shared with this account.
-fn scope_bar(state: &State, t: Theme, dark: bool) -> El {
-    let mut bar = row().w_full().gap(6.0).flex_wrap().center_y();
-    if state.shared_inbox {
-        bar = bar
-            .child(
-                chip("scope-own", "‹ Meine Ideen", false, t, dark)
-                    .on_press(|s: &mut State| s.show_shared_ideas(false)),
-            )
-            .child(chip("scope-shared", "Mit mir geteilt", true, t, dark))
-            .child(
-                text("Nur lesbar.".to_owned())
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
-            );
-    } else {
-        bar = bar.child(
-            chip("scope-shared", "Mit mir geteilt", false, t, dark)
-                .on_press(|s: &mut State| s.show_shared_ideas(true)),
-        );
-    }
-    bar
-}
-
 fn capture_card(state: &State, t: Theme, dark: bool) -> El {
     let empty_list = matches!(&state.inbox, Load::Ready(ideas) if ideas.is_empty());
     let has_draft = !state.draft_title.text.trim().is_empty()
@@ -665,7 +807,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
     // form open so nothing is hidden.
     if !empty_list && !state.capture_open && !has_draft {
         return row().w_full().gap(8.0).center_y().child(
-            action("capture-open", "+ Idee festhalten", true, false, t, dark).on_press(
+            action("capture-open", "+ Idee festhalten", true, true, t, dark).on_press(
                 |s: &mut State, tx: &mut Tx| {
                     s.capture_open = true;
                     focus_after(tx, "capture-title");
@@ -684,17 +826,24 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                 .on_press(|s: &mut State| s.link_open = true),
         );
     }
-    file_row = file_row.child(
-        action(
-            "pick-file",
-            "Datei wählen",
-            !state.capture_busy,
-            false,
-            t,
-            dark,
+    // Two doors instead of one generic picker: a photo is what most ideas
+    // start with, a recording or a text file is the rarer case.
+    file_row = file_row
+        .child(
+            action("pick-file", "Bild", !state.capture_busy, false, t, dark)
+                .on_press(|s: &mut State| crate::bridge::pick_file(s, "image/*")),
         )
-        .on_press(|s: &mut State| crate::bridge::pick_file(s, "image/*,audio/*,text/plain")),
-    );
+        .child(
+            action(
+                "pick-audio",
+                "Audio / Text",
+                !state.capture_busy,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| crate::bridge::pick_file(s, "audio/*,text/plain")),
+        );
     if let Some(file) = &state.picked_file {
         file_row = file_row
             .child(
@@ -738,7 +887,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
             &state.draft_title,
             "capture-title",
             "Neue Idee",
-            "Was ist dir aufgefallen?",
+            "Was möchtest du fotografieren?",
             false,
             t,
         )
@@ -825,7 +974,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                     if state.capture_busy {
                         "Speichert …"
                     } else {
-                        "Speichern"
+                        "Festhalten"
                     },
                     can_save,
                     true,
@@ -943,6 +1092,29 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         chip("filter-toggle", "Filter", expanded, t, dark)
             .on_press(|s: &mut State| s.filter_open = !s.filter_open),
     );
+    // Two views of the same collection: the photo grid for browsing, the dense
+    // list for scanning many ideas. The tile chip cycles Auto, S, M, L.
+    let tile_label = ["Auto", "S", "M", "L"][usize::from(state.tile.min(3))];
+    first = first
+        .child(
+            chip("view-grid", "Raster", !state.compact_list, t, dark)
+                .on_press(|s: &mut State| s.set_compact_list(false)),
+        )
+        .child(
+            chip("view-list", "Liste", state.compact_list, t, dark)
+                .on_press(|s: &mut State| s.set_compact_list(true)),
+        )
+        .child(
+            chip(
+                "tile-cycle",
+                &format!("Kachel {tile_label}"),
+                state.tile != 0,
+                t,
+                dark,
+            )
+            .label(format!("Kachelgröße: {tile_label}, zum Ändern antippen"))
+            .on_press(|s: &mut State| s.cycle_tile()),
+        );
     if state.filter.is_active() {
         // Reset stays in reach even when the extra filters are collapsed.
         first = first.child(
@@ -1185,10 +1357,24 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             dark,
         ),
         Load::Ready(ideas) => {
-            let mut list = col().w_full().gap(10.0).py(4.0);
-            for idea in ideas {
-                list = list.child(idea_card(idea, state, cx, t, dark));
-            }
+            // A responsive card grid: three columns on a desktop, one on a
+            // phone. Cards carry a minimum width and share the free space of
+            // their line, so the collection breathes instead of stretching.
+            // The dense list keeps one column and drops the covers.
+            let cards = if state.compact_list {
+                let mut stack = col().w_full().gap(8.0);
+                for idea in ideas {
+                    stack = stack.child(idea_card(idea, state, cx, t, dark));
+                }
+                stack
+            } else {
+                let mut grid = row().w_full().gap(16.0).flex_wrap();
+                for idea in ideas {
+                    grid = grid.child(idea_card(idea, state, cx, t, dark));
+                }
+                grid
+            };
+            let mut list = col().w_full().gap(16.0).py(8.0).child(cards);
             if state.inbox_has_more {
                 list = list.child(
                     action(
@@ -1237,7 +1423,7 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
             })
             .font(type_::LABEL)
             .color(if selected {
-                tok::accent(0, dark)
+                accent(0, dark)
             } else {
                 t.text_secondary
             }),
@@ -1290,7 +1476,9 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
     // access-checked preview endpoint. Only this head opens the idea; the
     // footer keeps its own controls.
     let head_id = id.clone();
-    let mut head = row()
+    // The head is a column so a cover can sit above the text: the photo is the
+    // main actor of a card, the title and meta follow it.
+    let mut head = col()
         .key(format!("idea-{id}"))
         .role("button")
         .label(if selecting {
@@ -1310,7 +1498,6 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
         .focusable(true)
         .w_full()
         .gap(10.0)
-        .center_y()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if s.selecting {
                 s.toggle_idea_selected(&head_id);
@@ -1319,26 +1506,37 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
                 focus_after(tx, "detail-title");
             }
         });
-    if !idea.cover_asset_id.is_empty()
+    if !state.compact_list
+        && !idea.cover_asset_id.is_empty()
         && let Some(cache) = state.images.as_ref()
     {
+        // Only the width is set: the height follows the photo's aspect ratio.
         let preview = cache.url(
             &format!("/api/assets/{}/preview", idea.cover_asset_id),
-            56.0,
+            900.0,
             scale,
         );
-        head = head.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
+        head = head.child(el().w_full().radius(10.0).pixels(preview.pixels()));
     }
-    head = head.child(content);
+    let mut text_row = row().w_full().gap(10.0).center_y().child(content);
     if !selecting {
         // The card opens the detail view; the chevron makes that affordance
         // visible.
-        head = head.child(text("›").font(type_::TITLE).color(t.text_secondary));
+        text_row = text_row.child(text("›").font(type_::TITLE).color(t.text_secondary));
     }
+    head = head.child(text_row);
 
+    // Auto keeps a balanced three-column desktop, S/M/L trade columns for
+    // bigger or smaller photos.
+    let min_width = match state.tile {
+        1 => 220.0,
+        3 => 420.0,
+        _ => 300.0,
+    };
     let mut card = col()
         .key(format!("idea-card-{id}"))
-        .w_full()
+        .min_w(min_width)
+        .grow(1.0)
         .gap(8.0)
         .padding(14.0)
         .radius(12.0)
@@ -1397,6 +1595,34 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
 
 // --- idea detail -----------------------------------------------------------
 
+/// The idea's first photo above the editor: the detail page opens like a page
+/// in a photo book, with the picture before the text.
+fn detail_cover(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    cx: &mut Cx<State>,
+) -> Option<El> {
+    let asset_id = &detail.idea.cover_asset_id;
+    if asset_id.is_empty() {
+        return None;
+    }
+    let cache = state.images.as_ref()?;
+    let preview = cache.url(
+        &format!("/api/assets/{asset_id}/preview"),
+        1200.0,
+        cx.env().scale,
+    );
+    // A banner instead of the full photo: the editor below stays reachable
+    // without scrolling the picture away first.
+    Some(
+        el().key("detail-cover")
+            .w_full()
+            .h(240.0)
+            .radius(14.0)
+            .pixels_fit(preview.pixels(), SurfaceFit::Fill),
+    )
+}
+
 fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
     match &state.detail {
@@ -1433,21 +1659,29 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
+                .gap(16.0)
                 .scroll(ScrollSpec::default())
-                .scroll_edge_fade(12.0)
-                .child(detail_editor(state, detail, t, dark));
+                .scroll_edge_fade(12.0);
+            if let Some(cover) = detail_cover(state, detail, cx) {
+                content = content.child(cover);
+            }
+            content = content.child(detail_editor(state, detail, t, dark));
             if detail.is_owner() {
                 content = content
                     .child(link_import_card(state, cx, t, dark))
                     .child(dictation_card(state, t, dark))
                     .child(ai_card(state, detail, t, dark));
             }
+            // A reader sees no empty owner sections: only what exists.
+            if detail.is_owner() || !detail.assets.is_empty() {
+                content = content.child(assets_section(state, detail, cx, t, dark));
+            }
             body = body.child(
                 content
-                    .child(assets_section(state, detail, cx, t, dark))
                     .child(ai_results_section(detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
-                    .child(sources_section(detail, t, dark)),
+                    .child(sources_section(detail, t, dark))
+                    .child(takeaways_section(detail, t)),
             );
         }
     }
@@ -1591,7 +1825,9 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             ),
         );
     }
-    card = card.child(tags_editor(state, detail, owner, t, dark));
+    if owner || !detail.idea.tags.is_empty() {
+        card = card.child(tags_editor(state, detail, owner, t, dark));
+    }
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
     if owner {
@@ -1631,7 +1867,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                     "create-board",
                     "Ins Moodboard",
                     !state.board_busy,
-                    true,
+                    false,
                     t,
                     dark,
                 )
@@ -1759,6 +1995,39 @@ fn tags_editor(
         // Quick picks: what the account used lately, without repeating tags
         // that already stand in the input.
         let current = split_tags(&state.detail_tags.text);
+        // Tag suggestions from the AI results, offered in place instead of
+        // hiding them further down the page.
+        let mut suggested: Vec<String> = Vec::new();
+        for result in detail.ai_results.iter().filter(|r| r.kind == "tags") {
+            for tag in result.suggestions() {
+                if !current.contains(&tag) && !suggested.contains(&tag) {
+                    suggested.push(tag);
+                }
+            }
+        }
+        if !suggested.is_empty() {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(format!("{} Tags vorgeschlagen", suggested.len()))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .grow(1.0),
+                    )
+                    .child(
+                        chip("tags-adjust", "Anpassen", false, t, dark)
+                            .label("Vorgeschlagene Tags übernehmen")
+                            .on_press(move |s: &mut State| {
+                                for tag in &suggested {
+                                    s.add_detail_tag(tag);
+                                }
+                            }),
+                    ),
+            );
+        }
         let recent: Vec<String> = state
             .recent_tag_choices()
             .into_iter()
@@ -1817,7 +2086,7 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
         ),
         SaveState::Saving => ("Speichert …", t.text_secondary),
         SaveState::Saved => ("Gespeichert.", t.text_secondary),
-        SaveState::Failed(_) => ("Speichern fehlgeschlagen.", tok::accent(2, dark)),
+        SaveState::Failed(_) => ("Speichern fehlgeschlagen.", accent(2, dark)),
     };
     line = line.child(
         el().role("status")
@@ -1830,7 +2099,7 @@ fn save_indicator(state: &State, t: Theme, dark: bool) -> El {
                 el().role("alert").child(
                     text(message.clone())
                         .font(type_::LABEL)
-                        .color(tok::accent(2, dark))
+                        .color(accent(2, dark))
                         .wrap(),
                 ),
             )
@@ -2082,7 +2351,7 @@ fn candidate_row(
         text(if selected { "✓" } else { "○" })
             .font(type_::BODY)
             .color(if selected {
-                tok::accent(0, dark)
+                accent(0, dark)
             } else {
                 t.text_secondary
             }),
@@ -2203,44 +2472,53 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(detail) = state.detail.ready() {
-        let mut targets = row().w_full().gap(6.0).flex_wrap();
-        targets = targets.child(
-            chip(
-                "dictation-target-idea",
-                "Idee-Notiz",
-                state.dictation_target == DictationTarget::Idea,
-                t,
-                dark,
-            )
-            .on_press(|s: &mut State| s.select_dictation_target(DictationTarget::Idea)),
-        );
-        for asset in detail.assets.iter().filter(|asset| asset.kind != "audio") {
-            let id = asset.id.clone();
-            let active = state.dictation_target == DictationTarget::Asset(id.clone());
+        // With only the idea note as target there is nothing to choose: the
+        // target line would just repeat the single button.
+        let asset_targets: Vec<_> = detail
+            .assets
+            .iter()
+            .filter(|asset| asset.kind != "audio")
+            .collect();
+        if !asset_targets.is_empty() {
+            let mut targets = row().w_full().gap(6.0).flex_wrap();
             targets = targets.child(
                 chip(
-                    &format!("dictation-target-{id}"),
-                    asset.display_name(),
-                    active,
+                    "dictation-target-idea",
+                    "Idee-Notiz",
+                    state.dictation_target == DictationTarget::Idea,
                     t,
                     dark,
                 )
-                .on_press(move |s: &mut State| {
-                    s.select_dictation_target(DictationTarget::Asset(id.clone()))
-                }),
+                .on_press(|s: &mut State| s.select_dictation_target(DictationTarget::Idea)),
+            );
+            for asset in asset_targets {
+                let id = asset.id.clone();
+                let active = state.dictation_target == DictationTarget::Asset(id.clone());
+                targets = targets.child(
+                    chip(
+                        &format!("dictation-target-{id}"),
+                        asset.display_name(),
+                        active,
+                        t,
+                        dark,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.select_dictation_target(DictationTarget::Asset(id.clone()))
+                    }),
+                );
+            }
+            card = card.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(format!("Ziel: {}", state.dictation_target_label()))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(targets),
             );
         }
-        card = card.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(format!("Ziel: {}", state.dictation_target_label()))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                )
-                .child(targets),
-        );
     }
     if let Some(error) = &state.dictation_error {
         card = card.child(error_line(error, dark));
@@ -2628,7 +2906,7 @@ fn assets_section(
     t: Theme,
     dark: bool,
 ) -> El {
-    let mut section = col().w_full().gap(8.0).py(6.0).child(
+    let mut section = col().w_full().gap(16.0).py(6.0).child(
         text(format!("Dateien ({})", detail.assets.len()))
             .font(type_::TITLE)
             .color(t.text),
@@ -2699,7 +2977,7 @@ fn asset_card(
         info = info.child(
             text(mark.to_owned())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark))
+                .color(accent(2, dark))
                 .wrap(),
         );
     }
@@ -2818,7 +3096,7 @@ fn comment_editor(
                     .grow(1.0)
                     .child(text(status).font(type_::LABEL).color(
                         if draft.error.is_some() && !draft.busy {
-                            tok::accent(2, dark)
+                            accent(2, dark)
                         } else {
                             t.text_secondary
                         },
@@ -2837,6 +3115,65 @@ fn comment_editor(
                 .on_press(move |s: &mut State| s.save_comment(&id)),
             ),
     )
+}
+
+/// What the owner noted about the idea's pictures: keep, change, avoid.
+/// Stored per asset comment, shown here as one quiet page section.
+fn takeaways_section(detail: &crate::models::IdeaDetail, t: Theme) -> El {
+    if detail.comments.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col().key("takeaways").w_full().gap(6.0).py(6.0).child(
+        text("Was nehme ich daraus mit?")
+            .font(type_::TITLE)
+            .color(t.text),
+    );
+    // Comments arrive as a map: sort the asset ids so the page order is
+    // stable between renders.
+    let mut ids: Vec<&String> = detail.comments.keys().collect();
+    ids.sort();
+    for id in ids {
+        let comment = &detail.comments[id];
+        let mut card = col()
+            .key(format!("takeaway-{id}"))
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(10.0)
+            .fill(t.card);
+        if !comment.raw.trim().is_empty() {
+            card = card.child(
+                text(comment.raw.clone())
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap(),
+            );
+        }
+        let mut columns = row().w_full().gap(10.0).flex_wrap();
+        for (label, value) in [
+            ("Übernehmen", &comment.take),
+            ("Ändern", &comment.change),
+            ("Vermeiden", &comment.avoid),
+        ] {
+            if value.trim().is_empty() {
+                continue;
+            }
+            columns = columns.child(
+                col()
+                    .min_w(140.0)
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(
+                        text(label.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(text(value.clone()).font(type_::LABEL).color(t.text).wrap()),
+            );
+        }
+        section = section.child(card.child(columns));
+    }
+    section
 }
 
 fn ai_results_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
@@ -3121,7 +3458,7 @@ fn boards_view(state: &State, t: Theme, dark: bool) -> El {
         body = body.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(tok::accent(2, dark))
+                .color(accent(2, dark))
                 .wrap(),
         );
     }
@@ -3314,7 +3651,7 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                 .padding(6.0)
                 .radius(8.0)
                 .fill(if active {
-                    tok::accent(0, dark)
+                    accent(0, dark)
                 } else {
                     t.control_track
                 })
@@ -4325,7 +4662,7 @@ fn share_banner(state: &State, account: &str, t: Theme, dark: bool) -> El {
         .child(
             text(format!("Geteilter Inhalt für {account}"))
                 .font(type_::TITLE)
-                .color(tok::accent(0, dark)),
+                .color(accent(0, dark)),
         );
     if !share.headline().is_empty() {
         card = card.child(
