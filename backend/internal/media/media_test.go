@@ -74,6 +74,13 @@ func jpegWithXMPLabel(t *testing.T, label string) []byte {
 	return insertSegment(data, 0xe1, append([]byte("http://ns.adobe.com/xap/1.0/\x00"), xmp...))
 }
 
+// jpegWithXMPRaw embeds an arbitrary XMP packet.
+func jpegWithXMPRaw(t *testing.T, xmp string) []byte {
+	t.Helper()
+	data := makeJPEG(t, 8, 6)
+	return insertSegment(data, 0xe1, append([]byte("http://ns.adobe.com/xap/1.0/\x00"), xmp...))
+}
+
 func newImporter(t *testing.T, maxPixels int64) *Importer {
 	t.Helper()
 	return &Importer{DataDir: t.TempDir(), MaxBytes: 10 << 20, MaxPixels: maxPixels}
@@ -189,6 +196,67 @@ func TestEXIFOrientationIsApplied(t *testing.T) {
 	}
 	if res.Width != 6 || res.Height != 8 {
 		t.Fatalf("orientation 6 must swap the dimensions, got %dx%d", res.Width, res.Height)
+	}
+}
+
+// TestXMPMarkerVariants keeps the marker detection fail-closed for valid XMP
+// representations that a raw substring search would miss.
+func TestXMPMarkerVariants(t *testing.T) {
+	const head = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" `
+	cases := []struct {
+		name       string
+		xmp        string
+		wantRed    bool
+		wantYellow bool
+	}{
+		{
+			name:    "whitespace around the assignment",
+			xmp:     head + `xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label = "Rot"/></rdf:RDF></x:xmpmeta>`,
+			wantRed: true,
+		},
+		{
+			name:       "foreign namespace prefix",
+			xmp:        head + `xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:Label="Gelb"/></rdf:RDF></x:xmpmeta>`,
+			wantYellow: true,
+		},
+		{
+			name:    "element form",
+			xmp:     head + `><xmp:Label xmlns:xmp="http://ns.adobe.com/xap/1.0/">Rot</xmp:Label></rdf:Description></rdf:RDF></x:xmpmeta>`,
+			wantRed: true,
+		},
+		{
+			name:    "red wins over yellow across several labels",
+			xmp:     head + `xmlns:a="http://ns.adobe.com/xap/1.0/" a:Label="Gelb" xmlns:b="http://ns.adobe.com/photoshop/1.0/" b:Label="Rot"/></rdf:RDF></x:xmpmeta>`,
+			wantRed: true,
+		},
+		{
+			name:    "entity encoded value",
+			xmp:     head + `xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="R&#111;t"/></rdf:RDF></x:xmpmeta>`,
+			wantRed: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			im := newImporter(t, 1_000_000)
+			res, err := im.Save(bytes.NewReader(jpegWithXMPRaw(t, tc.xmp)), "bild.jpg")
+			if err != nil {
+				t.Fatalf("save: %v", err)
+			}
+			if res.Red != tc.wantRed || res.Yellow != tc.wantYellow {
+				t.Fatalf("red/yellow = %v/%v, want %v/%v", res.Red, res.Yellow, tc.wantRed, tc.wantYellow)
+			}
+		})
+	}
+}
+
+// TestXMPMarkerAfterLargePrefix pins the end of the 4 MiB scan window: a label
+// that follows a large image payload must still be found.
+func TestXMPMarkerAfterLargePrefix(t *testing.T) {
+	packet := []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Rot"/></rdf:RDF></x:xmpmeta>`)
+	data := append(bytes.Repeat([]byte{0}, 5<<20), packet...)
+	labels := xmpLabels(data)
+	if len(labels) != 1 || labels[0] != "Rot" {
+		t.Fatalf("labels = %v, want [Rot]", labels)
 	}
 }
 

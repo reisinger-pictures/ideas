@@ -237,6 +237,11 @@ func redactedPath(p string) string {
 	if len(parts) > 2 && parts[1] == "p" && parts[2] != "" {
 		parts[2] = "[token]"
 	}
+	// Share stashes are bearer capabilities too: /share/pending/{id}/… and
+	// /share/resume/{id} must never reach a log verbatim.
+	if len(parts) > 3 && parts[1] == "share" && (parts[2] == "pending" || parts[2] == "resume") && parts[3] != "" {
+		parts[3] = "[token]"
+	}
 	return strings.Join(parts, "/")
 }
 

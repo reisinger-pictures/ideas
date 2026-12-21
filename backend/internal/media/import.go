@@ -82,9 +82,20 @@ func (im *Importer) Save(r io.Reader, originalName string) (Result, error) {
 		Bytes:        n,
 		SHA256:       hex.EncodeToString(h.Sum(nil)),
 	}
-	label := xmpLabel(data)
-	res.Red = isRedName(res.OriginalName) || isRedLabel(label)
-	res.Yellow = !res.Red && isYellowLabel(label)
+	// Every label counts: one red marker wins over a yellow one, and an
+	// unrecognised representation must never hide a marker (see xmpLabels).
+	red := isRedName(res.OriginalName)
+	yellow := false
+	for _, label := range xmpLabels(data) {
+		if isRedLabel(label) {
+			red = true
+		}
+		if isYellowLabel(label) {
+			yellow = true
+		}
+	}
+	res.Red = red
+	res.Yellow = !red && yellow
 
 	ext := extensionFor(mime)
 	res.StoredName = res.SHA256[:32] + ext

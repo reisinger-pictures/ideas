@@ -237,6 +237,26 @@ func (s *Store) DeleteBoard(ctx context.Context, ownerID, id string) error {
 	return nil
 }
 
+// PublicationIDsByBoard lists the publications a board will take with it when
+// it is deleted (publications cascade on the board's foreign key), so the
+// caller can also remove their image derivatives from disk.
+func (s *Store) PublicationIDsByBoard(ctx context.Context, ownerID, boardID string) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM publications WHERE board_id = ? AND owner_id = ?`, boardID, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // CreatePublication freezes the rendered stand and records which assets it
 // shows, with their clean derivative names.
 func (s *Store) CreatePublication(ctx context.Context, id, ownerID, boardID, snapshot, passwordHash, expiresAt string, assets map[string]string) (Publication, error) {

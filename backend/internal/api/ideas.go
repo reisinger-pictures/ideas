@@ -360,11 +360,14 @@ func (s *Server) createGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	grantee, err := s.store.UserByEmail(r.Context(), email)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
 			s.fail(w, r, http.StatusNotFound, "unknown_user", "no account with this email")
-			return
+		case errors.Is(err, store.ErrAmbiguousEmail):
+			s.fail(w, r, http.StatusConflict, "ambiguous_user", "several accounts use this email")
+		default:
+			s.internal(w, r, err)
 		}
-		s.internal(w, r, err)
 		return
 	}
 	if err := s.store.Grant(r.Context(), user.ID, id, grantee.ID); err != nil {

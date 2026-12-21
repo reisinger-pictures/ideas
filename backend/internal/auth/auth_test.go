@@ -277,6 +277,37 @@ func TestTestLoginRefusedForRemoteCaller(t *testing.T) {
 	}
 }
 
+func TestAllowlistMatchesEmailDomainOrGroup(t *testing.T) {
+	cfg := testConfig()
+	cfg.Allowlist = config.Allowlist{
+		Emails:  []string{"chefin@example.test"},
+		Domains: []string{"reisinger.pictures"},
+		Groups:  []string{"ideas-users"},
+	}
+	m := &Manager{cfg: cfg}
+	cases := []struct {
+		name   string
+		email  string
+		groups []string
+		want   bool
+	}{
+		{"exact email", "chefin@example.test", nil, true},
+		{"email case-insensitive", "Chefin@Example.Test", nil, true},
+		{"email domain", "wer@reisinger.pictures", nil, true},
+		{"group from the token", "wer@ganz-anders.example", []string{"Other", "ideas-users"}, true},
+		{"group case-insensitive", "wer@ganz-anders.example", []string{"IDEAS-USERS"}, true},
+		{"no matching group", "wer@ganz-anders.example", []string{"other"}, false},
+		{"empty identity", "", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := m.allowed(tc.email, tc.groups); got != tc.want {
+				t.Fatalf("allowed(%q, %v) = %v, want %v", tc.email, tc.groups, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOriginAllowed(t *testing.T) {
 	cfg := testConfig()
 	cfg.PublicURL = "https://ideas.example.test"

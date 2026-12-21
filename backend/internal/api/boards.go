@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -125,9 +127,23 @@ func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteBoard(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteBoard(r.Context(), session(r).User.ID, r.PathValue("id")); err != nil {
+	user := session(r).User
+	boardID := r.PathValue("id")
+	// The rows cascade with the board; the rendered derivatives under
+	// media/pub do not, so collect them before the delete.
+	pubIDs, err := s.store.PublicationIDsByBoard(r.Context(), user.ID, boardID)
+	if err != nil {
 		s.failStore(w, r, err)
 		return
+	}
+	if err := s.store.DeleteBoard(r.Context(), user.ID, boardID); err != nil {
+		s.failStore(w, r, err)
+		return
+	}
+	for _, id := range pubIDs {
+		if err := os.RemoveAll(filepath.Join(s.cfg.DataDir, "media", "pub", id)); err != nil {
+			s.logger.Warn("publication derivative cleanup", "id", id, "err", err)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

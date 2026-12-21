@@ -48,11 +48,16 @@ IDEAS_OIDC_CLIENT_ID=<client-id>
 IDEAS_OIDC_CLIENT_SECRET=<client-secret>   # Secret, niemals committen
 IDEAS_ALLOWED_EMAILS=fotografin@example.org
 # oder: IDEAS_ALLOWED_DOMAINS=example.org
+# oder: IDEAS_ALLOWED_GROUPS=ideas-users
 ```
 
 Ideas prüft zusätzlich zur Authentik-Anmeldung eine eigene Allowlist. Ist keine Allowlist
 gesetzt, wird jede Anmeldung abgewiesen – der Start bricht deshalb nicht ab, aber niemand kommt
 hinein (`.env.example` sagt dasselbe).
+
+Mit `IDEAS_ALLOWED_GROUPS` prüft Ideas statt einer Adresse die Gruppen aus dem ID-Token
+(`groups`-Claim, typischerweise im Scope `profile`): Dann verwaltet der Identity-Provider die
+Menschen in einer Gruppe, und Ideas muss bei jeder Aufnahme nichts nachpflegen.
 
 ## Installation
 

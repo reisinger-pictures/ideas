@@ -205,10 +205,11 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var claims struct {
-		Email             string `json:"email"`
-		EmailVerified     *bool  `json:"email_verified"`
-		PreferredUsername string `json:"preferred_username"`
-		Name              string `json:"name"`
+		Email             string   `json:"email"`
+		EmailVerified     *bool    `json:"email_verified"`
+		PreferredUsername string   `json:"preferred_username"`
+		Name              string   `json:"name"`
+		Groups            []string `json:"groups"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		http.Error(w, "invalid claims", http.StatusUnauthorized)
@@ -224,7 +225,7 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = claims.PreferredUsername
 	}
-	if !m.cfg.TestMode && !m.allowed(claims.Email) {
+	if !m.cfg.TestMode && !m.allowed(claims.Email, claims.Groups) {
 		http.Error(w, "account not allowed", http.StatusForbidden)
 		return
 	}
@@ -244,11 +245,22 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (m *Manager) allowed(email string) bool {
+// allowed matches the verified identity against the configured allowlist: an
+// exact email address, an email domain, or a group from the ID token. The
+// group check keeps membership management in the identity provider.
+func (m *Manager) allowed(email string, groups []string) bool {
 	email = strings.ToLower(strings.TrimSpace(email))
 	for _, e := range m.cfg.Allowlist.Emails {
 		if e == email {
 			return true
+		}
+	}
+	for _, g := range groups {
+		g = strings.ToLower(strings.TrimSpace(g))
+		for _, want := range m.cfg.Allowlist.Groups {
+			if g == want {
+				return true
+			}
 		}
 	}
 	at := strings.LastIndex(email, "@")

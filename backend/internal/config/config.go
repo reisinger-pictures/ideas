@@ -43,6 +43,9 @@ type OIDC struct {
 type Allowlist struct {
 	Emails  []string
 	Domains []string
+	// Groups matches the groups claim of the verified ID token: the identity
+	// provider stays the single place where people are managed.
+	Groups []string
 }
 
 // AI is the OpenAI-compatible text adapter. It is optional: without it the
@@ -83,6 +86,7 @@ func Load() (Config, error) {
 		Allowlist: Allowlist{
 			Emails:  splitList(env("IDEAS_ALLOWED_EMAILS", "")),
 			Domains: splitList(env("IDEAS_ALLOWED_DOMAINS", "")),
+			Groups:  splitList(env("IDEAS_ALLOWED_GROUPS", "")),
 		},
 		AI: AI{
 			BaseURL: strings.TrimRight(env("IDEAS_AI_BASE_URL", ""), "/"),
