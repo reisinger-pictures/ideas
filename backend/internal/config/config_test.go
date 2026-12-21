@@ -9,6 +9,7 @@ func TestValidateRequiresRealPublicOriginOutsideTestMode(t *testing.T) {
 	c := Config{
 		PublicURL: "http://localhost:8080",
 		OIDC:      OIDC{Issuer: "https://sso.example.test", ClientID: "ideas", ClientSecret: "secret"},
+		Jobs:      Jobs{Slots: 3, PerOwner: 1},
 	}
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "real public origin") {
 		t.Fatalf("localhost must be rejected in production, got %v", err)
@@ -30,6 +31,7 @@ func validProduction() Config {
 	return Config{
 		PublicURL: "https://ideas.example.test",
 		OIDC:      OIDC{Issuer: "https://sso.example.test", ClientID: "ideas", ClientSecret: "secret"},
+		Jobs:      Jobs{Slots: 3, PerOwner: 1},
 	}
 }
 
@@ -116,5 +118,29 @@ func TestLoadAILimits(t *testing.T) {
 	}
 	if c.AI.MaxPendingPerUser != 7 || c.AI.RequestsPerHour != 0 {
 		t.Fatalf("AI limits = %d/%d, want 7/0", c.AI.MaxPendingPerUser, c.AI.RequestsPerHour)
+	}
+}
+
+// An explicit out-of-range job configuration must stop the start instead of
+// silently falling back to the worker defaults.
+func TestValidateRejectsOutOfRangeJobConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		jobs Jobs
+	}{
+		{"zero slots", Jobs{Slots: 0, PerOwner: 1}},
+		{"negative slots", Jobs{Slots: -5, PerOwner: 1}},
+		{"too many slots", Jobs{Slots: 17, PerOwner: 1}},
+		{"zero per owner", Jobs{Slots: 3, PerOwner: 0}},
+		{"more per owner than slots", Jobs{Slots: 2, PerOwner: 3}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validProduction()
+			c.Jobs = tc.jobs
+			if err := c.Validate(); err == nil {
+				t.Fatalf("jobs %+v must be rejected", tc.jobs)
+			}
+		})
 	}
 }

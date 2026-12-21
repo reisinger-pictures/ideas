@@ -87,8 +87,11 @@ wird bei jeder Gastseite, jedem Medium und jedem PDF erneut geprüft.*
 
 **E7 · Hintergrundarbeit sind Zeilen mit Lease.**
 Jobs sind persistent, idempotent (Dedupe-Schlüssel), haben ein Zeitlimit und begrenzte
-Wiederholungen. Ein abgestürzter Prozess hinterlässt keine halben Datensätze; nach dem Neustart
-läuft die Arbeit weiter. *Status: im Baum (`jobs/worker.go`, `store/jobs.go`).*
+Wiederholungen. Mehrere Slots führen Jobs parallel aus, pro Konto nur eine begrenzte Zahl;
+ein Circuit Breaker pro Job-Kind lässt einen dauerhaft fehlschlagenden Provider schnell
+scheitern, statt Slots zu blockieren. Ein abgestürzter Prozess hinterlässt keine halben
+Datensätze; nach dem Neustart läuft die Arbeit weiter. *Status: im Baum (`jobs/worker.go`,
+`store/jobs.go`).*
 
 **E8 · Zugriff beginnt immer beim Eigentümer.**
 Jedes private Objekt trägt `owner_id`; jede Abfrage filtert darauf und prüft auch bei erratenen
@@ -215,7 +218,7 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0006_link_candidates.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  (`0001_init.sql` bis `0007_job_owner_index.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
   Sessions, Benutzer, Linkkandidaten und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.

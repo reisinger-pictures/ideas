@@ -59,14 +59,23 @@ func run() error {
 	transcriber := &transcribe.Transcriber{Command: cfg.Transcribe.Command, ModelPath: cfg.Transcribe.ModelPath}
 
 	worker := &jobs.Worker{
-		Store:  st,
-		Lease:  2 * time.Minute,
-		Poll:   2 * time.Second,
-		Logger: logger,
+		Store:       st,
+		Lease:       2 * time.Minute,
+		Poll:        2 * time.Second,
+		Logger:      logger,
+		Slots:       cfg.Jobs.Slots,
+		MaxPerOwner: cfg.Jobs.PerOwner,
+		// A hanging provider is cut early; transcription keeps its long
+		// bound because it runs a local model.
+		KindTimeout: map[string]time.Duration{
+			jobs.KindLinkImport: time.Minute,
+			jobs.KindAIVariant:  90 * time.Second,
+			jobs.KindTranscribe: 12 * time.Minute,
+		},
 		Handlers: map[string]jobs.Handler{
-			"link-import": linkimport.Handler(linkimport.New(), st, importer),
-			"ai-variant":  ai.Handler(aiClient, st),
-			"transcribe":  transcribe.Handler(transcriber, st),
+			jobs.KindLinkImport: linkimport.Handler(linkimport.New(), st, importer),
+			jobs.KindAIVariant:  ai.Handler(aiClient, st),
+			jobs.KindTranscribe: transcribe.Handler(transcriber, st),
 		},
 	}
 	workerDone := make(chan struct{})

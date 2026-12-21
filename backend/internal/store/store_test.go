@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -421,7 +422,7 @@ func TestJobAndAssetSurviveCrash(t *testing.T) {
 	if err != nil || resumed.ID != job.ID || resumed.Attempts != 2 {
 		t.Fatalf("resume = %+v err=%v", resumed, err)
 	}
-	if err := restarted.CompleteJob(ctx, job.ID); err != nil {
+	if err := restarted.CompleteJob(ctx, job.ID, resumed.Attempts); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	done, err := restarted.Job(ctx, u.ID, job.ID)
@@ -473,7 +474,7 @@ func TestJobDedupeAndLeaseExpiry(t *testing.T) {
 	if reclaimed.ID != first.ID || reclaimed.Attempts != 2 {
 		t.Fatalf("expired lease was not reclaimed: %+v", reclaimed)
 	}
-	if err := st.CompleteJob(ctx, first.ID); err != nil {
+	if err := st.CompleteJob(ctx, first.ID, reclaimed.Attempts); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	if _, err := st.ClaimJob(ctx, time.Minute); !errors.Is(err, ErrNotFound) {
@@ -481,95 +482,185 @@ func TestJobDedupeAndLeaseExpiry(t *testing.T) {
 	}
 }
 
-func TestJobCountsArePerOwnerAndKind(t *testing.T) {
+// The fair claim lets owners take turns: an owner that already runs its
+// allowed job does not get a second one while another owner waits.
+func TestClaimJobFairSharesQueueBetweenOwners(t *testing.T) {
 	ctx := context.Background()
 	st := openTest(t)
-	alice := testUser(t, st, "counts-alice@example.test")
-	bob := testUser(t, st, "counts-bob@example.test")
+	a := testUser(t, st, "fair-a@example.test")
+	b := testUser(t, st, "fair-b@example.test")
+	for i := 0; i < 3; i++ {
+		if _, err := st.EnqueueJob(ctx, a.ID, "k", "", map[string]int{"i": i}); err != nil {
+			t.Fatalf("enqueue a: %v", err)
+		}
+	}
+	if _, err := st.EnqueueJob(ctx, b.ID, "k", "", map[string]int{"i": 0}); err != nil {
+		t.Fatalf("enqueue b: %v", err)
+	}
 
-	first, err := st.EnqueueJob(ctx, alice.ID, "ai-variant", "count-a1", map[string]string{})
+	first, err := st.ClaimJobFair(ctx, time.Minute, 1)
 	if err != nil {
-		t.Fatalf("enqueue: %v", err)
+		t.Fatalf("first claim: %v", err)
 	}
-	second, err := st.EnqueueJob(ctx, alice.ID, "ai-variant", "count-a2", map[string]string{})
+	second, err := st.ClaimJobFair(ctx, time.Minute, 1)
 	if err != nil {
-		t.Fatalf("enqueue: %v", err)
+		t.Fatalf("second claim: %v", err)
 	}
-	if _, err := st.EnqueueJob(ctx, bob.ID, "ai-variant", "count-b1", map[string]string{}); err != nil {
-		t.Fatalf("enqueue bob: %v", err)
+	if first.OwnerID == second.OwnerID {
+		t.Fatalf("owner %s took two jobs while another owner waited", first.OwnerID)
 	}
-	if _, err := st.EnqueueJob(ctx, alice.ID, "link-import", "count-a3", map[string]string{}); err != nil {
-		t.Fatalf("enqueue other kind: %v", err)
+	// Both owners run one job now: the per-owner cap holds the rest back.
+	if _, err := st.ClaimJobFair(ctx, time.Minute, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("per-owner cap must hold the queue, got %v", err)
 	}
-
-	if n, err := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); err != nil || n != 2 {
-		t.Fatalf("alice open = %d err=%v, want 2", n, err)
-	}
-	if n, err := st.CountOpenJobs(ctx, bob.ID, "ai-variant"); err != nil || n != 1 {
-		t.Fatalf("bob open = %d err=%v, want 1", n, err)
-	}
-
-	// Running jobs stay open, finished ones leave.
-	if _, err := st.DB.Exec(`UPDATE jobs SET status = 'running' WHERE id = ?`, first.ID); err != nil {
-		t.Fatalf("run job: %v", err)
-	}
-	if n, _ := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); n != 2 {
-		t.Fatalf("a running job must count as open, got %d", n)
-	}
-	if err := st.CompleteJob(ctx, second.ID); err != nil {
+	// Finishing a job frees its owner's slot.
+	if err := st.CompleteJob(ctx, first.ID, first.Attempts); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if n, _ := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); n != 1 {
-		t.Fatalf("after completion open = %d, want 1", n)
+	third, err := st.ClaimJobFair(ctx, time.Minute, 1)
+	if err != nil {
+		t.Fatalf("third claim: %v", err)
 	}
-
-	// The window counts every status by creation time and names the oldest.
-	since := time.Now().Add(-time.Hour)
-	n, oldest, err := st.CountJobsSince(ctx, alice.ID, "ai-variant", since)
-	if err != nil || n != 2 {
-		t.Fatalf("alice in window = %d err=%v, want 2", n, err)
-	}
-	if oldest.IsZero() || !oldest.After(since) {
-		t.Fatalf("oldest = %v, want inside the window", oldest)
-	}
-	if _, err := st.DB.Exec(`UPDATE jobs SET created_at = ? WHERE id = ?`,
-		FormatTime(time.Now().Add(-2*time.Hour)), first.ID); err != nil {
-		t.Fatalf("age job: %v", err)
-	}
-	n, _, err = st.CountJobsSince(ctx, alice.ID, "ai-variant", since)
-	if err != nil || n != 1 {
-		t.Fatalf("after ageing = %d err=%v, want 1", n, err)
-	}
-	// Bob's job never counts into Alice's window and vice versa.
-	if n, _, err := st.CountJobsSince(ctx, bob.ID, "ai-variant", since); err != nil || n != 1 {
-		t.Fatalf("bob in window = %d err=%v, want 1", n, err)
+	if third.OwnerID != first.OwnerID {
+		t.Fatalf("freed slot went to %s, want %s", third.OwnerID, first.OwnerID)
 	}
 }
 
-func TestOpenJobByDedupe(t *testing.T) {
+// Parallel claimers must never lease the same job twice.
+func TestClaimJobFairParallelClaimersNeverShareAJob(t *testing.T) {
 	ctx := context.Background()
 	st := openTest(t)
-	owner := testUser(t, st, "open-owner@example.test")
-	other := testUser(t, st, "open-other@example.test")
+	const n = 8
+	for i := 0; i < n; i++ {
+		u := testUser(t, st, fmt.Sprintf("parallel-%d@example.test", i))
+		if _, err := st.EnqueueJob(ctx, u.ID, "k", "", map[string]int{"i": i}); err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+	}
+	var wg sync.WaitGroup
+	ids := make(chan string, n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			j, err := st.ClaimJobFair(ctx, time.Minute, 1)
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- j.ID
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("parallel claim: %v", err)
+	}
+	seen := map[string]bool{}
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("job %s was claimed twice", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("claimed %d distinct jobs, want %d", len(seen), n)
+	}
+	if _, err := st.ClaimJobFair(ctx, time.Minute, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("all jobs are leased, got %v", err)
+	}
+}
 
-	job, err := st.EnqueueJob(ctx, owner.ID, "ai-variant", "open-key", map[string]string{})
+func TestRenewJobLease(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "renew@example.test")
+	job, err := st.EnqueueJob(ctx, u.ID, "k", "", map[string]string{})
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	open, err := st.OpenJobByDedupe(ctx, owner.ID, "open-key")
-	if err != nil || open.ID != job.ID {
-		t.Fatalf("open by dedupe = %+v err=%v", open, err)
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
 	}
-	// A dedupe key is owner-scoped.
-	if _, err := st.OpenJobByDedupe(ctx, other.ID, "open-key"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("foreign dedupe key = %v, want ErrNotFound", err)
+	if err := st.RenewJobLease(ctx, claimed.ID, claimed.Attempts, time.Hour); err != nil {
+		t.Fatalf("renew: %v", err)
 	}
-	// Only pending or running jobs are open.
-	if err := st.CompleteJob(ctx, job.ID); err != nil {
+	got, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if got.LeaseUntil <= claimed.LeaseUntil {
+		t.Fatalf("lease was not extended: %q -> %q", claimed.LeaseUntil, got.LeaseUntil)
+	}
+	// A finished job never gets a lease back.
+	if err := st.CompleteJob(ctx, job.ID, claimed.Attempts); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if _, err := st.OpenJobByDedupe(ctx, owner.ID, "open-key"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("finished job = %v, want ErrNotFound", err)
+	if err := st.RenewJobLease(ctx, job.ID, claimed.Attempts, time.Hour); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("renew finished = %v, want ErrLeaseLost", err)
+	}
+	done, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("done job: %v", err)
+	}
+	if done.LeaseUntil != "" {
+		t.Fatalf("done job got a lease back: %q", done.LeaseUntil)
+	}
+}
+
+// A stale attempt is fenced by its attempts token: after the lease expired
+// and another slot reclaimed the job, the old attempt can neither renew the
+// lease nor complete or fail the new run.
+func TestStaleAttemptCannotTouchANewerRun(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "fence@example.test")
+	job, err := st.EnqueueJob(ctx, u.ID, "k", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	first, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	// Simulate the lease expiring while the first attempt hangs.
+	if _, err := st.DB.Exec(`UPDATE jobs SET lease_until = ? WHERE id = ?`,
+		FormatTime(time.Now().Add(-time.Hour)), job.ID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	second, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("second claim: %v", err)
+	}
+	if second.Attempts != first.Attempts+1 {
+		t.Fatalf("second attempt = %d, want %d", second.Attempts, first.Attempts+1)
+	}
+
+	if err := st.CompleteJob(ctx, job.ID, first.Attempts); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale complete = %v, want ErrLeaseLost", err)
+	}
+	if err := st.FailJob(ctx, job.ID, first.Attempts, "stale failure"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale fail = %v, want ErrLeaseLost", err)
+	}
+	if err := st.RenewJobLease(ctx, job.ID, first.Attempts, time.Hour); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale renew = %v, want ErrLeaseLost", err)
+	}
+	if err := st.ReleaseJob(ctx, job.ID, first.Attempts, time.Now()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale release = %v, want ErrLeaseLost", err)
+	}
+	current, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if current.Status != "running" || current.Attempts != second.Attempts || current.LastError != "" {
+		t.Fatalf("stale attempt changed the new run: %+v", current)
+	}
+	// The current attempt still owns the job.
+	if err := st.CompleteJob(ctx, job.ID, second.Attempts); err != nil {
+		t.Fatalf("complete current: %v", err)
 	}
 }
 
@@ -884,5 +975,105 @@ func TestPublicationBlockedWhenAssetDeleted(t *testing.T) {
 	var n int
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM publication_assets WHERE publication_id = ?`, pub.ID).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("publication dependency = %d, err=%v", n, err)
+	}
+}
+
+func TestJobCountsArePerOwnerAndKind(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	alice := testUser(t, st, "counts-alice@example.test")
+	bob := testUser(t, st, "counts-bob@example.test")
+
+	first, err := st.EnqueueJob(ctx, alice.ID, "ai-variant", "count-a1", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	second, err := st.EnqueueJob(ctx, alice.ID, "ai-variant", "count-a2", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, err := st.EnqueueJob(ctx, bob.ID, "ai-variant", "count-b1", map[string]string{}); err != nil {
+		t.Fatalf("enqueue bob: %v", err)
+	}
+	if _, err := st.EnqueueJob(ctx, alice.ID, "link-import", "count-a3", map[string]string{}); err != nil {
+		t.Fatalf("enqueue other kind: %v", err)
+	}
+
+	if n, err := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); err != nil || n != 2 {
+		t.Fatalf("alice open = %d err=%v, want 2", n, err)
+	}
+	if n, err := st.CountOpenJobs(ctx, bob.ID, "ai-variant"); err != nil || n != 1 {
+		t.Fatalf("bob open = %d err=%v, want 1", n, err)
+	}
+
+	// Running jobs stay open, finished ones leave.
+	if _, err := st.DB.Exec(`UPDATE jobs SET status = 'running' WHERE id = ?`, first.ID); err != nil {
+		t.Fatalf("run job: %v", err)
+	}
+	if n, _ := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); n != 2 {
+		t.Fatalf("a running job must count as open, got %d", n)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil || claimed.ID != second.ID {
+		t.Fatalf("claim second = %+v err=%v", claimed, err)
+	}
+	if err := st.CompleteJob(ctx, claimed.ID, claimed.Attempts); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if n, _ := st.CountOpenJobs(ctx, alice.ID, "ai-variant"); n != 1 {
+		t.Fatalf("after completion open = %d, want 1", n)
+	}
+
+	// The window counts every status by creation time and names the oldest.
+	since := time.Now().Add(-time.Hour)
+	n, oldest, err := st.CountJobsSince(ctx, alice.ID, "ai-variant", since)
+	if err != nil || n != 2 {
+		t.Fatalf("alice in window = %d err=%v, want 2", n, err)
+	}
+	if oldest.IsZero() || !oldest.After(since) {
+		t.Fatalf("oldest = %v, want inside the window", oldest)
+	}
+	if _, err := st.DB.Exec(`UPDATE jobs SET created_at = ? WHERE id = ?`,
+		FormatTime(time.Now().Add(-2*time.Hour)), first.ID); err != nil {
+		t.Fatalf("age job: %v", err)
+	}
+	n, _, err = st.CountJobsSince(ctx, alice.ID, "ai-variant", since)
+	if err != nil || n != 1 {
+		t.Fatalf("after ageing = %d err=%v, want 1", n, err)
+	}
+	// Bob's job never counts into Alice's window and vice versa.
+	if n, _, err := st.CountJobsSince(ctx, bob.ID, "ai-variant", since); err != nil || n != 1 {
+		t.Fatalf("bob in window = %d err=%v, want 1", n, err)
+	}
+}
+
+func TestOpenJobByDedupe(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "open-owner@example.test")
+	other := testUser(t, st, "open-other@example.test")
+
+	job, err := st.EnqueueJob(ctx, owner.ID, "ai-variant", "open-key", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	open, err := st.OpenJobByDedupe(ctx, owner.ID, "open-key")
+	if err != nil || open.ID != job.ID {
+		t.Fatalf("open by dedupe = %+v err=%v", open, err)
+	}
+	// A dedupe key is owner-scoped.
+	if _, err := st.OpenJobByDedupe(ctx, other.ID, "open-key"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign dedupe key = %v, want ErrNotFound", err)
+	}
+	// Only pending or running jobs are open.
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil || claimed.ID != job.ID {
+		t.Fatalf("claim = %+v err=%v", claimed, err)
+	}
+	if err := st.CompleteJob(ctx, claimed.ID, claimed.Attempts); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if _, err := st.OpenJobByDedupe(ctx, owner.ID, "open-key"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("finished job = %v, want ErrNotFound", err)
 	}
 }

@@ -210,6 +210,8 @@ Container lauscht der Server immer auf `:8080`.
 | `IDEAS_SESSION_TTL` | App | Gültigkeit der Sitzung (Standard 7 Tage) |
 | `IDEAS_AI_MAX_PENDING_PER_USER` | App | maximal gleichzeitig offene KI-Jobs pro Konto (Standard 3); darüber HTTP 429 mit `Retry-After` |
 | `IDEAS_AI_REQUESTS_PER_HOUR` | App | maximal gestartete KI-Jobs pro Konto und Stunde (Standard 30); darüber HTTP 429 mit `Retry-After` |
+| `IDEAS_JOB_SLOTS` | App | parallel laufende Hintergrund-Jobs (Standard 3, erlaubt 1–16) |
+| `IDEAS_JOB_PER_OWNER` | App | gleichzeitige Jobs eines Kontos (Standard 1, erlaubt 1–`IDEAS_JOB_SLOTS`); hält ein Konto davon ab, alle Slots zu belegen |
 | Body-Limit des Proxys | Caddy | mindestens Upload-Limit plus Multipart-Overhead |
 | Lese-/Schreib-Timeouts | Caddy | großzügig für große Bilder und PDF; lange Arbeit läuft als Job |
 
