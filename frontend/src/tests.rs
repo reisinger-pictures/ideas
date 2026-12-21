@@ -790,6 +790,32 @@ fn leaving_with_an_unsaved_file_note_asks_and_discards_on_choice() {
 }
 
 #[test]
+fn ai_tag_suggestions_can_be_taken_over() {
+    let mut state = ready_state();
+    state.route = Route::Idea("idea_1".to_owned());
+    state.detail_seq = 1;
+    let detail = IdeaDetail {
+        idea: idea("idea_1", "Titel"),
+        role: "owner".to_owned(),
+        ai_results: vec![AIResult {
+            id: "ai_1".to_owned(),
+            revision: 1,
+            kind: "tags".to_owned(),
+            content: r#"{"tags":["Nebel","Wald"]}"#.to_owned(),
+            created_at: String::new(),
+        }],
+        ..IdeaDetail::default()
+    };
+    assert!(state.apply_idea(1, Ok(detail)));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("tags-adjust").is_some());
+    press(&mut rt, "tags-adjust");
+    assert!(rt.state.detail_tags.text.contains("Nebel"));
+    assert!(rt.state.detail_tags.text.contains("Wald"));
+}
+
+#[test]
 fn archiving_saves_the_flag_and_the_archived_filter_lists_it() {
     let mut rt = runtime(detail_state());
     rt.frame(0.0);

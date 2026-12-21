@@ -1946,6 +1946,39 @@ fn tags_editor(
         // Quick picks: what the account used lately, without repeating tags
         // that already stand in the input.
         let current = split_tags(&state.detail_tags.text);
+        // Tag suggestions from the AI results, offered in place instead of
+        // hiding them further down the page.
+        let mut suggested: Vec<String> = Vec::new();
+        for result in detail.ai_results.iter().filter(|r| r.kind == "tags") {
+            for tag in result.suggestions() {
+                if !current.contains(&tag) && !suggested.contains(&tag) {
+                    suggested.push(tag);
+                }
+            }
+        }
+        if !suggested.is_empty() {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(format!("{} Tags vorgeschlagen", suggested.len()))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .grow(1.0),
+                    )
+                    .child(
+                        chip("tags-adjust", "Anpassen", false, t, dark)
+                            .label("Vorgeschlagene Tags übernehmen")
+                            .on_press(move |s: &mut State| {
+                                for tag in &suggested {
+                                    s.add_detail_tag(tag);
+                                }
+                            }),
+                    ),
+            );
+        }
         let recent: Vec<String> = state
             .recent_tag_choices()
             .into_iter()
