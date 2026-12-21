@@ -4,6 +4,6 @@ resolver = "3"
 
 [workspace.dependencies]
 # Rune is consumed from git, pinned to one revision so every build sees the same APIs.
-rune = { git = "https://github.com/anomalyco/rune", rev = "ded91a94468fb9313a19a39819ce45cb1a59c0ae" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1" }
 # Must match the wasm-bindgen CLI version Rune's lockfile uses.
 wasm-bindgen = "=0.2.129"
