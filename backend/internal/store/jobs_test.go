@@ -3,14 +3,20 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io/fs"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
 // dedupeMigration is the migration that scopes the job dedupe key to its
 // owner. The upgrade tests build a database as it looked before it.
 const dedupeMigration = "0009_jobs_dedupe_owner.sql"
+
+// resultMigration is the migration that makes a job result unique per idea,
+// revision and kind. The upgrade test builds a database as it looked before it.
+const resultMigration = "0010_ai_results_unique.sql"
 
 // legacyStore creates a data directory with a database that has every
 // migration before `before` applied and recorded, then runs seed on it. A
@@ -281,5 +287,126 @@ func TestRequeueJobOnlyTouchesOwnJob(t *testing.T) {
 	}
 	if untouched.Status != "done" || untouched.Payload != `{"owner":"a"}` {
 		t.Fatalf("requeue of b changed a: %+v", untouched)
+	}
+}
+
+// A database with duplicate results keeps exactly the newest row per idea,
+// revision and kind when 0010 adds the unique index; every other row stays.
+func TestAIResultMigrationKeepsNewestResult(t *testing.T) {
+	dir := legacyStore(t, resultMigration, func(db *sql.DB) {
+		seedUser(t, db, "user_a")
+		if _, err := db.Exec(`INSERT INTO ideas (id, owner_id, created_at, updated_at)
+			VALUES ('idea_a', 'user_a', ?, ?)`, Now(), Now()); err != nil {
+			t.Fatalf("seed idea: %v", err)
+		}
+		seedAIResult := func(id string, revision int, kind, content, created string) {
+			if _, err := db.Exec(`INSERT INTO ai_results (id, idea_id, revision, kind, content, created_at)
+				VALUES (?, 'idea_a', ?, ?, ?, ?)`, id, revision, kind, content, created); err != nil {
+				t.Fatalf("seed ai result %s: %v", id, err)
+			}
+		}
+		// Two summaries for revision 1: the newer one wins.
+		seedAIResult("ai_old", 1, "summary", "old", "2026-01-01T00:00:00.000000000Z")
+		seedAIResult("ai_new", 1, "summary", "new", "2026-02-01T00:00:00.000000000Z")
+		// A single transcript is untouched.
+		seedAIResult("ai_transcript", 1, "transcript", "one", "2026-01-15T00:00:00.000000000Z")
+		// The same kind on another revision is a different result.
+		seedAIResult("ai_next_revision", 2, "summary", "next", "2026-01-20T00:00:00.000000000Z")
+		// Equal timestamps fall back to the row inserted last.
+		seedAIResult("ai_tie_first", 1, "variant", "first", "2026-03-01T00:00:00.000000000Z")
+		seedAIResult("ai_tie_last", 1, "variant", "last", "2026-03-01T00:00:00.000000000Z")
+	})
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("upgrade store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var total int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ai_results`).Scan(&total); err != nil {
+		t.Fatalf("count results: %v", err)
+	}
+	if total != 4 {
+		t.Fatalf("ai_results after the migration = %d, want 4 (only duplicates dropped)", total)
+	}
+	for _, want := range []struct {
+		revision      int
+		kind, content string
+	}{
+		{1, "summary", "new"},
+		{1, "transcript", "one"},
+		{2, "summary", "next"},
+		{1, "variant", "last"},
+	} {
+		var content string
+		if err := st.DB.QueryRow(`SELECT content FROM ai_results WHERE idea_id = 'idea_a' AND revision = ? AND kind = ?`,
+			want.revision, want.kind).Scan(&content); err != nil {
+			t.Fatalf("read %s on revision %d: %v", want.kind, want.revision, err)
+		}
+		if content != want.content {
+			t.Fatalf("%s on revision %d = %q, want %q", want.kind, want.revision, content, want.content)
+		}
+	}
+
+	// The index rejects a second row for the same key.
+	if _, err := st.DB.Exec(`INSERT INTO ai_results (id, idea_id, revision, kind, content, created_at)
+		VALUES ('ai_dup', 'idea_a', 1, 'summary', 'dup', ?)`, Now()); err == nil {
+		t.Fatal("a duplicate result was accepted, want a unique constraint")
+	}
+}
+
+// Parallel retries of a job write one result row: the unique index and the
+// upsert make SaveAIResultOnce idempotent even when two attempts overlap.
+func TestSaveAIResultOnceIsUniqueUnderParallelWrites(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "ai-once@example.test")
+	idea, err := st.CreateIdea(ctx, u.ID, "Parallel results", "", "")
+	if err != nil {
+		t.Fatalf("create idea: %v", err)
+	}
+
+	const writers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs <- st.SaveAIResultOnce(ctx, idea.ID, 1, "summary", fmt.Sprintf("content-%d", i))
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("parallel save: %v", err)
+		}
+	}
+
+	count := func() int {
+		var n int
+		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ai_results
+			WHERE idea_id = ? AND revision = 1 AND kind = 'summary'`, idea.ID).Scan(&n); err != nil {
+			t.Fatalf("count results: %v", err)
+		}
+		return n
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("ai_results rows after parallel writes = %d, want 1", n)
+	}
+
+	// A later retry updates the row instead of adding one.
+	if err := st.SaveAIResultOnce(ctx, idea.ID, 1, "summary", "final"); err != nil {
+		t.Fatalf("retry save: %v", err)
+	}
+	var content string
+	if err := st.DB.QueryRow(`SELECT content FROM ai_results
+		WHERE idea_id = ? AND revision = 1 AND kind = 'summary'`, idea.ID).Scan(&content); err != nil {
+		t.Fatalf("read result: %v", err)
+	}
+	if n := count(); n != 1 || content != "final" {
+		t.Fatalf("after the retry rows = %d content = %q, want 1/final", n, content)
 	}
 }

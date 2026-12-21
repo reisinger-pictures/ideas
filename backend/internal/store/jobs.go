@@ -266,24 +266,19 @@ func (s *Store) SaveAIResult(ctx context.Context, ideaID string, revision int, k
 }
 
 // SaveAIResultOnce keeps job-produced results idempotent: a retried job
-// replaces its earlier result for the same revision and kind instead of
-// stacking duplicates.
+// updates its earlier result for the same revision and kind instead of
+// stacking duplicates. The unique index on (idea_id, revision, kind) makes
+// parallel writes end in exactly one row; the row id stays stable and only
+// the content and its timestamp move to the latest write.
 func (s *Store) SaveAIResultOnce(ctx context.Context, ideaID string, revision int, kind, content string) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM ai_results WHERE idea_id = ? AND revision = ? AND kind = ?`, ideaID, revision, kind); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+	_, err := s.DB.ExecContext(ctx, `
 		INSERT INTO ai_results (id, idea_id, revision, kind, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`, NewID("ai_"), ideaID, revision, kind, content, Now()); err != nil {
-		return err
-	}
-	return tx.Commit()
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (idea_id, revision, kind) DO UPDATE SET
+			content = excluded.content,
+			created_at = excluded.created_at`,
+		NewID("ai_"), ideaID, revision, kind, content, Now())
+	return err
 }
 
 func (s *Store) AIResults(ctx context.Context, ownerID, ideaID string) ([]map[string]any, error) {
