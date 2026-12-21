@@ -2637,6 +2637,10 @@ fn leaving_the_plan_returns_focus_to_the_selection_bar() {
     // selection bar, not the "Moodboard zusammenstellen" toggle.
     assert!(rt.find("select-mode").is_none());
     rt.click("back");
+    // The selection bar reappears with the next frame; the focus request
+    // resolves once its target is shown.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.route, Route::Inbox);
     assert!(rt.state.selecting);
     assert_eq!(focused_key(&rt).as_deref(), Some("plan-open"));

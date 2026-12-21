@@ -1396,14 +1396,15 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
                     }),
                 )
                 .child(
-                    action("plan-open", "Regieplan", selected > 0, false, t, dark).on_press(
-                        |s: &mut State, tx: &mut Tx| {
+                    action("plan-open", "Regieplan", selected > 0, false, t, dark)
+                        // Focusable while it can act: leaving the plan returns here.
+                        .focusable(selected > 0)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             s.open_plan();
                             // The plan replaces the selection bar: focus enters
                             // its first field.
                             focus_after(tx, "plan-constraints");
-                        },
-                    ),
+                        }),
                 ),
         );
     if let Some(error) = &state.moodboard_error {
