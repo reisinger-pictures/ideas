@@ -11,10 +11,10 @@ use rune::{ElementInfo, Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEd
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, PendingShare, PrepItem, Publication, Published, Route,
-    Section, Session, Source, User, split_tags,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, DirectingPlan, Grant,
+    GuestSelection, INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited,
+    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, PlanQuestion, PlanStep,
+    PrepItem, Publication, Published, Route, Section, Session, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -2510,6 +2510,114 @@ fn selection_mode_collects_ideas_for_a_moodboard() {
     assert!(!rt.state.selecting);
     assert!(rt.state.selected_ideas.is_empty());
     assert_eq!(rt.state.route, Route::Board("board_9".to_owned()));
+}
+
+#[test]
+fn directing_plan_uses_the_selection_and_applies_scoped_answers() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand"), idea("idea_2", "Hafen")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_2");
+    state.toggle_idea_selected("idea_1");
+    state
+        .plan_constraints
+        .replace_text(" Goldene Stunde \n\nkeine Drohne ".to_owned());
+    state.plan_exclusions.replace_text("kein Stativ".to_owned());
+    state
+        .plan_instruction
+        .replace_text(" Ruhige Serie ".to_owned());
+
+    let request = state.plan_request().expect("request");
+    assert_eq!(
+        request.idea_ids,
+        vec!["idea_1".to_owned(), "idea_2".to_owned()]
+    );
+    assert_eq!(request.constraints, vec!["Goldene Stunde", "keine Drohne"]);
+    assert_eq!(request.exclusions, vec!["kein Stativ"]);
+    assert_eq!(request.instruction, "Ruhige Serie");
+
+    state.generate_plan();
+    assert!(state.plan_busy);
+    assert_eq!(state.route, Route::Plan);
+    let seq = state.plan_seq;
+    let plan = DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Widerspruch: mit Hut und ohne Hut".to_owned(),
+            kind: "conflict".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        ..DirectingPlan::default()
+    };
+    assert!(!state.apply_plan(seq.saturating_sub(1), Ok(plan.clone())));
+    assert!(state.plan_busy, "a stale answer changes nothing");
+    assert!(state.apply_plan(seq, Ok(plan)));
+    assert!(!state.plan_busy);
+    assert!(matches!(&state.plan, Load::Ready(_)));
+
+    state.close_plan();
+    assert_eq!(state.route, Route::Inbox);
+    assert_eq!(state.selected_ideas.len(), 2, "closing keeps the selection");
+}
+
+#[test]
+fn a_failed_plan_shows_the_message_and_keeps_the_selection() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.generate_plan();
+    let seq = state.plan_seq;
+
+    assert!(state.apply_plan(seq, Err(ApiError::Server)));
+    match &state.plan {
+        Load::Failed(message) => assert_eq!(message, &ApiError::Server.message()),
+        other => panic!("plan = {other:?}"),
+    }
+    assert_eq!(state.selected_ideas.len(), 1);
+    assert_eq!(state.route, Route::Plan);
+}
+
+#[test]
+fn plan_view_offers_the_requirement_inputs_and_starts_the_request() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    state.plan = Load::Ready(DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            description: "Gegenlicht am Meer.".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Welches Objektiv?".to_owned(),
+            kind: "open".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        checklist: vec!["Akkus laden".to_owned()],
+        ..DirectingPlan::default()
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert!(rt.find("plan").is_some());
+    assert!(rt.find("plan-constraints").is_some());
+    assert!(rt.find("plan-exclusions").is_some());
+    assert!(rt.find("plan-instruction").is_some());
+    press(&mut rt, "plan-create");
+    assert!(rt.state.plan_busy);
+    assert_eq!(rt.state.route, Route::Plan);
 }
 
 #[test]

@@ -12,11 +12,12 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
-    INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
-    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, PrepItem, PrepSubmission,
-    Published, Route, SCREEN_DESKTOP, Section, Session, Source, User, expired_at,
-    format_price_cents, parse_price_cents, parse_quantity, screen_class, split_tags, status_label,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, DirectingPlan,
+    Grant, INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
+    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, PlanRequest, PrepItem,
+    PrepSubmission, Published, Route, SCREEN_DESKTOP, Section, Session, Source, User, expired_at,
+    format_price_cents, parse_price_cents, parse_quantity, screen_class, split_lines, split_tags,
+    status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -492,6 +493,15 @@ pub struct State {
     pub moodboard_busy: bool,
     pub moodboard_seq: u64,
     pub moodboard_error: Option<String>,
+    /// The directing plan of the current selection and the inputs it is built
+    /// from. The plan is derived, never stored: it always reflects the ideas
+    /// and images as they are now.
+    pub plan: Load<DirectingPlan>,
+    pub plan_seq: u64,
+    pub plan_busy: bool,
+    pub plan_instruction: TextEdit,
+    pub plan_constraints: TextEdit,
+    pub plan_exclusions: TextEdit,
     pub publication: Option<Published>,
     pub publication_revoked: bool,
     /// The share settings are expanded; a published board leads with its guest view.
@@ -677,6 +687,12 @@ impl Default for State {
             moodboard_busy: false,
             moodboard_seq: 0,
             moodboard_error: None,
+            plan: Load::Idle,
+            plan_seq: 0,
+            plan_busy: false,
+            plan_instruction: TextEdit::new(""),
+            plan_constraints: TextEdit::new(""),
+            plan_exclusions: TextEdit::new(""),
             publication: None,
             publication_revoked: false,
             publication_more_open: false,
@@ -889,6 +905,12 @@ impl State {
         self.selected_ideas.clear();
         self.selected_snapshots.clear();
         self.moodboard_busy = false;
+        self.plan = Load::Idle;
+        self.plan_busy = false;
+        self.plan_seq = self.plan_seq.wrapping_add(1);
+        self.plan_instruction.clear();
+        self.plan_constraints.clear();
+        self.plan_exclusions.clear();
         self.reset_ai();
         self.reset_board_drafts();
         // The queue and the draft are account-bound: hide them at once. Their
@@ -4319,6 +4341,71 @@ impl State {
         true
     }
 
+    // --- directing plan from a selection ----------------------------------
+
+    /// Opens the plan view for the current selection; nothing is requested
+    /// until "Regieplan erstellen" is pressed, so requirements can be typed
+    /// first.
+    pub fn open_plan(&mut self) {
+        if self.selected_ideas.is_empty() {
+            return;
+        }
+        self.route = Route::Plan;
+        self.plan = Load::Idle;
+    }
+
+    /// Leaves the plan view. The selection stays, so it can be reopened.
+    pub fn close_plan(&mut self) {
+        self.route = Route::Inbox;
+        self.plan = Load::Idle;
+        self.plan_busy = false;
+        self.plan_seq = Self::next(&mut self.plan_seq);
+    }
+
+    /// The request of the current selection and the plan inputs, if any idea
+    /// is selected.
+    pub fn plan_request(&self) -> Option<PlanRequest> {
+        let ideas = self.selected_ideas();
+        if ideas.is_empty() {
+            return None;
+        }
+        Some(PlanRequest {
+            idea_ids: ideas.iter().map(|idea| idea.id.clone()).collect(),
+            constraints: split_lines(&self.plan_constraints.text),
+            exclusions: split_lines(&self.plan_exclusions.text),
+            instruction: self.plan_instruction.text.trim().to_owned(),
+        })
+    }
+
+    /// Asks the server for a plan of the selected ideas.
+    pub fn generate_plan(&mut self) {
+        if self.plan_busy {
+            return;
+        }
+        let Some(request) = self.plan_request() else {
+            return;
+        };
+        self.plan_seq = Self::next(&mut self.plan_seq);
+        self.plan_busy = true;
+        self.plan = Load::Loading;
+        self.route = Route::Plan;
+        api::create_directing_plan(self, request);
+    }
+
+    /// Applies one plan answer. A stale answer changes nothing.
+    pub fn apply_plan(&mut self, seq: u64, result: Result<DirectingPlan, ApiError>) -> bool {
+        if seq != self.plan_seq {
+            return false;
+        }
+        self.plan_busy = false;
+        match result {
+            Ok(plan) => self.plan = Load::Ready(plan),
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.plan = Load::Failed(err.message()),
+        }
+        true
+    }
+
     pub fn create_board(&mut self) {
         let Some(idea) = self.detail.ready().map(|detail| detail.idea.clone()) else {
             return;
@@ -4676,6 +4763,7 @@ impl State {
         match &self.route {
             Route::Inbox => "Ideen",
             Route::Boards => "Moodboards",
+            Route::Plan => "Regieplan",
             Route::Idea(_) => "Idee",
             Route::Board(_) => "Moodboard",
         }

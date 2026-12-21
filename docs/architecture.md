@@ -214,6 +214,7 @@ registrierten Pfade:
 | Linkimport | Link abrufen, Status, Bildkandidaten ansehen, auswählen, verwerfen | Eigentümer |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
+| Regie | Regieplan aus mehreren Ideen mit Reihenfolge, Beschreibungen, Fragen und Checkliste (`POST /api/directing-plans`) | angemeldetes Konto, eigentümer- oder freigabebegrenzt |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
 | Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
 | Shootingvorbereitung | Listen lesen und ändern (`/api/ideas/{id}/prep`), Einkaufsliste als PDF (`/api/ideas/{id}/prep/shopping.pdf`) | Eigentümer ändert und druckt; Leser liest ohne Kosten |
@@ -240,12 +241,13 @@ Vorhanden:
 - `backend/internal/api` – HTTP-Router (`cmd/server`), eigentümergebundene Endpunkte für Ideen,
   Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/` und `/i/`, PDF und
   Share-Target-Fallback.
-- `backend/internal/publication`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` – unveränderliche
-  Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer
-  Linkimport und der Lease-basierte Job-Runner.
+- `backend/internal/publication`, `pdf`, `ai`, `directing`, `transcribe`, `linkimport`, `jobs` –
+  unveränderliche Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, Regiepläne aus
+  mehreren Ideen, lokale Transkription, SSRF-sicherer Linkimport und der Lease-basierte
+  Job-Runner.
 - `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen und
-  Linkimport-Auswahl, Moodboards, Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und
-  Anbindung an die API.
+  Linkimport-Auswahl, Moodboards, Regieplan aus der Auswahl, Freigeben/Widerrufen, PDF) mit
+  nativen Headless-Tests und Anbindung an die API.
 - `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger

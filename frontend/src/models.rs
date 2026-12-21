@@ -1572,6 +1572,8 @@ pub enum Route {
     #[default]
     Inbox,
     Boards,
+    /// The directing plan of the current selection.
+    Plan,
     Idea(String),
     Board(String),
 }
@@ -1631,6 +1633,152 @@ impl IdeaFilter {
         let separator = if base.is_empty() { '?' } else { '&' };
         format!("{base}{separator}limit={limit}&offset={offset}")
     }
+}
+
+/// The body of `POST /api/directing-plans`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanRequest {
+    pub idea_ids: Vec<String>,
+    pub constraints: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub instruction: String,
+}
+
+impl PlanRequest {
+    pub fn to_value(&self) -> Value {
+        object([
+            entry("idea_ids", strings_value(&self.idea_ids)),
+            entry("constraints", strings_value(&self.constraints)),
+            entry("exclusions", strings_value(&self.exclusions)),
+            entry("instruction", Value::String(self.instruction.clone())),
+        ])
+    }
+}
+
+/// A JSON array of strings.
+fn strings_value(items: &[String]) -> Value {
+    Value::Array(items.iter().cloned().map(Value::String).collect())
+}
+
+/// One idea in the running order of a directing plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanStep {
+    pub position: i32,
+    pub idea_id: String,
+    pub title: String,
+    pub description: String,
+    pub image_ids: Vec<String>,
+}
+
+impl FromJson for PlanStep {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            position: i32_field(value, "position"),
+            idea_id: string_field(value, "idea_id"),
+            title: string_field(value, "title"),
+            description: string_field(value, "description"),
+            image_ids: string_array(value, "image_ids"),
+        })
+    }
+}
+
+/// One open point of a plan. `kind` is "open" or "conflict"; a conflict
+/// carries the two confirmed lines that contradict each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanQuestion {
+    pub text: String,
+    pub kind: String,
+    pub idea_id: String,
+    pub constraints: Vec<String>,
+}
+
+impl FromJson for PlanQuestion {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            text: string_field(value, "text"),
+            kind: string_field(value, "kind"),
+            idea_id: string_field(value, "idea_id"),
+            constraints: string_array(value, "constraints"),
+        })
+    }
+}
+
+impl PlanQuestion {
+    pub fn is_conflict(&self) -> bool {
+        self.kind == "conflict"
+    }
+
+    /// German marker: an unresolved contradiction is never shown as a plain
+    /// note.
+    pub fn label(&self) -> &'static str {
+        if self.is_conflict() {
+            "Widerspruch"
+        } else {
+            "Offene Frage"
+        }
+    }
+}
+
+/// A directing plan from several ideas (`POST /api/directing-plans`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectingPlan {
+    pub title: String,
+    pub instruction: String,
+    pub steps: Vec<PlanStep>,
+    pub questions: Vec<PlanQuestion>,
+    pub checklist: Vec<String>,
+    pub constraints: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub warning: String,
+    pub ai: bool,
+}
+
+impl FromJson for DirectingPlan {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            title: string_field(value, "title"),
+            instruction: string_field(value, "instruction"),
+            steps: value
+                .get("steps")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            questions: value
+                .get("questions")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            checklist: string_array(value, "checklist"),
+            constraints: string_array(value, "constraints"),
+            exclusions: string_array(value, "exclusions"),
+            warning: string_field(value, "warning"),
+            ai: bool_field(value, "ai"),
+        })
+    }
+}
+
+impl DirectingPlan {
+    /// Every picture the plan references.
+    pub fn image_count(&self) -> usize {
+        self.steps.iter().map(|step| step.image_ids.len()).sum()
+    }
+
+    /// Contradictions that still need a decision.
+    pub fn conflict_count(&self) -> usize {
+        self.questions
+            .iter()
+            .filter(|question| question.is_conflict())
+            .count()
+    }
+}
+
+/// Splits a multi-line input into trimmed, non-empty lines.
+pub fn split_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Width in view points below which the window counts as a phone layout.
@@ -1806,6 +1954,57 @@ mod tests {
         assert_eq!(
             filter.page_query_string(50, 100),
             "?status=inbox&archived=true&favorite=true&tag=Meer%20%26%20See&q=Meer%20%26%20See&limit=50&offset=100"
+        );
+    }
+
+    #[test]
+    fn directing_plan_parses_marked_questions_and_serializes_the_request() {
+        let plan: DirectingPlan = parse_json(
+            r#"{
+                "title": "Regieplan",
+                "instruction": "Ruhig",
+                "steps": [
+                    {"position": 1, "idea_id": "idea_1", "title": "Strand", "description": "Gegenlicht", "image_ids": ["asset_1", "asset_2"]},
+                    {"position": 2, "idea_id": "idea_2", "title": "Hafen", "description": "Blau"}
+                ],
+                "questions": [
+                    {"text": "Welches Objektiv?", "kind": "open"},
+                    {"text": "Widerspruch: mit Hut und ohne Hut", "kind": "conflict", "constraints": ["mit Hut", "ohne Hut"]}
+                ],
+                "checklist": ["Akkus laden"],
+                "constraints": ["Goldene Stunde"],
+                "exclusions": ["keine Drohne"],
+                "warning": "",
+                "ai": true
+            }"#,
+        )
+        .expect("plan");
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.image_count(), 2);
+        assert_eq!(plan.conflict_count(), 1);
+        assert!(plan.questions[0].label() == "Offene Frage");
+        assert!(plan.questions[1].is_conflict());
+        assert_eq!(plan.questions[1].label(), "Widerspruch");
+        assert_eq!(plan.questions[1].constraints, vec!["mit Hut", "ohne Hut"]);
+        assert!(plan.ai);
+
+        let request = PlanRequest {
+            idea_ids: vec!["idea_1".to_owned(), "idea_2".to_owned()],
+            constraints: vec!["Goldene Stunde".to_owned()],
+            exclusions: vec!["keine Drohne".to_owned()],
+            instruction: "Ruhig".to_owned(),
+        };
+        let json = to_json(&request.to_value()).expect("json");
+        assert!(json.contains(r#""idea_ids":["idea_1","idea_2"]"#));
+        assert!(json.contains(r#""constraints":["Goldene Stunde"]"#));
+        assert!(json.contains(r#""instruction":"Ruhig""#));
+    }
+
+    #[test]
+    fn split_lines_trims_and_drops_empty_lines() {
+        assert_eq!(
+            split_lines(" Goldene Stunde \n\n keine Drohne\r\n"),
+            vec!["Goldene Stunde", "keine Drohne"]
         );
     }
 

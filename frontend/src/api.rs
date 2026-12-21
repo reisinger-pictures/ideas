@@ -211,10 +211,10 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
-        INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job, LayoutSettings,
-        LinkStatus, Me, MoodboardPlan, PendingShare, PrepItem, Published, TRANSCRIPT_KIND, entry,
-        object, to_json,
+        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, DirectingPlan,
+        FromJson, Grant, INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job,
+        LayoutSettings, LinkStatus, Me, MoodboardPlan, PendingShare, PlanRequest, PrepItem,
+        Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -392,7 +392,6 @@ mod web {
     struct LayoutEnvelope {
         layout: LayoutSettings,
     }
-
     impl FromJson for LayoutEnvelope {
         fn from_json(value: &Value) -> Result<Self, String> {
             // A 200 without the layout is not a default layout: treating it as
@@ -402,6 +401,23 @@ mod web {
                 .ok_or_else(|| "missing layout".to_owned())?;
             Ok(Self {
                 layout: LayoutSettings::from_json(layout)?,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct PlanEnvelope {
+        plan: DirectingPlan,
+    }
+
+    impl FromJson for PlanEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                plan: value
+                    .get("plan")
+                    .map(DirectingPlan::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
             })
         }
     }
@@ -1079,6 +1095,30 @@ mod web {
         Ok(parse::<BoardEnvelope>(&raw)?.board)
     }
 
+    /// Asks the server for a directing plan of the selected ideas.
+    pub fn create_directing_plan(state: &mut State, request: PlanRequest) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.plan_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = create_directing_plan_task(&csrf, request).await;
+            handle.update_if(move |s, _| s.apply_plan(seq, result));
+        });
+    }
+
+    async fn create_directing_plan_task(
+        csrf: &str,
+        request: PlanRequest,
+    ) -> Result<DirectingPlan, ApiError> {
+        let body = to_json(&request.to_value()).map_err(|_| ApiError::Parse)?;
+        let raw = send("POST", "/api/directing-plans", Some(csrf), Some(body), None).await?;
+        Ok(parse::<PlanEnvelope>(&raw)?.plan)
+    }
+
     pub fn publish_board(
         state: &mut State,
         id: &str,
@@ -1578,19 +1618,22 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, delete_prep,
-    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
-    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
-    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
-    revoke_publication, save_board, save_capture, save_comment, save_idea, save_layout, save_prep,
-    save_tags, set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, approve_yellow, create_board, create_directing_plan, create_grant,
+    create_invitation, create_moodboard, delete_asset, delete_board, delete_dictation_asset,
+    delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_feedback, load_idea, load_ideas,
+    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
+    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_layout, save_prep, save_tags, set_idea_favorite, start_dictation, start_link_import,
+    upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{CaptureSubmission, State};
-    use crate::models::{AssetComment, BoardContent, LayoutSettings, MoodboardPlan, PendingShare};
+    use crate::models::{
+        AssetComment, BoardContent, LayoutSettings, MoodboardPlan, PendingShare, PlanRequest,
+    };
 
     pub fn load_me(_: &mut State, _: u64) {}
     pub fn load_layout(_: &mut State, _: &str, _: u64) {}
@@ -1618,6 +1661,7 @@ mod native {
     pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
     pub fn delete_board(_: &mut State, _: &str) {}
     pub fn create_moodboard(_: &mut State, _: MoodboardPlan) {}
+    pub fn create_directing_plan(_: &mut State, _: PlanRequest) {}
     pub fn publish_board(_: &mut State, _: &str, _: String, _: i32, _: String, _: String) {}
     pub fn revoke_publication(_: &mut State, _: &str) {}
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
@@ -1635,13 +1679,14 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, delete_prep,
-    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
-    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
-    load_publications, poll_link_status_now, publish_board, request_ai, revoke_grant,
-    revoke_publication, save_board, save_capture, save_comment, save_idea, save_layout, save_prep,
-    save_tags, set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, approve_yellow, create_board, create_directing_plan, create_grant,
+    create_invitation, create_moodboard, delete_asset, delete_board, delete_dictation_asset,
+    delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_feedback, load_idea, load_ideas,
+    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
+    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_layout, save_prep, save_tags, set_idea_favorite, start_dictation, start_link_import,
+    upload_link_screenshot,
 };
 
 #[cfg(test)]

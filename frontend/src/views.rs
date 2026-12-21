@@ -7,9 +7,10 @@ use rune::{
 };
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, PREP_KINDS,
-    PrepGroup, PrepItem, Route, STATUS_EDIT, STATUS_FILTERS, Session, Source, format_price_cents,
-    percent_encode, prep_groups, split_tags, status_label, template_label,
+    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, DirectingPlan, Grant, Idea, LinkCandidate, Load,
+    PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route, STATUS_EDIT, STATUS_FILTERS, Session,
+    Source, format_price_cents, percent_encode, prep_groups, split_tags, status_label,
+    template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -173,6 +174,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             let route = match &state.route {
                 Route::Inbox => inbox_view(state, cx, t, dark),
                 Route::Boards => boards_view(state, t, dark),
+                Route::Plan => plan_view(state, t, dark),
                 Route::Idea(_) => idea_view(state, cx, t, dark),
                 Route::Board(_) => board_view(state, cx.env().scale, t, dark),
             };
@@ -257,6 +259,10 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
                     Route::Boards => {
                         s.close_detail();
                         focus_after(tx, "open-boards");
+                    }
+                    Route::Plan => {
+                        s.close_plan();
+                        focus_after(tx, "select-mode");
                     }
                     Route::Inbox => {}
                 })
@@ -1347,12 +1353,312 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
                         s.generate_moodboard();
                         focus_after(tx, "board-title");
                     }),
+                )
+                .child(
+                    action("plan-open", "Regieplan", selected > 0, false, t, dark)
+                        .on_press(|s: &mut State| s.open_plan()),
                 ),
         );
     if let Some(error) = &state.moodboard_error {
         card = card.child(error_line(error, dark));
     }
     card
+}
+
+/// The directing plan: requirement inputs, then the order with descriptions,
+/// the marked questions and the checklist. The plan is derived on the server
+/// from the current ideas, so it never names a deleted idea or blocked image.
+fn plan_view(state: &State, t: Theme, dark: bool) -> El {
+    let selected = state.selected_ideas.len();
+    let mut page = col().w_full().grow(1.0).shrink().gap(10.0).child(
+        col()
+            .key("plan-form")
+            .w_full()
+            .gap(8.0)
+            .padding(12.0)
+            .radius(12.0)
+            .fill(t.card)
+            .child(
+                text("Regieplan aus der Auswahl")
+                    .font(type_::TITLE)
+                    .color(t.text),
+            )
+            .child(
+                text(if selected == 0 {
+                    "Wähle im Posteingang Ideen aus, dann entsteht hier der Regieplan.".to_owned()
+                } else if selected == 1 {
+                    "1 Idee in der Auswahl.".to_owned()
+                } else {
+                    format!("{selected} Ideen in der Auswahl.")
+                })
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+            )
+            .child(caption("Bestätigte Vorgaben (eine pro Zeile)", t))
+            .child(
+                field(
+                    &state.plan_constraints,
+                    "plan-constraints",
+                    "Vorgaben",
+                    "z. B. Goldene Stunde",
+                    false,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.plan_constraints),
+            )
+            .child(caption("Bestätigte Ausschlüsse (eine pro Zeile)", t))
+            .child(
+                field(
+                    &state.plan_exclusions,
+                    "plan-exclusions",
+                    "Ausschlüsse",
+                    "z. B. keine Drohne",
+                    false,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.plan_exclusions),
+            )
+            .child(caption("Wunsch (optional)", t))
+            .child(
+                field(
+                    &state.plan_instruction,
+                    "plan-instruction",
+                    "Wunsch",
+                    "z. B. ruhige Serie",
+                    true,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.plan_instruction),
+            )
+            .child(
+                action(
+                    "plan-create",
+                    if state.plan_busy {
+                        "Plan wird erstellt …"
+                    } else if matches!(&state.plan, Load::Ready(_)) {
+                        "Plan neu erstellen"
+                    } else {
+                        "Regieplan erstellen"
+                    },
+                    selected > 0 && !state.plan_busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.generate_plan()),
+            ),
+    );
+    page = page.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(match &state.plan {
+                Load::Idle => centered_card(
+                    "plan-idle",
+                    "Noch kein Regieplan",
+                    Some("Vorgaben eintragen und den Plan aus der Auswahl erstellen."),
+                    t,
+                    dark,
+                ),
+                Load::Loading => centered_card(
+                    "plan-loading",
+                    "Regieplan wird erstellt …",
+                    Some(
+                        "Reihenfolge, Beschreibungen, Fragen und Checkliste werden zusammengestellt.",
+                    ),
+                    t,
+                    dark,
+                ),
+                Load::Failed(message) => error_card(
+                    "plan-error",
+                    message,
+                    Some(
+                        action(
+                            "plan-retry",
+                            "Erneut versuchen",
+                            selected > 0,
+                            false,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State| s.generate_plan()),
+                    ),
+                    t,
+                    dark,
+                ),
+                Load::Ready(plan) => plan_card(plan, t, dark),
+            }),
+    );
+    page
+}
+
+fn plan_card(plan: &DirectingPlan, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key("plan")
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(12.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(plan.title.clone())
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(if plan.ai {
+                        "Mit KI-Vorschlag"
+                    } else {
+                        "Regelbasiert"
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        )
+        .child(
+            text(format!(
+                "{} Schritte · {} Bilder · {} Fragen",
+                plan.steps.len(),
+                plan.image_count(),
+                plan.questions.len()
+            ))
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+        );
+    if !plan.instruction.is_empty() {
+        card = card.child(
+            text(format!("Wunsch: {}", plan.instruction))
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if !plan.warning.is_empty() {
+        card = card.child(alert_line(&plan.warning, t.text_secondary));
+    }
+    if !plan.constraints.is_empty() {
+        card = card.child(requirement_line("Vorgaben", &plan.constraints, t));
+    }
+    if !plan.exclusions.is_empty() {
+        card = card.child(requirement_line("Ausschlüsse", &plan.exclusions, t));
+    }
+    for step in &plan.steps {
+        card = card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .padding(10.0)
+                .radius(10.0)
+                .fill(t.control_track)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("{}.", step.position))
+                                .font(type_::TITLE)
+                                .color(accent(0, dark)),
+                        )
+                        .child(
+                            text(step.title.clone())
+                                .font(type_::TITLE)
+                                .color(t.text)
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("{} Bild(er)", step.image_ids.len()))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    text(step.description.clone())
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+    if !plan.questions.is_empty() {
+        card = card.child(text("Offene Punkte").font(type_::TITLE).color(t.text));
+        for question in &plan.questions {
+            card = card.child(question_line(question, t, dark));
+        }
+    }
+    if !plan.checklist.is_empty() {
+        card = card.child(text("Checkliste").font(type_::TITLE).color(t.text));
+        for item in &plan.checklist {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("•".to_owned())
+                            .font(type_::BODY)
+                            .color(accent(0, dark)),
+                    )
+                    .child(
+                        text(item.clone())
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .wrap()
+                            .grow(1.0),
+                    ),
+            );
+        }
+    }
+    card
+}
+
+fn requirement_line(label: &str, lines: &[String], t: Theme) -> El {
+    col().w_full().gap(2.0).child(caption(label, t)).child(
+        text(lines.join(" · "))
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+    )
+}
+
+/// A question is never just a note: the marker names it as open or as an
+/// unresolved contradiction of confirmed requirements.
+fn question_line(question: &PlanQuestion, t: Theme, dark: bool) -> El {
+    let mut line =
+        row()
+            .w_full()
+            .gap(6.0)
+            .child(text(question.label().to_owned()).font(type_::LABEL).color(
+                if question.is_conflict() {
+                    accent(2, dark)
+                } else {
+                    accent(0, dark)
+                },
+            ));
+    if !question.constraints.is_empty() {
+        line = line.child(
+            text(format!("({})", question.constraints.join(" / ")))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    line.child(
+        text(question.text.clone())
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap()
+            .grow(1.0),
+    )
 }
 
 fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
