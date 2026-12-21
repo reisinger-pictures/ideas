@@ -52,6 +52,10 @@ impl ApiError {
                 "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
                 "not_yellow" => "Nur ein gelb markiertes Bild braucht eine Freigabe.".to_owned(),
                 "unknown_user" => "Zu dieser E-Mail-Adresse gibt es kein Konto.".to_owned(),
+                "invalid_input" => "Die Eingabe ist ungültig. Bitte prüfe die Angaben.".to_owned(),
+                "not_found" => {
+                    "Der Eintrag wurde nicht gefunden oder ist nicht mehr verfügbar.".to_owned()
+                }
                 "too_large" => "Die Datei ist zu groß.".to_owned(),
                 "unsupported" => "Dieser Dateityp wird nicht unterstützt.".to_owned(),
                 _ if message.is_empty() => "Die Anfrage wurde abgelehnt.".to_owned(),
@@ -208,8 +212,9 @@ mod web {
     use crate::bridge;
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, FromJson, Grant,
-        INBOX_PAGE_SIZE, Idea, IdeaDetail, Job, LayoutSettings, LinkStatus, Me, MoodboardPlan,
-        PendingShare, Published, TRANSCRIPT_KIND, entry, object, to_json,
+        INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job, LayoutSettings,
+        LinkStatus, Me, MoodboardPlan, PendingShare, Published, TRANSCRIPT_KIND, entry, object,
+        to_json,
     };
     use rune::rune_json::Value;
 
@@ -240,6 +245,23 @@ mod web {
             Ok(Self {
                 publications: value
                     .get("publications")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FeedbackEnvelope {
+        invitations: Vec<InvitationFeedback>,
+    }
+
+    impl FromJson for FeedbackEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                invitations: value
+                    .get("invitations")
                     .map(Vec::from_json)
                     .transpose()?
                     .unwrap_or_default(),
@@ -838,6 +860,45 @@ mod web {
                     Err(err) => Err(err),
                 };
             handle.update_if(move |s, _| s.apply_publications(seq, result));
+        });
+    }
+
+    /// Loads the invitations and guest decisions of one publication.
+    pub fn load_feedback(state: &mut State, id: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/publications/{id}/feedback");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Vec<InvitationFeedback>, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<FeedbackEnvelope>(&raw).map(|answer| answer.invitations),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_feedback(seq, result));
+        });
+    }
+
+    /// Creates one personal invitation; the answer carries the link once.
+    pub fn create_invitation(state: &mut State, id: &str, email: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let body = object([entry("email", Value::String(email.to_owned()))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/publications/{id}/invitations");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Invited, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_invited(seq, result));
         });
     }
 
@@ -1449,13 +1510,13 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_asset,
-    delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset,
-    forget_share, import_link_candidates, load_board, load_boards, load_idea, load_ideas,
-    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
-    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
-    upload_link_screenshot,
+    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
+    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
+    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_feedback,
+    load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
+    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
+    save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
+    start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1481,6 +1542,8 @@ mod native {
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
     pub fn load_publications(_: &mut State, _: &str, _: u64) {}
+    pub fn load_feedback(_: &mut State, _: &str, _: u64) {}
+    pub fn create_invitation(_: &mut State, _: &str, _: &str, _: u64) {}
     pub fn create_board(_: &mut State, _: &str, _: &str) {}
     pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
     pub fn delete_board(_: &mut State, _: &str) {}
@@ -1502,13 +1565,13 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, approve_yellow, create_board, create_grant, create_moodboard, delete_asset,
-    delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates, forget_asset,
-    forget_share, import_link_candidates, load_board, load_boards, load_idea, load_ideas,
-    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
-    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_layout, save_tags, set_idea_favorite, start_dictation, start_link_import,
-    upload_link_screenshot,
+    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
+    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
+    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_feedback,
+    load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
+    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
+    save_capture, save_comment, save_idea, save_layout, save_tags, set_idea_favorite,
+    start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

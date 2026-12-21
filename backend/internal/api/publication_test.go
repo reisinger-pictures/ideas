@@ -177,12 +177,13 @@ func TestGuestPageFollowsTemplateAndKeepsAltDistinct(t *testing.T) {
 		t.Fatalf("guest page ignores the board template: %s", page)
 	}
 	// A caption is already read by the figcaption, so the image must not
-	// repeat it as alt text. An uncaptioned image gets a generic alt instead.
+	// repeat it as alt text. An uncaptioned image gets a numbered alt instead:
+	// a bare repeated "Bild" would describe every picture the same way.
 	if !strings.Contains(page, `alt=""`) {
 		t.Fatalf("captioned image repeats its caption as alt text: %s", page)
 	}
-	if !strings.Contains(page, `alt="Foto aus dem Moodboard"`) {
-		t.Fatalf("uncaptioned image has no alt text: %s", page)
+	if !strings.Contains(page, `alt="Bild 2 im Moodboard"`) {
+		t.Fatalf("uncaptioned image has no distinct alt text: %s", page)
 	}
 }
 

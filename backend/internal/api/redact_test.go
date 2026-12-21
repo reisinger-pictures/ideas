@@ -16,6 +16,11 @@ func TestRedactedPath(t *testing.T) {
 		"/share/resume/stash-id":          "/share/resume/[token]",
 		"/share/pending/":                 "/share/pending/",
 		"/share/resume/":                  "/share/resume/",
+		// Personal invitation tokens are bearer capabilities too.
+		"/i/invite-token":               "/i/[token]",
+		"/i/invite-token/media/asset_1": "/i/[token]/media/asset_1",
+		"/i/invite-token/selections":    "/i/[token]/selections",
+		"/i/":                           "/i/",
 	}
 	for in, want := range cases {
 		if got := redactedPath(in); got != want {

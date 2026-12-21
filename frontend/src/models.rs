@@ -1034,6 +1034,93 @@ impl FromJson for ActivePublication {
     }
 }
 
+impl ActivePublication {
+    /// Whether the link is past its expiry at `now_ms`. An empty or unreadable
+    /// date never counts as expired: the server still enforces it.
+    pub fn expired(&self, now_ms: f64) -> bool {
+        expired_at(&self.expires_at, now_ms)
+    }
+}
+
+/// Whether an RFC3339 timestamp lies in the past at `now_ms`.
+pub(crate) fn expired_at(expires_at: &str, now_ms: f64) -> bool {
+    timestamp_ms(expires_at).is_some_and(|expires| expires as f64 <= now_ms)
+}
+
+/// Epoch milliseconds of an RFC3339 timestamp ("2026-12-21T21:06:15Z"), the
+/// shape the backend stores. A space instead of the `T` and a missing zone are
+/// accepted; anything that is not a timestamp is `None`.
+fn timestamp_ms(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<i64> { value.get(from..to)?.parse().ok() };
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = &value[19..];
+    let mut millis: i64 = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let kept: String = fraction.chars().take(3).collect();
+        millis = format!("{kept:0<3}").parse::<i64>().ok()?;
+        rest = &fraction[digits..];
+    }
+    let offset_minutes = match rest {
+        "" | "Z" | "z" => 0,
+        zone => {
+            let sign = match zone.as_bytes().first().copied()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let hours: i64 = zone.get(1..3)?.parse().ok()?;
+            let minutes: i64 = zone.get(4..6)?.parse().ok()?;
+            if zone.as_bytes().get(3) != Some(&b':') || hours > 23 || minutes > 59 {
+                return None;
+            }
+            sign * (hours * 60 + minutes)
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    Some(seconds * 1000 + millis)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's civil
+/// algorithm), so no calendar crate is needed.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 /// `POST /api/boards/{id}/publications`.
 #[derive(Clone, Debug, Default)]
 pub struct Published {
@@ -1048,6 +1135,148 @@ impl FromJson for Published {
             publication: value
                 .get("publication")
                 .map(Publication::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            token: string_field(value, "token"),
+            url: string_field(value, "url"),
+        })
+    }
+}
+
+/// One invited guest of a publication (`GET /api/publications/{id}/feedback`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invitation {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub created_at: String,
+    pub revoked_at: String,
+}
+
+impl Invitation {
+    /// Whether the invitation still grants access.
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_empty()
+    }
+
+    /// The guest's name for the owner: name with email, else one of both.
+    pub fn label(&self) -> String {
+        let name = self.name.trim();
+        let email = self.email.trim();
+        if name.is_empty() || name == email {
+            email.to_owned()
+        } else if email.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} ({email})")
+        }
+    }
+}
+
+impl FromJson for Invitation {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            email: string_field(value, "email"),
+            name: string_field(value, "name"),
+            created_at: string_field(value, "created_at"),
+            revoked_at: string_field(value, "revoked_at"),
+        })
+    }
+}
+
+/// One guest's decision on one picture of a stand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestSelection {
+    pub asset_id: String,
+    pub favorite: bool,
+    pub note: String,
+    pub updated_at: String,
+}
+
+impl GuestSelection {
+    /// Whether the guest left anything worth showing.
+    pub fn is_decision(&self) -> bool {
+        self.favorite || !self.note.trim().is_empty()
+    }
+}
+
+impl FromJson for GuestSelection {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            asset_id: string_field(value, "asset_id"),
+            favorite: bool_field(value, "favorite"),
+            note: string_field(value, "note"),
+            updated_at: string_field(value, "updated_at"),
+        })
+    }
+}
+
+/// One invitation together with that guest's decisions. Two entries are
+/// always two guests: their selections never merge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InvitationFeedback {
+    pub invitation: Invitation,
+    pub selections: Vec<GuestSelection>,
+}
+
+impl InvitationFeedback {
+    /// The guest's real decisions, without empty rows.
+    pub fn decisions(&self) -> impl Iterator<Item = &GuestSelection> {
+        self.selections.iter().filter(|sel| sel.is_decision())
+    }
+
+    /// Whether this guest answered at all.
+    pub fn has_responded(&self) -> bool {
+        self.decisions().next().is_some()
+    }
+
+    /// Number of pictures this guest marked as favourite.
+    pub fn favorite_count(&self) -> usize {
+        self.selections.iter().filter(|sel| sel.favorite).count()
+    }
+
+    /// The guest's note for one picture, empty when there is none.
+    pub fn note_for(&self, asset_id: &str) -> &str {
+        self.selections
+            .iter()
+            .find(|sel| sel.asset_id == asset_id)
+            .map(|sel| sel.note.as_str())
+            .unwrap_or("")
+    }
+}
+
+impl FromJson for InvitationFeedback {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            invitation: value
+                .get("invitation")
+                .map(Invitation::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            selections: value
+                .get("selections")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// `POST /api/publications/{id}/invitations`: the personal link, shown once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invited {
+    pub invitation: Invitation,
+    pub token: String,
+    pub url: String,
+}
+
+impl FromJson for Invited {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            invitation: value
+                .get("invitation")
+                .map(Invitation::from_json)
                 .transpose()?
                 .unwrap_or_default(),
             token: string_field(value, "token"),
@@ -1679,6 +1908,83 @@ mod tests {
         assert!(job.is_failed());
         assert!(!job.is_done());
         assert_eq!(job.last_error, "AI is not configured");
+    }
+
+    #[test]
+    fn expiry_reads_rfc3339_timestamps() {
+        // The backend writes UTC; an offset or a space instead of the T means
+        // the same moment.
+        let moment = timestamp_ms("2026-12-21T21:06:15Z").expect("timestamp");
+        assert_eq!(moment, 1_797_887_175_000);
+        assert_eq!(timestamp_ms("2026-12-21T23:06:15+02:00"), Some(moment));
+        assert_eq!(timestamp_ms("2026-12-21 21:06:15"), Some(moment));
+        assert_eq!(timestamp_ms("2026-12-21T21:06:15.250Z"), Some(moment + 250));
+        assert_eq!(timestamp_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(timestamp_ms("2000-01-01T00:00:00Z"), Some(946_684_800_000));
+
+        // Not timestamps: empty, words, broken separators.
+        assert_eq!(timestamp_ms(""), None);
+        assert_eq!(timestamp_ms("morgen"), None);
+        assert_eq!(timestamp_ms("2026-12-21X21:06:15Z"), None);
+        assert_eq!(timestamp_ms("2026-13-21T21:06:15Z"), None);
+    }
+
+    #[test]
+    fn expired_links_are_known_but_unreadable_dates_are_not() {
+        let now = timestamp_ms("2026-12-21T21:06:15Z").expect("timestamp") as f64;
+        assert!(expired_at("2026-12-21T21:06:15Z", now));
+        assert!(expired_at("2026-12-20T00:00:00Z", now));
+        assert!(!expired_at("2026-12-21T21:06:16Z", now));
+        // No expiry means unlimited, and an unreadable date is left to the
+        // server instead of hiding the link.
+        assert!(!expired_at("", now));
+        assert!(!expired_at("demnächst", now));
+        let link = ActivePublication {
+            expires_at: "2026-01-01T00:00:00Z".to_owned(),
+            ..ActivePublication::default()
+        };
+        assert!(link.expired(now));
+    }
+
+    #[test]
+    fn invitation_feedback_keeps_two_guests_apart() {
+        let anna: InvitationFeedback = parse_json(
+            r#"{"invitation":{"id":"inv_a","email":"anna@example.test","name":"Anna"},
+                "selections":[{"asset_id":"asset_1","favorite":true,"note":"Warmes Licht"}]}"#,
+        )
+        .expect("anna feedback");
+        let ben: InvitationFeedback = parse_json(
+            r#"{"invitation":{"id":"inv_b","email":"ben@example.test"},"selections":[]}"#,
+        )
+        .expect("ben feedback");
+
+        assert_eq!(anna.invitation.label(), "Anna (anna@example.test)");
+        assert_eq!(ben.invitation.label(), "ben@example.test");
+        assert_eq!(anna.favorite_count(), 1);
+        assert_eq!(anna.note_for("asset_1"), "Warmes Licht");
+        assert!(anna.has_responded());
+        // Ben's valid invitation carries nothing of Anna's decision.
+        assert_eq!(ben.favorite_count(), 0);
+        assert_eq!(ben.note_for("asset_1"), "");
+        assert!(!ben.has_responded());
+
+        // A note alone is a decision too; an empty row is not.
+        let noted: GuestSelection =
+            parse_json(r#"{"asset_id":"asset_2","favorite":false,"note":"Mehr Hafen"}"#)
+                .expect("selection");
+        assert!(noted.is_decision());
+        let empty: GuestSelection = parse_json(r#"{"asset_id":"asset_3"}"#).expect("selection");
+        assert!(!empty.is_decision());
+    }
+
+    #[test]
+    fn invited_parses_the_personal_link() {
+        let invited: Invited = parse_json(
+            r#"{"invitation":{"id":"inv_1","email":"anna@example.test"},"token":"tok","url":"https://ideas.example/i/tok"}"#,
+        )
+        .expect("invited");
+        assert_eq!(invited.invitation.id, "inv_1");
+        assert_eq!(invited.url, "https://ideas.example/i/tok");
     }
 
     fn moodboard_idea(id: &str, title: &str, status: &str, cover: &str) -> Idea {

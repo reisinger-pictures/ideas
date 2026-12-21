@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"html/template"
 	"mime"
 	"net"
@@ -15,33 +16,43 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
 
-const pubCookieName = "ideas_pub_access"
+const (
+	pubCookieName = "ideas_pub_access"
+	// A personal invitation is a separate capability under /i/, so its
+	// password unlock cookie is separate from the one of the share page.
+	inviteCookieName = "ideas_invite_access"
+)
 
 type pubAccess struct {
 	PublicationID string `json:"p"`
 	Expires       int64  `json:"e"`
 }
 
-func (s *Server) unlocked(r *http.Request, publicationID string) bool {
+func (s *Server) unlockedCookie(r *http.Request, name, publicationID string) bool {
 	var v pubAccess
-	if err := s.auth.Unseal(r, pubCookieName, &v); err != nil {
+	if err := s.auth.Unseal(r, name, &v); err != nil {
 		return false
 	}
 	return v.PublicationID == publicationID && time.Now().Unix() < v.Expires
 }
 
-func (s *Server) setUnlocked(w http.ResponseWriter, publicationID string) error {
+func (s *Server) setUnlockedCookie(w http.ResponseWriter, name, path, publicationID string) error {
 	sealed, err := s.auth.Seal(pubAccess{PublicationID: publicationID, Expires: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		return err
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: pubCookieName, Value: sealed, Path: "/p/", HttpOnly: true,
+		Name: name, Value: sealed, Path: path, HttpOnly: true,
 		Secure: s.cfg.CookiesSecure(), SameSite: http.SameSiteLaxMode, MaxAge: 3600,
 	})
 	return nil
+}
+
+func (s *Server) unlocked(r *http.Request, publicationID string) bool {
+	return s.unlockedCookie(r, pubCookieName, publicationID)
 }
 
 type pageView struct {
@@ -52,6 +63,17 @@ type pageView struct {
 	Outro    string
 	PDFURL   string
 	Sections []sectionView
+	// Invite is set on a personal invitation page: the token every selection
+	// form posts back to. The stand page leaves it empty.
+	Invite string
+	// Recipient is the owner's label of the invited guest.
+	Recipient string
+	// Favorites counts the guest's saved favourites for the summary line.
+	Favorites int
+	// Error is the German message of a rejected save, announced once.
+	Error string
+	// Status confirms a saved selection, announced politely.
+	Status string
 }
 
 type sectionView struct {
@@ -66,11 +88,26 @@ type blockView struct {
 	// the picture, so the alt stays empty then and only one of both is read.
 	Alt      string
 	ImageURL string
+	// Selection state of the invited guest, empty on the public stand page.
+	AssetID  string
+	Favorite bool
+	Note     string
+	// NoteInvalid marks the note field of a rejected save, so the page can
+	// point it at the German error message.
+	NoteInvalid bool
+	// Saved marks the picture whose selection was just stored; its status
+	// line takes the focus.
+	Saved bool
+	// Number is the 1-based position of the picture on the page. It names a
+	// picture without a caption, so labels stay distinct instead of every
+	// one reading "Bild".
+	Number int
 }
 
 type unlockView struct {
-	Token string
-	Error string
+	// Action is the form target: the share page or the invitation page.
+	Action string
+	Error  string
 }
 
 func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +118,7 @@ func (s *Server) publicPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.PasswordHash != "" && !s.unlocked(r, p.ID) {
-		s.render(w, s.unlockTmpl, http.StatusOK, unlockView{Token: token})
+		s.render(w, s.unlockTmpl, http.StatusOK, unlockView{Action: "/p/" + token + "/unlock"})
 		return
 	}
 	escaped := url.PathEscape(token)
@@ -101,6 +138,7 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 		Outro:    snap.Outro,
 		PDFURL:   pdfURL,
 	}
+	images := 0
 	for _, sec := range snap.Sections {
 		sv := sectionView{Title: sec.Title}
 		for _, b := range sec.Blocks {
@@ -113,7 +151,8 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 				if b.AssetID == "" {
 					continue
 				}
-				alt := "Foto aus dem Moodboard"
+				images++
+				alt := fmt.Sprintf("Bild %d im Moodboard", images)
 				if strings.TrimSpace(b.Text) != "" {
 					// The caption under the image already says the same.
 					alt = ""
@@ -123,6 +162,8 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 					Text:     b.Text,
 					Alt:      alt,
 					ImageURL: mediaURL(b.AssetID),
+					AssetID:  b.AssetID,
+					Number:   images,
 				})
 			}
 		}
@@ -198,51 +239,50 @@ func (s *Server) resetUnlock(publicationID, host string) {
 	s.unlockMu.Unlock()
 }
 
-func (s *Server) publicUnlock(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
+// unlockPublication checks the password of one already resolved publication
+// and sets the access cookie of its page family. On failure it renders the
+// unlock page instead of redirecting.
+func (s *Server) unlockPublication(w http.ResponseWriter, r *http.Request, p store.Publication, cookieName, cookiePath, action, redirect string) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
 		s.fail(w, r, http.StatusBadRequest, "invalid_form", "invalid form")
 		return
 	}
-	p, _, err := s.pub.Resolve(r.Context(), token)
-	if err != nil {
-		s.publicNotFound(w, r)
-		return
-	}
 	if p.PasswordHash == "" {
-		http.Redirect(w, r, "/p/"+token, http.StatusSeeOther)
+		http.Redirect(w, r, redirect, http.StatusSeeOther)
 		return
 	}
 	host := clientHost(r)
 	if !s.allowUnlock(p.ID, host) {
-		s.render(w, s.unlockTmpl, http.StatusTooManyRequests, unlockView{Token: token, Error: "Zu viele Versuche. Bitte später erneut versuchen."})
+		s.render(w, s.unlockTmpl, http.StatusTooManyRequests, unlockView{Action: action, Error: "Zu viele Versuche. Bitte später erneut versuchen."})
 		return
 	}
 	if bcrypt.CompareHashAndPassword([]byte(p.PasswordHash), []byte(r.PostFormValue("password"))) != nil {
-		s.render(w, s.unlockTmpl, http.StatusUnauthorized, unlockView{Token: token, Error: "Das Passwort ist nicht korrekt."})
+		s.render(w, s.unlockTmpl, http.StatusUnauthorized, unlockView{Action: action, Error: "Das Passwort ist nicht korrekt."})
 		return
 	}
 	s.resetUnlock(p.ID, host)
-	if err := s.setUnlocked(w, p.ID); err != nil {
+	if err := s.setUnlockedCookie(w, cookieName, cookiePath, p.ID); err != nil {
 		s.internal(w, r, err)
 		return
 	}
-	http.Redirect(w, r, "/p/"+token, http.StatusSeeOther)
+	http.Redirect(w, r, redirect, http.StatusSeeOther)
 }
 
-func (s *Server) publicMedia(w http.ResponseWriter, r *http.Request) {
+func (s *Server) publicUnlock(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
-	assetID := r.PathValue("assetID")
 	p, _, err := s.pub.Resolve(r.Context(), token)
 	if err != nil {
 		s.publicNotFound(w, r)
 		return
 	}
-	if p.PasswordHash != "" && !s.unlocked(r, p.ID) {
-		s.fail(w, r, http.StatusForbidden, "locked", "this publication is locked")
-		return
-	}
+	s.unlockPublication(w, r, p, pubCookieName, "/p/", "/p/"+token+"/unlock", "/p/"+token)
+}
+
+// servePublicationMedia serves one frozen derivative of a resolved stand.
+// Callers check the password of their page family first; the block status is
+// checked again here after the lookup.
+func (s *Server) servePublicationMedia(w http.ResponseWriter, r *http.Request, p store.Publication, assetID string) {
 	derivative, err := s.store.PublicationAsset(r.Context(), p.ID, assetID)
 	if err != nil {
 		s.publicNotFound(w, r)
@@ -279,6 +319,20 @@ func (s *Server) publicMedia(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `inline; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "private, no-store")
 	http.ServeContent(w, r, name, info.ModTime(), f)
+}
+
+func (s *Server) publicMedia(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	p, _, err := s.pub.Resolve(r.Context(), token)
+	if err != nil {
+		s.publicNotFound(w, r)
+		return
+	}
+	if p.PasswordHash != "" && !s.unlocked(r, p.ID) {
+		s.fail(w, r, http.StatusForbidden, "locked", "this publication is locked")
+		return
+	}
+	s.servePublicationMedia(w, r, p, r.PathValue("assetID"))
 }
 
 func (s *Server) publicPDF(w http.ResponseWriter, r *http.Request) {
