@@ -197,13 +197,25 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
     // A long account address must never push the logout button off a narrow
     // screen: the bar wraps instead.
     let mut bar = row().w_full().center_y().gap(8.0).flex_wrap();
+    // On a phone the wordmark and the account share the first line and the
+    // three nav tabs get their own, instead of leaving the avatar alone.
+    let stacked = matches!(state.route, Route::Inbox)
+        && state.layout_screen == "mobile"
+        && state.user().is_some();
     if matches!(state.route, Route::Inbox) {
         // The wordmark carries the app's identity, the nav next to it is the
         // compact top bar from the design direction instead of page titles.
         bar = bar.child(text("Ideen").font(type_::TITLE).color(t.text).grow(1.0));
+        if stacked && let Some(user) = state.user() {
+            bar = bar.child(account_button(user, t));
+        }
         if state.user().is_some() {
-            bar = bar
-                .child(
+            let mut nav = row().gap(8.0);
+            if stacked {
+                nav = nav.w_full();
+            }
+            bar = bar.child(
+                nav.child(
                     nav_button("nav-ideas", "Meine Ideen", !state.shared_inbox, t, dark)
                         .on_press(|s: &mut State| s.show_shared_ideas(false)),
                 )
@@ -219,7 +231,8 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
                             focus_after(tx, "back");
                         },
                     ),
-                );
+                ),
+            );
         }
     } else {
         bar = bar.child(
@@ -255,61 +268,68 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
                 .grow(1.0),
         );
     }
-    if let Some(user) = state.user() {
-        // A round avatar instead of the full address: the account details open
-        // on demand, so the top bar stays light on a phone.
-        let initial = user
-            .account()
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
-        bar = bar.child(
-            el().key("account-menu")
-                .role("button")
-                .label(format!("Konto {}", user.account()))
-                .focusable(true)
-                .w(30.0)
-                .h(30.0)
-                .radius(15.0)
-                .center()
-                .fill(t.control_track)
-                .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
-                .child(text(initial).font(type_::LABEL).color(t.text)),
-        );
-        if state.account_menu_open {
-            bar = bar.child(
-                row()
-                    .key("account-panel")
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(short_account(user.account()))
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                            // The visual line is shortened; assistive tech still
-                            // gets the full address.
-                            .label(user.account().to_owned())
-                            .shrink(),
-                    )
-                    .child(
-                        el().key("logout")
-                            .role("button")
-                            .label("Abmelden")
-                            .px(10.0)
-                            .py(8.0)
-                            .radius(8.0)
-                            .fill(t.control_track)
-                            .on_press(|_s: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url_same_tab("/auth/logout");
-                            })
-                            .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
-                    ),
-            );
-        }
+    if !stacked && let Some(user) = state.user() {
+        bar = bar.child(account_button(user, t));
+    }
+    if state.account_menu_open
+        && let Some(user) = state.user()
+    {
+        bar = bar.child(account_panel(user, t));
     }
     bar
+}
+
+/// A round avatar instead of the full address: the account details open on
+/// demand, so the top bar stays light on a phone.
+fn account_button(user: &crate::models::User, t: Theme) -> El {
+    let initial = user
+        .account()
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    el().key("account-menu")
+        .role("button")
+        .label(format!("Konto {}", user.account()))
+        .focusable(true)
+        .w(30.0)
+        .h(30.0)
+        .radius(15.0)
+        .center()
+        .fill(t.control_track)
+        .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
+        .child(text(initial).font(type_::LABEL).color(t.text))
+}
+
+/// The open account menu: who is signed in and the way out.
+fn account_panel(user: &crate::models::User, t: Theme) -> El {
+    row()
+        .key("account-panel")
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(short_account(user.account()))
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                // The visual line is shortened; assistive tech still gets the
+                // full address.
+                .label(user.account().to_owned())
+                .shrink(),
+        )
+        .child(
+            el().key("logout")
+                .role("button")
+                .label("Abmelden")
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .on_press(|_s: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url_same_tab("/auth/logout");
+                })
+                .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
+        )
 }
 
 /// A quiet top-bar link. The active one is drawn in the accent ink so the
@@ -1652,9 +1672,12 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                     .child(dictation_card(state, t, dark))
                     .child(ai_card(state, detail, t, dark));
             }
+            // A reader sees no empty owner sections: only what exists.
+            if detail.is_owner() || !detail.assets.is_empty() {
+                content = content.child(assets_section(state, detail, cx, t, dark));
+            }
             body = body.child(
                 content
-                    .child(assets_section(state, detail, cx, t, dark))
                     .child(ai_results_section(detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark))
@@ -1802,7 +1825,9 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             ),
         );
     }
-    card = card.child(tags_editor(state, detail, owner, t, dark));
+    if owner || !detail.idea.tags.is_empty() {
+        card = card.child(tags_editor(state, detail, owner, t, dark));
+    }
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
     if owner {
@@ -2447,44 +2472,53 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
         );
     }
     if let Some(detail) = state.detail.ready() {
-        let mut targets = row().w_full().gap(6.0).flex_wrap();
-        targets = targets.child(
-            chip(
-                "dictation-target-idea",
-                "Idee-Notiz",
-                state.dictation_target == DictationTarget::Idea,
-                t,
-                dark,
-            )
-            .on_press(|s: &mut State| s.select_dictation_target(DictationTarget::Idea)),
-        );
-        for asset in detail.assets.iter().filter(|asset| asset.kind != "audio") {
-            let id = asset.id.clone();
-            let active = state.dictation_target == DictationTarget::Asset(id.clone());
+        // With only the idea note as target there is nothing to choose: the
+        // target line would just repeat the single button.
+        let asset_targets: Vec<_> = detail
+            .assets
+            .iter()
+            .filter(|asset| asset.kind != "audio")
+            .collect();
+        if !asset_targets.is_empty() {
+            let mut targets = row().w_full().gap(6.0).flex_wrap();
             targets = targets.child(
                 chip(
-                    &format!("dictation-target-{id}"),
-                    asset.display_name(),
-                    active,
+                    "dictation-target-idea",
+                    "Idee-Notiz",
+                    state.dictation_target == DictationTarget::Idea,
                     t,
                     dark,
                 )
-                .on_press(move |s: &mut State| {
-                    s.select_dictation_target(DictationTarget::Asset(id.clone()))
-                }),
+                .on_press(|s: &mut State| s.select_dictation_target(DictationTarget::Idea)),
+            );
+            for asset in asset_targets {
+                let id = asset.id.clone();
+                let active = state.dictation_target == DictationTarget::Asset(id.clone());
+                targets = targets.child(
+                    chip(
+                        &format!("dictation-target-{id}"),
+                        asset.display_name(),
+                        active,
+                        t,
+                        dark,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.select_dictation_target(DictationTarget::Asset(id.clone()))
+                    }),
+                );
+            }
+            card = card.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(format!("Ziel: {}", state.dictation_target_label()))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(targets),
             );
         }
-        card = card.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(format!("Ziel: {}", state.dictation_target_label()))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                )
-                .child(targets),
-        );
     }
     if let Some(error) = &state.dictation_error {
         card = card.child(error_line(error, dark));
