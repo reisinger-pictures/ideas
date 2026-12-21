@@ -15,7 +15,8 @@ use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant,
     INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
     LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published, Route,
-    SCREEN_DESKTOP, Section, Session, Source, User, screen_class, split_tags, status_label,
+    SCREEN_DESKTOP, Section, Session, Source, User, expired_at, screen_class, split_tags,
+    status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -89,6 +90,14 @@ impl Default for ShareSettings {
             outro: TextEdit::new(""),
         }
     }
+}
+
+/// One stand the invitation panel can manage: its id and when its link was
+/// created, for the chooser label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShareStand {
+    pub id: String,
+    pub created_at: String,
 }
 
 /// The four edit fields of one asset comment.
@@ -480,11 +489,15 @@ pub struct State {
     pub invitation_email: TextEdit,
     pub invitation_busy: bool,
     pub invitation_error: Option<String>,
-    /// The personal link just created. Its token is shown once.
-    pub invitation_url: Option<String>,
+    /// The stand the invitation panel manages. Chosen from the active links;
+    /// an expired or revoked one is dropped on the next sync.
+    pub invitation_stand: Option<String>,
+    /// The personal link just created, with its recipient. Its token is shown
+    /// once, so it stays until the next successful invitation.
+    pub invitation_link: Option<Invited>,
     /// The invitation link was copied: the button and the status line confirm it.
     pub invitation_copied: bool,
-    /// Invitations and guest decisions of the current publication.
+    /// Invitations and guest decisions of the managed stand.
     pub feedback: Load<Vec<InvitationFeedback>>,
     pub feedback_seq: u64,
     pub invitation_seq: u64,
@@ -648,7 +661,8 @@ impl Default for State {
             invitation_email: TextEdit::new(""),
             invitation_busy: false,
             invitation_error: None,
-            invitation_url: None,
+            invitation_stand: None,
+            invitation_link: None,
             invitation_copied: false,
             feedback: Load::Idle,
             feedback_seq: 0,
@@ -3362,9 +3376,8 @@ impl State {
         match result {
             Ok(publications) => {
                 self.publications = Load::Ready(publications);
-                // The newest active link decides whose invitations the share
-                // card manages.
-                self.load_feedback();
+                // The links changed, so the managed stand may be gone.
+                self.sync_invitation_stand();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => self.publications = Load::Failed(err.message()),
@@ -3372,26 +3385,92 @@ impl State {
         true
     }
 
-    /// The publication whose invitations the share card manages: the one just
-    /// created, else the newest active link.
-    pub fn share_publication_id(&self) -> Option<String> {
+    /// The stands that can still take invitations, newest first: the one just
+    /// published (the list may not know it yet) and the still unexpired links.
+    pub fn share_stands(&self) -> Vec<ShareStand> {
+        let now = bridge::now_ms();
+        let mut stands: Vec<ShareStand> = Vec::new();
         if let Some(published) = &self.publication {
-            return Some(published.publication.id.clone());
+            let p = &published.publication;
+            if !expired_at(&p.expires_at, now) {
+                stands.push(ShareStand {
+                    id: p.id.clone(),
+                    created_at: p.created_at.clone(),
+                });
+            }
         }
-        match &self.publications {
-            Load::Ready(list) => list.first().map(|p| p.id.clone()),
-            _ => None,
+        if let Load::Ready(list) = &self.publications {
+            for p in list {
+                if !p.expired(now) && !stands.iter().any(|s| s.id == p.id) {
+                    stands.push(ShareStand {
+                        id: p.id.clone(),
+                        created_at: p.created_at.clone(),
+                    });
+                }
+            }
         }
+        stands
     }
 
-    /// Loads the invitations and guest decisions of the current publication.
+    /// The stand whose invitations the share card manages. The chosen one wins
+    /// while it is still available, otherwise the newest stand takes over.
+    pub fn share_publication_id(&self) -> Option<String> {
+        let stands = self.share_stands();
+        if let Some(chosen) = &self.invitation_stand
+            && stands.iter().any(|s| &s.id == chosen)
+        {
+            return Some(chosen.clone());
+        }
+        stands.first().map(|s| s.id.clone())
+    }
+
+    /// Points the panel at one stand the owner picked from the chooser. Only
+    /// a stand that can still take invitations is accepted.
+    pub fn choose_invitation_stand(&mut self, id: &str) {
+        if self.invitation_stand.as_deref() == Some(id) {
+            return;
+        }
+        if !self.share_stands().iter().any(|stand| stand.id == id) {
+            return;
+        }
+        self.invitation_stand = Some(id.to_owned());
+        self.reset_invitation_answers();
+        self.load_feedback();
+    }
+
+    /// Re-targets the panel after the stand list changed. A different stand
+    /// drops the previous link and every in-flight answer, so a late response
+    /// of stand A can never land under stand B; the feedback of the managed
+    /// stand is reloaded either way.
+    pub fn sync_invitation_stand(&mut self) {
+        let next = self.share_publication_id();
+        if next != self.invitation_stand {
+            self.invitation_stand = next;
+            self.reset_invitation_answers();
+        }
+        self.load_feedback();
+    }
+
+    /// Forgets what belonged to one stand: link, error, busy flag and the
+    /// sequence guards that make late answers stale.
+    fn reset_invitation_answers(&mut self) {
+        self.invitation_seq = Self::next(&mut self.invitation_seq);
+        self.invitation_busy = false;
+        self.invitation_error = None;
+        self.invitation_link = None;
+        self.invitation_copied = false;
+    }
+
+    /// Loads the invitations and guest decisions of the managed stand.
     pub fn load_feedback(&mut self) {
+        // Bump first: even without a stand, a late answer of the old one must
+        // not be applied.
+        self.feedback_seq = Self::next(&mut self.feedback_seq);
         let Some(id) = self.share_publication_id() else {
             self.feedback = Load::Idle;
             return;
         };
         self.feedback = Load::Loading;
-        self.feedback_seq = Self::next(&mut self.feedback_seq);
         let seq = self.feedback_seq;
         api::load_feedback(self, &id, seq);
     }
@@ -3429,8 +3508,6 @@ impl State {
         }
         self.invitation_busy = true;
         self.invitation_error = None;
-        self.invitation_url = None;
-        self.invitation_copied = false;
         self.invitation_seq = Self::next(&mut self.invitation_seq);
         let seq = self.invitation_seq;
         api::create_invitation(self, &id, &email, seq);
@@ -3443,7 +3520,9 @@ impl State {
         self.invitation_busy = false;
         match result {
             Ok(invited) => {
-                self.invitation_url = Some(invited.url);
+                // The previous link stays until this one exists: a failed
+                // request never loses the only copy of a token.
+                self.invitation_link = Some(invited);
                 self.invitation_copied = false;
                 self.invitation_email = TextEdit::new("");
                 self.load_feedback();
@@ -3476,10 +3555,9 @@ impl State {
         self.link_copied = false;
         self.publication_revoked = false;
         self.invitation_email = TextEdit::new("");
-        self.invitation_busy = false;
-        self.invitation_error = None;
-        self.invitation_url = None;
-        self.invitation_copied = false;
+        self.invitation_stand = None;
+        self.reset_invitation_answers();
+        self.feedback_seq = Self::next(&mut self.feedback_seq);
         self.feedback = Load::Idle;
         self.load_publications();
         // The idea picker of the board editor needs the inbox list.
@@ -4144,11 +4222,13 @@ impl State {
         self.board_busy = false;
         match result {
             Ok(published) => {
+                // The fresh stand is the one to manage; answers of the
+                // previous one are dropped.
+                self.invitation_stand = Some(published.publication.id.clone());
                 self.publication = Some(published);
                 self.publication_revoked = false;
                 self.link_copied = false;
-                self.invitation_url = None;
-                self.invitation_copied = false;
+                self.reset_invitation_answers();
                 self.load_feedback();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -4177,12 +4257,18 @@ impl State {
         self.board_busy = false;
         match result {
             Ok(()) => {
+                let revoked = self.publication.as_ref().map(|p| p.publication.id.clone());
                 self.publication = None;
                 self.link_copied = false;
                 self.publication_revoked = true;
-                self.invitation_url = None;
-                self.invitation_copied = false;
-                self.feedback = Load::Idle;
+                // Drop the revoked link locally: the panel must not target it
+                // while the list reloads.
+                if let (Some(revoked), Load::Ready(list)) = (revoked, &mut self.publications) {
+                    list.retain(|p| p.id != revoked);
+                }
+                self.invitation_stand = None;
+                self.reset_invitation_answers();
+                self.sync_invitation_stand();
                 self.load_publications();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),

@@ -1034,6 +1034,93 @@ impl FromJson for ActivePublication {
     }
 }
 
+impl ActivePublication {
+    /// Whether the link is past its expiry at `now_ms`. An empty or unreadable
+    /// date never counts as expired: the server still enforces it.
+    pub fn expired(&self, now_ms: f64) -> bool {
+        expired_at(&self.expires_at, now_ms)
+    }
+}
+
+/// Whether an RFC3339 timestamp lies in the past at `now_ms`.
+pub(crate) fn expired_at(expires_at: &str, now_ms: f64) -> bool {
+    timestamp_ms(expires_at).is_some_and(|expires| expires as f64 <= now_ms)
+}
+
+/// Epoch milliseconds of an RFC3339 timestamp ("2026-12-21T21:06:15Z"), the
+/// shape the backend stores. A space instead of the `T` and a missing zone are
+/// accepted; anything that is not a timestamp is `None`.
+fn timestamp_ms(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<i64> { value.get(from..to)?.parse().ok() };
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = &value[19..];
+    let mut millis: i64 = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let kept: String = fraction.chars().take(3).collect();
+        millis = format!("{kept:0<3}").parse::<i64>().ok()?;
+        rest = &fraction[digits..];
+    }
+    let offset_minutes = match rest {
+        "" | "Z" | "z" => 0,
+        zone => {
+            let sign = match zone.as_bytes().first().copied()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let hours: i64 = zone.get(1..3)?.parse().ok()?;
+            let minutes: i64 = zone.get(4..6)?.parse().ok()?;
+            if zone.as_bytes().get(3) != Some(&b':') || hours > 23 || minutes > 59 {
+                return None;
+            }
+            sign * (hours * 60 + minutes)
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    Some(seconds * 1000 + millis)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's civil
+/// algorithm), so no calendar crate is needed.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 /// `POST /api/boards/{id}/publications`.
 #[derive(Clone, Debug, Default)]
 pub struct Published {
@@ -1821,6 +1908,42 @@ mod tests {
         assert!(job.is_failed());
         assert!(!job.is_done());
         assert_eq!(job.last_error, "AI is not configured");
+    }
+
+    #[test]
+    fn expiry_reads_rfc3339_timestamps() {
+        // The backend writes UTC; an offset or a space instead of the T means
+        // the same moment.
+        let moment = timestamp_ms("2026-12-21T21:06:15Z").expect("timestamp");
+        assert_eq!(moment, 1_797_887_175_000);
+        assert_eq!(timestamp_ms("2026-12-21T23:06:15+02:00"), Some(moment));
+        assert_eq!(timestamp_ms("2026-12-21 21:06:15"), Some(moment));
+        assert_eq!(timestamp_ms("2026-12-21T21:06:15.250Z"), Some(moment + 250));
+        assert_eq!(timestamp_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(timestamp_ms("2000-01-01T00:00:00Z"), Some(946_684_800_000));
+
+        // Not timestamps: empty, words, broken separators.
+        assert_eq!(timestamp_ms(""), None);
+        assert_eq!(timestamp_ms("morgen"), None);
+        assert_eq!(timestamp_ms("2026-12-21X21:06:15Z"), None);
+        assert_eq!(timestamp_ms("2026-13-21T21:06:15Z"), None);
+    }
+
+    #[test]
+    fn expired_links_are_known_but_unreadable_dates_are_not() {
+        let now = timestamp_ms("2026-12-21T21:06:15Z").expect("timestamp") as f64;
+        assert!(expired_at("2026-12-21T21:06:15Z", now));
+        assert!(expired_at("2026-12-20T00:00:00Z", now));
+        assert!(!expired_at("2026-12-21T21:06:16Z", now));
+        // No expiry means unlimited, and an unreadable date is left to the
+        // server instead of hiding the link.
+        assert!(!expired_at("", now));
+        assert!(!expired_at("demnächst", now));
+        let link = ActivePublication {
+            expires_at: "2026-01-01T00:00:00Z".to_owned(),
+            ..ActivePublication::default()
+        };
+        assert!(link.expired(now));
     }
 
     #[test]

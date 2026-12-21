@@ -4899,51 +4899,82 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
                 .font(type_::LABEL)
                 .color(t.text_secondary)
                 .wrap(),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    col()
-                        .gap(4.0)
-                        .grow(1.0)
-                        .child(caption("E-Mail der eingeladenen Person", t))
-                        .child({
-                            let mut email = field(
-                                &state.invitation_email,
-                                "invite-email",
-                                "E-Mail der eingeladenen Person",
-                                "z. B. anna@example.test",
-                                true,
-                                t,
-                            )
-                            .grow(1.0)
-                            .on_edit(|s: &mut State| &mut s.invitation_email);
-                            if email_invalid {
-                                email = email.invalid(true).described_by("invite-error");
-                            }
-                            email
-                        }),
-                )
-                .child(
-                    action(
-                        "invite",
-                        "Einladen",
-                        !state.invitation_busy,
-                        false,
-                        t,
-                        dark,
-                    )
-                    .on_press(|s: &mut State| s.invite_guest()),
-                ),
         );
+    // More than one active link: the owner picks the stand the invitations
+    // below belong to. Expired links are never offered.
+    let stands = state.share_stands();
+    if stands.len() > 1 {
+        let managed = state.share_publication_id();
+        let mut choices = row().w_full().gap(8.0).flex_wrap();
+        for (index, stand) in stands.iter().enumerate() {
+            let id = stand.id.clone();
+            let day = date_only(&stand.created_at);
+            let label = if day.is_empty() {
+                format!("Stand {}", index + 1)
+            } else {
+                format!("Stand {} · {}", index + 1, day)
+            };
+            choices = choices.child(
+                chip(
+                    &format!("stand-{}", stand.id),
+                    &label,
+                    managed.as_deref() == Some(stand.id.as_str()),
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State| s.choose_invitation_stand(&id)),
+            );
+        }
+        panel = panel
+            .child(caption("Einladungen gelten für diesen Stand", t))
+            .child(choices);
+    }
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                col()
+                    .gap(4.0)
+                    .grow(1.0)
+                    .child(caption("E-Mail der eingeladenen Person", t))
+                    .child({
+                        let mut email = field(
+                            &state.invitation_email,
+                            "invite-email",
+                            "E-Mail der eingeladenen Person",
+                            "z. B. anna@example.test",
+                            true,
+                            t,
+                        )
+                        .grow(1.0)
+                        .on_edit(|s: &mut State| &mut s.invitation_email);
+                        if email_invalid {
+                            email = email.invalid(true).described_by("invite-error");
+                        }
+                        email
+                    }),
+            )
+            .child(
+                action("invite", "Einladen", !state.invitation_busy, false, t, dark)
+                    .on_press(|s: &mut State| s.invite_guest()),
+            ),
+    );
     if let Some(error) = &state.invitation_error {
         panel = panel.child(error_line(error, dark).key("invite-error"));
     }
-    if let Some(url) = &state.invitation_url {
-        let copy = url.clone();
+    if let Some(invited) = &state.invitation_link {
+        let copy = invited.url.clone();
+        let recipient = invited.invitation.label();
+        if !recipient.is_empty() {
+            panel = panel.child(
+                text(format!("Einladung für {recipient}:"))
+                    .key("invite-link-label")
+                    .font(type_::LABEL)
+                    .color(t.text),
+            );
+        }
         panel = panel
             .child(
                 text("Der persönliche Link wird nur jetzt angezeigt:")
@@ -4951,7 +4982,7 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
                     .color(t.text_secondary),
             )
             .child(
-                text(url.clone())
+                text(invited.url.clone())
                     .font(type_::BODY)
                     .color(t.text)
                     .w_full()
@@ -4982,11 +5013,16 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
         ("Einladungslink kopiert ✓".to_owned(), false)
     } else if feedback_busy {
         ("Rückmeldungen werden geladen …".to_owned(), true)
-    } else if state.invitation_url.is_some() {
-        (
-            "Einladungslink erstellt. Er wird nur jetzt angezeigt.".to_owned(),
-            false,
-        )
+    } else if let Some(invited) = &state.invitation_link {
+        // The recipient makes the text change between two invitations, so a
+        // second creation is announced as well.
+        let recipient = invited.invitation.label();
+        let hint = if recipient.is_empty() {
+            "Einladungslink erstellt. Er wird nur jetzt angezeigt.".to_owned()
+        } else {
+            format!("Einladungslink für {recipient} erstellt. Er wird nur jetzt angezeigt.")
+        };
+        (hint, false)
     } else {
         (String::new(), false)
     };

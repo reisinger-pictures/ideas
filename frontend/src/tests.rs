@@ -1842,19 +1842,144 @@ fn a_created_invitation_shows_its_link_once() {
     assert!(state.apply_invited(
         3,
         Ok(Invited {
+            invitation: Invitation {
+                email: "anna@example.test".to_owned(),
+                ..Invitation::default()
+            },
             url: "https://example.test/i/tok".to_owned(),
             ..Invited::default()
         })
     ));
-    assert_eq!(
-        state.invitation_url.as_deref(),
-        Some("https://example.test/i/tok")
-    );
+    let Some(link) = &state.invitation_link else {
+        panic!("the created link must stay");
+    };
+    assert_eq!(link.url, "https://example.test/i/tok");
+    assert_eq!(link.invitation.label(), "anna@example.test");
     // The form is cleared and the feedback reloads for the new guest.
     assert!(state.invitation_email.text.is_empty());
     assert!(matches!(state.feedback, Load::Loading));
     // A late answer of an older request is ignored.
     assert!(!state.apply_invited(2, Ok(Invited::default())));
+
+    // A failed next invitation never drops the only copy of the last link.
+    state.invitation_email.replace_text("ben@example.test");
+    state.invite_guest();
+    let retry = state.invitation_seq;
+    assert!(state.invitation_busy);
+    assert!(state.invitation_link.is_some());
+    assert!(state.apply_invited(retry, Err(ApiError::Server)));
+    assert_eq!(
+        state.invitation_link.as_ref().map(|link| link.url.as_str()),
+        Some("https://example.test/i/tok")
+    );
+}
+
+#[test]
+fn switching_the_stand_drops_the_old_answers() {
+    let mut state = board_state();
+    state.publications = Load::Ready(vec![
+        ActivePublication {
+            id: "pub_new".to_owned(),
+            ..ActivePublication::default()
+        },
+        ActivePublication {
+            id: "pub_old".to_owned(),
+            ..ActivePublication::default()
+        },
+    ]);
+    state.invitation_stand = Some("pub_old".to_owned());
+    state.invitation_link = Some(Invited {
+        invitation: Invitation {
+            email: "anna@example.test".to_owned(),
+            ..Invitation::default()
+        },
+        url: "https://example.test/i/anna".to_owned(),
+        ..Invited::default()
+    });
+    state.invitation_seq = 4;
+    state.feedback_seq = 9;
+    let invite_seq = state.invitation_seq;
+    let feedback_seq = state.feedback_seq;
+
+    // The chosen stand is gone: the panel moves to the remaining one and
+    // forgets what belonged to the old stand.
+    state.publications = Load::Ready(vec![ActivePublication {
+        id: "pub_new".to_owned(),
+        ..ActivePublication::default()
+    }]);
+    state.sync_invitation_stand();
+    assert_eq!(state.invitation_stand.as_deref(), Some("pub_new"));
+    assert!(state.invitation_link.is_none());
+    assert!(state.invitation_seq > invite_seq);
+    assert!(state.feedback_seq > feedback_seq);
+    // A late answer of the old stand never lands under the new one.
+    assert!(!state.apply_invited(invite_seq, Ok(Invited::default())));
+    assert!(!state.apply_feedback(feedback_seq, Ok(Vec::new())));
+
+    // The chooser moves the panel explicitly and drops the old answers too.
+    state.publications = Load::Ready(vec![
+        ActivePublication {
+            id: "pub_new".to_owned(),
+            ..ActivePublication::default()
+        },
+        ActivePublication {
+            id: "pub_third".to_owned(),
+            ..ActivePublication::default()
+        },
+    ]);
+    let invite_seq = state.invitation_seq;
+    state.choose_invitation_stand("pub_new");
+    // Already managed: nothing restarts.
+    assert_eq!(state.invitation_seq, invite_seq);
+    state.choose_invitation_stand("pub_third");
+    assert_eq!(state.invitation_stand.as_deref(), Some("pub_third"));
+    assert_eq!(state.share_publication_id().as_deref(), Some("pub_third"));
+    assert!(state.invitation_seq > invite_seq);
+
+    // Both stands are offered, so the older one stays reachable.
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("stand-pub_new").is_some());
+    assert!(rt.find("stand-pub_third").is_some());
+}
+
+#[test]
+fn publishing_a_new_stand_retargets_the_panel() {
+    let mut state = board_state();
+    state.publications = Load::Ready(vec![ActivePublication {
+        id: "pub_old".to_owned(),
+        ..ActivePublication::default()
+    }]);
+    state.invitation_stand = Some("pub_old".to_owned());
+    state.invitation_seq = 4;
+    assert!(state.apply_published(
+        1,
+        Ok(Published {
+            publication: Publication {
+                id: "pub_new".to_owned(),
+                ..Publication::default()
+            },
+            ..Published::default()
+        })
+    ));
+    assert_eq!(state.invitation_stand.as_deref(), Some("pub_new"));
+    assert_eq!(state.share_publication_id().as_deref(), Some("pub_new"));
+    assert!(state.invitation_seq > 4);
+}
+
+#[test]
+fn opening_another_board_forgets_invitations() {
+    let mut state = board_state();
+    state.invitation_stand = Some("pub_old".to_owned());
+    state.invitation_link = Some(Invited::default());
+    state.invitation_seq = 4;
+    state.feedback_seq = 9;
+    state.open_board("board_2");
+    assert!(state.invitation_stand.is_none());
+    assert!(state.invitation_link.is_none());
+    assert!(state.invitation_seq > 4);
+    assert!(state.feedback_seq > 9);
+    assert!(matches!(state.feedback, Load::Idle));
 }
 
 #[test]
@@ -1867,7 +1992,14 @@ fn invitation_panel_announces_creation_loading_and_copy() {
         },
         ..Published::default()
     });
-    state.invitation_url = Some("https://example.test/i/tok".to_owned());
+    state.invitation_link = Some(Invited {
+        invitation: Invitation {
+            email: "anna@example.test".to_owned(),
+            ..Invitation::default()
+        },
+        url: "https://example.test/i/tok".to_owned(),
+        ..Invited::default()
+    });
     state.invitation_error = Some("Die Eingabe ist ungültig.".to_owned());
     state.feedback = Load::Loading;
     let mut rt = runtime(state);
@@ -1877,6 +2009,12 @@ fn invitation_panel_announces_creation_loading_and_copy() {
     let heading = element(&rt, "invitations-heading");
     assert_eq!(heading.role, "heading");
     assert_eq!(heading.level, Some(3));
+
+    // The once-only link keeps the recipient it was created for.
+    assert_eq!(
+        element(&rt, "invite-link-label").text.as_deref(),
+        Some("Einladung für anna@example.test:")
+    );
 
     // Loading is a polite status and marked busy.
     let status = element(&rt, "invite-status");

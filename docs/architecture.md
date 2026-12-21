@@ -82,9 +82,10 @@ zweite Compose-Datei. *Status: `compose.yaml` mit `app`- und `test`-Service im B
 Beim Veröffentlichen wird eine serverseitige Kopie der ausgewählten Texte und bereinigten
 Bildvarianten erzeugt. Spätere Entwurfsänderungen berühren den Stand nicht; Widerruf, Ablauf und
 Passwort gelten sofort. Eine nachträgliche Rot-Markierung eines Assets blockiert alle betroffenen
-Stände. *Status: im Baum (`publication/service.go`, Gastseiten `/p/`, PDF); die
-Eigentümer-Vorschau zeigt dieselbe Seite wie die spätere Gastseite, ohne etwas zu speichern; Rot
-wird bei jeder Gastseite, jedem Medium und jedem PDF erneut geprüft.*
+Stände. *Status: im Baum (`publication/service.go`, Gastseiten `/p/` und persönliche
+Einladungen `/i/`, PDF); die Eigentümer-Vorschau zeigt dieselbe Seite wie die spätere Gastseite,
+ohne etwas zu speichern; Rot wird bei jeder Gastseite, jedem Medium und jedem PDF erneut
+geprüft.*
 
 **E7 · Hintergrundarbeit sind Zeilen mit Lease.**
 Jobs sind persistent, idempotent (Dedupe-Schlüssel), haben ein Zeitlimit und begrenzte
@@ -234,7 +235,8 @@ Vorhanden:
 - `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
   JPEG-Vorschauen, Rot/Gelb-Erkennung aus Dateiname und XMP-Label.
 - `backend/internal/api` – HTTP-Router (`cmd/server`), eigentümergebundene Endpunkte für Ideen,
-  Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/`, PDF und Share-Target-Fallback.
+  Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/` und `/i/`, PDF und
+  Share-Target-Fallback.
 - `backend/internal/publication`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` – unveränderliche
   Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer
   Linkimport und der Lease-basierte Job-Runner.

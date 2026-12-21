@@ -41,7 +41,7 @@ of `web-dist/` is Rune build output.
 
 The shell cache is versioned by build id (`ideas-shell-<BUILD_ID>`) and holds only public files: the page,
 manifest, icons and Rune's loader/wasm/js bundles. API answers, media bytes, private
-pages (`/api/`, `/media/`, `/p/`) and shared moodboards (`/s/`, `/share`) are never
+pages (`/api/`, `/media/`, `/p/`, `/i/`) and shared moodboards (`/s/`, `/share`) are never
 cached: private media must not outlive the page in shared cache storage. Navigations
 are network-first and fall back to the cached shell, then to `offline.html`; runtime
 caching is limited to static asset types so a server-rendered HTML answer never lands
