@@ -80,6 +80,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Compose variants
+        # Parses the default stack and the optional object-storage overlay
+        # without starting a container.
+        run: bash tests/compose-variants.sh
       - name: Build and start the test stack
         run: docker compose --profile test up -d --build test
       - name: Health
