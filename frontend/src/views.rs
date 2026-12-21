@@ -1,7 +1,9 @@
 //! The Rune views: session gate, inbox, idea detail and moodboard detail.
 
 use rune::tok::{self, Theme, type_};
-use rune::{Align, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, hex, row, text, text_input};
+use rune::{
+    Align, Color, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, hex, row, text, text_input,
+};
 
 use crate::models::{
     Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
@@ -70,7 +72,10 @@ fn accent(i: usize, dark: bool) -> Color {
                 c("#365B4A")
             }
         }
-        2 => tok::accent(2, dark),
+        2 => {
+            // The second accent is terracotta, not the default magenta.
+            if dark { c("#D99B87") } else { c("#B46453") }
+        }
         3 => {
             if dark {
                 c("#D69A6B")
@@ -323,7 +328,13 @@ fn nav_button(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El 
             t.control_off
         })
         .child(text(label.to_owned()).font(type_::LABEL).color(if active {
-            accent(0, dark)
+            // Dark green on dark grey is unreadable: the active tab uses the
+            // light sage in the dark theme.
+            if dark {
+                accent(4, dark)
+            } else {
+                accent(0, dark)
+            }
         } else {
             t.text_secondary
         }))
@@ -687,7 +698,8 @@ fn login_view(_state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         text("Mit deinem freigeschalteten Konto anmelden.".to_owned())
                             .font(type_::LABEL)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .align(Align::Center),
                     ),
             ),
     )
@@ -775,7 +787,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
     // form open so nothing is hidden.
     if !empty_list && !state.capture_open && !has_draft {
         return row().w_full().gap(8.0).center_y().child(
-            action("capture-open", "+ Idee festhalten", true, false, t, dark).on_press(
+            action("capture-open", "+ Idee festhalten", true, true, t, dark).on_press(
                 |s: &mut State, tx: &mut Tx| {
                     s.capture_open = true;
                     focus_after(tx, "capture-title");
@@ -1580,11 +1592,14 @@ fn detail_cover(
         1200.0,
         cx.env().scale,
     );
+    // A banner instead of the full photo: the editor below stays reachable
+    // without scrolling the picture away first.
     Some(
         el().key("detail-cover")
             .w_full()
+            .h(240.0)
             .radius(14.0)
-            .pixels(preview.pixels()),
+            .pixels_fit(preview.pixels(), SurfaceFit::Fill),
     )
 }
 
@@ -1827,7 +1842,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                     "create-board",
                     "Ins Moodboard",
                     !state.board_busy,
-                    true,
+                    false,
                     t,
                     dark,
                 )

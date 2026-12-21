@@ -139,6 +139,40 @@ type ideaDetail struct {
 	PersonLinks    []store.PersonLink           `json:"person_links,omitempty"`
 }
 
+// setCover names the first shareable image of the idea, so the detail page
+// can open with a photo the same way the inbox card does. Red-marked images
+// never become a cover.
+func setCover(idea *store.Idea, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	idea.CoverAssetID = ids[0]
+	idea.ImageAssetIDs = ids
+}
+
+// imageIDs keeps the image assets an owner may see, in upload order.
+func imageIDs(assets []store.Asset) []string {
+	var ids []string
+	for _, a := range assets {
+		if a.Kind == "image" && !a.Red {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+// sharedImageIDs does the same for a reader: SharedAssets already excludes red
+// and unapproved yellow images.
+func sharedImageIDs(assets []store.SharedAsset) []string {
+	var ids []string
+	for _, a := range assets {
+		if a.Kind == "image" {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
 func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 	user := session(r).User
 	id := r.PathValue("id")
@@ -155,6 +189,7 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		detail.Assets = assets
+		setCover(&detail.Idea, sharedImageIDs(assets))
 		writeJSON(w, http.StatusOK, detail)
 		return
 	}
@@ -165,6 +200,7 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail.Assets = assets
+	setCover(&detail.Idea, imageIDs(assets))
 	if detail.Sources, err = s.store.Sources(r.Context(), id); err != nil {
 		s.internal(w, r, err)
 		return
