@@ -684,12 +684,9 @@ fn login_failed(message: &str, t: Theme, dark: bool) -> El {
 
 fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let empty = matches!(&state.inbox, Load::Ready(ideas) if ideas.is_empty());
-    let mut page = col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .gap(10.0)
-        .child(scope_bar(state, t, dark));
+    // The own/shared switch lives in the top bar now: no second row of the
+    // same chips here.
+    let mut page = col().w_full().grow(1.0).shrink().gap(10.0);
     // The shared inbox is a quiet reading list: no capture form, filters or
     // selection that would only apply to the own ideas.
     if !state.shared_inbox {
@@ -727,30 +724,6 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             .scroll_edge_fade(12.0)
             .child(idea_list(state, cx, t, dark)),
     )
-}
-
-/// Switches between the own ideas and the ones shared with this account.
-fn scope_bar(state: &State, t: Theme, dark: bool) -> El {
-    let mut bar = row().w_full().gap(6.0).flex_wrap().center_y();
-    if state.shared_inbox {
-        bar = bar
-            .child(
-                chip("scope-own", "‹ Meine Ideen", false, t, dark)
-                    .on_press(|s: &mut State| s.show_shared_ideas(false)),
-            )
-            .child(chip("scope-shared", "Mit mir geteilt", true, t, dark))
-            .child(
-                text("Nur lesbar.".to_owned())
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
-            );
-    } else {
-        bar = bar.child(
-            chip("scope-shared", "Mit mir geteilt", false, t, dark)
-                .on_press(|s: &mut State| s.show_shared_ideas(true)),
-        );
-    }
-    bar
 }
 
 fn capture_card(state: &State, t: Theme, dark: bool) -> El {

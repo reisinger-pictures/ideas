@@ -391,8 +391,8 @@ fn shared_inbox_shows_granted_ideas_without_owner_controls() {
 
     let mut rt = runtime(state);
     rt.frame(0.0);
-    assert!(rt.find("scope-shared").is_some());
-    assert!(rt.find("scope-own").is_some());
+    assert!(rt.find("nav-shared").is_some());
+    assert!(rt.find("nav-ideas").is_some());
     assert!(rt.find("idea-card-idea_2").is_some());
     // No capture form, favourite or selection for ideas one may only read.
     assert!(rt.find("capture-title").is_none());
