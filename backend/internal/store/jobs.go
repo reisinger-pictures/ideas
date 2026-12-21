@@ -134,31 +134,48 @@ func scanJob(row scanner) (Job, error) {
 	return j, err
 }
 
-// ClaimJob leases the next ready job. A job whose lease expired (the process
-// died) is claimed again, which is what makes the worker crash-safe.
+// ClaimJob leases the next ready job without a per-owner limit.
 func (s *Store) ClaimJob(ctx context.Context, lease time.Duration) (Job, error) {
-	now := time.Now().UTC()
-	leaseUntil := now.Add(lease)
+	return s.ClaimJobFair(ctx, lease, 0)
+}
+
+// ClaimJobFair leases the next ready job, running at most perOwner jobs per
+// owner at the same time. perOwner 0 means no limit at the store level; the
+// worker and the configuration always pass a limit of at least 1. Among the
+// eligible jobs the oldest wins, but an owner that already runs perOwner jobs
+// is skipped: one account cannot monopolize the queue and a long job of one
+// owner does not starve the others.
+//
+// A job whose lease expired (the process died) is claimed again, which is
+// what makes the worker crash-safe.
+func (s *Store) ClaimJobFair(ctx context.Context, lease time.Duration, perOwner int) (Job, error) {
+	now := Now()
+	leaseUntil := FormatTime(time.Now().Add(lease))
 	// A job whose process died repeatedly ends as failed instead of being
 	// reclaimed forever.
 	if _, err := s.DB.ExecContext(ctx, `
 		UPDATE jobs SET status = 'failed', last_error = 'lease expired after max attempts', updated_at = ?
 		WHERE status = 'running' AND lease_until < ? AND attempts >= max_attempts`,
-		Now(), Now()); err != nil {
+		now, now); err != nil {
 		return Job{}, err
 	}
 	row := s.DB.QueryRowContext(ctx, `
 		UPDATE jobs
 		SET status = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ?
 		WHERE id = (
-			SELECT id FROM jobs
-			WHERE (status = 'pending' AND run_after <= ?)
-			   OR (status = 'running' AND lease_until < ? AND attempts < max_attempts)
-			ORDER BY run_after LIMIT 1
+			SELECT j.id FROM jobs j
+			WHERE ((j.status = 'pending' AND j.run_after <= ?)
+			    OR (j.status = 'running' AND j.lease_until < ? AND j.attempts < j.max_attempts))
+			  AND (? <= 0 OR (
+			      SELECT COUNT(*) FROM jobs r
+			      WHERE r.owner_id = j.owner_id AND r.status = 'running' AND r.lease_until >= ?
+			  ) < ?)
+			ORDER BY j.run_after, j.created_at, j.id
+			LIMIT 1
 		)
 		RETURNING id, owner_id, kind, payload, status, attempts, max_attempts, run_after,
 		          COALESCE(lease_until, ''), last_error, created_at, updated_at`,
-		leaseUntil.Format(TimeFormat), Now(), Now(), Now())
+		leaseUntil, now, now, now, perOwner, now, perOwner)
 	j, err := scanJob(row)
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrNotFound
@@ -166,33 +183,78 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration) (Job, error) 
 	return j, err
 }
 
-func (s *Store) CompleteJob(ctx context.Context, id string) error {
-	_, err := s.DB.ExecContext(ctx, `
-		UPDATE jobs SET status = 'done', lease_until = NULL, updated_at = ? WHERE id = ?`, Now(), id)
-	return err
+// ErrLeaseLost means the attempt no longer holds its lease: another slot
+// reclaimed the job. Its renewal and its result must be dropped.
+var ErrLeaseLost = errors.New("job lease lost")
+
+// RenewJobLease extends the lease of the attempt identified by the fencing
+// token attempts. A long job (a ten minute transcription) stays owned by its
+// slot instead of being reclaimed when the lease expires.
+func (s *Store) RenewJobLease(ctx context.Context, id string, attempts int, lease time.Duration) error {
+	return s.fencedJob(ctx, `
+		UPDATE jobs SET lease_until = ?, updated_at = ?
+		WHERE id = ? AND attempts = ? AND status = 'running'`,
+		FormatTime(time.Now().Add(lease)), Now(), id, attempts)
+}
+
+// CompleteJob marks the fenced attempt done.
+func (s *Store) CompleteJob(ctx context.Context, id string, attempts int) error {
+	return s.fencedJob(ctx, `
+		UPDATE jobs SET status = 'done', lease_until = NULL, updated_at = ?
+		WHERE id = ? AND attempts = ? AND status = 'running'`, Now(), id, attempts)
+}
+
+// ReleaseJob puts a claimed job back without consuming an attempt and without
+// touching last_error: it is used when a circuit is open and the provider was
+// never asked. runAfter delays the next claim until the circuit may probe
+// again.
+func (s *Store) ReleaseJob(ctx context.Context, id string, attempts int, runAfter time.Time) error {
+	return s.fencedJob(ctx, `
+		UPDATE jobs SET status = 'pending', attempts = attempts - 1, lease_until = NULL,
+			run_after = ?, updated_at = ?
+		WHERE id = ? AND attempts = ? AND status = 'running'`,
+		FormatTime(runAfter), Now(), id, attempts)
+}
+
+// fencedJob runs an update that is only valid for the current attempt and
+// reports a lost lease when it no longer matched.
+func (s *Store) fencedJob(ctx context.Context, query string, args ...any) error {
+	res, err := s.DB.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 // FailJob retries with exponential backoff until max_attempts, then marks the
-// job failed with the last error kept for the user.
-func (s *Store) FailJob(ctx context.Context, id, message string) error {
-	var attempts, max int
-	if err := s.DB.QueryRowContext(ctx, `SELECT attempts, max_attempts FROM jobs WHERE id = ?`, id).Scan(&attempts, &max); err != nil {
+// job failed with the last error kept for the user. The update is fenced: a
+// stale attempt cannot overwrite the state of a newer one.
+func (s *Store) FailJob(ctx context.Context, id string, attempts int, message string) error {
+	var max int
+	if err := s.DB.QueryRowContext(ctx, `SELECT max_attempts FROM jobs WHERE id = ?`, id).Scan(&max); err != nil {
 		return err
 	}
 	if len(message) > 2000 {
 		message = message[:2000]
 	}
 	if attempts >= max {
-		_, err := s.DB.ExecContext(ctx, `
-			UPDATE jobs SET status = 'failed', lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
-			message, Now(), id)
-		return err
+		return s.fencedJob(ctx, `
+			UPDATE jobs SET status = 'failed', lease_until = NULL, last_error = ?, updated_at = ?
+			WHERE id = ? AND attempts = ? AND status = 'running'`,
+			message, Now(), id, attempts)
 	}
 	backoff := time.Duration(1<<uint(attempts)) * 30 * time.Second
-	_, err := s.DB.ExecContext(ctx, `
-		UPDATE jobs SET status = 'pending', lease_until = NULL, last_error = ?, run_after = ?, updated_at = ? WHERE id = ?`,
-		message, FormatTime(time.Now().Add(backoff)), Now(), id)
-	return err
+	return s.fencedJob(ctx, `
+		UPDATE jobs SET status = 'pending', lease_until = NULL, last_error = ?, run_after = ?, updated_at = ?
+		WHERE id = ? AND attempts = ? AND status = 'running'`,
+		message, FormatTime(time.Now().Add(backoff)), Now(), id, attempts)
 }
 
 func (s *Store) SaveAIResult(ctx context.Context, ideaID string, revision int, kind, content string) error {

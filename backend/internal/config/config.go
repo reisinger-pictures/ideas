@@ -31,6 +31,16 @@ type Config struct {
 	Allowlist  Allowlist
 	AI         AI
 	Transcribe Transcribe
+	Jobs       Jobs
+}
+
+// Jobs controls the background worker.
+type Jobs struct {
+	// Slots is how many jobs run at the same time (1..16).
+	Slots int
+	// PerOwner caps concurrent jobs per owner (1..Slots) so one account
+	// cannot monopolize the queue.
+	PerOwner int
 }
 
 type OIDC struct {
@@ -104,6 +114,10 @@ func Load() (Config, error) {
 			Command:   env("IDEAS_TRANSCRIBE_CMD", ""),
 			ModelPath: env("IDEAS_WHISPER_MODEL", "/data/models/ggml-base.bin"),
 		},
+		Jobs: Jobs{
+			Slots:    envInt("IDEAS_JOB_SLOTS", 3),
+			PerOwner: envInt("IDEAS_JOB_PER_OWNER", 1),
+		},
 	}
 	if u, err := url.Parse(c.PublicURL); err == nil && u.Scheme == "https" {
 		c.SecureCookies = true
@@ -139,6 +153,14 @@ func (c Config) Validate() error {
 		if c.OIDC.ClientSecret == "" {
 			errs = append(errs, errors.New("IDEAS_OIDC_CLIENT_SECRET is required"))
 		}
+	}
+	// The worker's safe defaults only apply to unset fields; an explicit
+	// out-of-range value must stop the start instead of silently falling back.
+	if c.Jobs.Slots < 1 || c.Jobs.Slots > 16 {
+		errs = append(errs, fmt.Errorf("IDEAS_JOB_SLOTS must be between 1 and 16, got %d", c.Jobs.Slots))
+	}
+	if c.Jobs.PerOwner < 1 || c.Jobs.PerOwner > c.Jobs.Slots {
+		errs = append(errs, fmt.Errorf("IDEAS_JOB_PER_OWNER must be between 1 and IDEAS_JOB_SLOTS (%d), got %d", c.Jobs.Slots, c.Jobs.PerOwner))
 	}
 	return errors.Join(errs...)
 }

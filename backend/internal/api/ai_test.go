@@ -126,7 +126,11 @@ func TestAIRequestIsOwnerBoundAndRevisionBound(t *testing.T) {
 	}
 
 	// A finished job keeps its dedupe key; the next request must run again.
-	if err := a.store.CompleteJob(ctx, jobID); err != nil {
+	claimed, err := a.store.ClaimJob(ctx, time.Minute)
+	if err != nil || claimed.ID != jobID {
+		t.Fatalf("claim job = %+v err=%v", claimed, err)
+	}
+	if err := a.store.CompleteJob(ctx, jobID, claimed.Attempts); err != nil {
 		t.Fatalf("complete job: %v", err)
 	}
 	next := decode(t, a.jsonRequest(alice, http.MethodPost, path, map[string]string{"kind": "variants"}))["job"].(map[string]any)
@@ -176,7 +180,13 @@ func TestAIQuotaPerAccountKeepsOtherAccountsServed(t *testing.T) {
 
 	// Finishing a job frees the slot. The old dedupe key then leads to the
 	// :again_ path, which passes the same quota.
-	if err := a.store.CompleteJob(context.Background(), first["id"].(string)); err != nil {
+	firstID := first["id"].(string)
+	// The job was never claimed: mark this one attempt running so the fenced
+	// completion accepts it, without touching the other queued jobs.
+	if _, err := a.store.DB.Exec(`UPDATE jobs SET status = 'running' WHERE id = ?`, firstID); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	if err := a.store.CompleteJob(context.Background(), firstID, 0); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	again := decode(t, requestAIFor(t, a, alice, aliceIdea, "variants"))["job"].(map[string]any)

@@ -107,6 +107,8 @@ Pflichtfelder werden beim Start geprüft.
 | `IDEAS_AI_REQUESTS_PER_HOUR` | `30` | nein | Maximale Zahl gestarteter KI-Jobs pro Konto und Stunde; darüber HTTP 429 mit `Retry-After`. `0` deaktiviert die Grenze. |
 | `IDEAS_TRANSCRIBE_CMD` | – | nein | Kommandozeile der lokalen Transkription; `{input}` und `{output}` werden ersetzt. Ohne Eintrag ist Diktat deaktiviert. |
 | `IDEAS_WHISPER_MODEL` | `/data/models/ggml-base.bin` | nein | Pfad zum lokalen Whisper-Modell. Das Modell wird **nicht** mitgeliefert. |
+| `IDEAS_JOB_SLOTS` | `3` | nein | Gleichzeitig laufende Hintergrundjobs (1..16). |
+| `IDEAS_JOB_PER_OWNER` | `1` | nein | Höchstens gleichzeitige Jobs pro Konto (1..`IDEAS_JOB_SLOTS`); unterhalb der Slot-Zahl kann ein Konto die Queue nicht monopolisieren. |
 
 Hinweise:
 

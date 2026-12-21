@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,6 +46,388 @@ func TestExecuteRecoversFromHandlerCrash(t *testing.T) {
 	}}
 	if err := w.execute(context.Background(), store.Job{Kind: "x"}); err == nil {
 		t.Fatalf("a crashing handler must be reported as an error")
+	}
+}
+
+// A hanging provider is cut at the kind timeout instead of holding a slot for
+// the ten minute default.
+func TestKindTimeoutBoundsAHangingHandler(t *testing.T) {
+	w := &Worker{
+		JobTimeout:  time.Hour,
+		KindTimeout: map[string]time.Duration{"ai-variant": 20 * time.Millisecond},
+		Handlers: map[string]Handler{
+			"ai-variant": func(ctx context.Context, j store.Job) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		},
+	}
+	start := time.Now()
+	err := w.execute(context.Background(), store.Job{Kind: "ai-variant"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("hanging provider = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("kind timeout took %s", elapsed)
+	}
+}
+
+// A provider that keeps failing opens its circuit: further jobs fail fast
+// without reaching the provider, and after the cooldown one probe is allowed.
+func TestCircuitBreakerFailsFastAndRecovers(t *testing.T) {
+	calls := 0
+	down := true
+	w := &Worker{
+		Handlers: map[string]Handler{"ai-variant": func(ctx context.Context, j store.Job) error {
+			calls++
+			if down {
+				return errors.New("provider down")
+			}
+			return nil
+		}},
+		Breaker: BreakerConfig{Failures: 2, Cooldown: 20 * time.Millisecond},
+	}
+	job := store.Job{Kind: "ai-variant"}
+	for i := 0; i < 2; i++ {
+		if err := w.execute(context.Background(), job); err == nil {
+			t.Fatalf("attempt %d: provider failure must be returned", i)
+		}
+	}
+	if err := w.execute(context.Background(), job); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("open circuit = %v, want ErrCircuitOpen", err)
+	}
+	if calls != 2 {
+		t.Fatalf("the open circuit still called the provider: calls=%d", calls)
+	}
+	time.Sleep(30 * time.Millisecond)
+	down = false
+	if err := w.execute(context.Background(), job); err != nil {
+		t.Fatalf("probe after cooldown: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("probe did not reach the provider: calls=%d", calls)
+	}
+}
+
+// While half-open exactly one probe holds the token; a failed probe reopens
+// the circuit immediately.
+func TestBreakerAllowsOneProbe(t *testing.T) {
+	b := &breaker{}
+	cfg := BreakerConfig{Failures: 1, Cooldown: time.Minute}
+	now := time.Now()
+	if !b.allow(now) {
+		t.Fatal("a closed breaker must allow")
+	}
+	b.fail(cfg, now)
+	if b.allow(now) {
+		t.Fatal("an open breaker must not allow")
+	}
+	after := now.Add(time.Minute + time.Second)
+	if !b.allow(after) {
+		t.Fatal("one probe after the cooldown must be allowed")
+	}
+	if b.allow(after) {
+		t.Fatal("a second probe must not run in parallel")
+	}
+	b.fail(cfg, after)
+	if b.allow(after) {
+		t.Fatal("a failed probe must reopen the circuit")
+	}
+	if !b.allow(after.Add(time.Minute + time.Second)) {
+		t.Fatal("the next probe after another cooldown must be allowed")
+	}
+	b.ok()
+	if !b.allow(after) {
+		t.Fatal("a successful probe must close the circuit")
+	}
+}
+
+// A job deferred by an open circuit was never sent to the provider, so it
+// keeps its attempt counter and its last real error and waits for the
+// circuit instead of burning a retry.
+func TestCircuitOpenDoesNotConsumeAnAttempt(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	u := workerUser(t, st, "circuit@example.test")
+	job, err := st.EnqueueJob(ctx, u.ID, "ai-variant", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	const providerErr = "AI request failed with status 502"
+	if _, err := st.DB.Exec(`UPDATE jobs SET last_error = ? WHERE id = ?`, providerErr, job.ID); err != nil {
+		t.Fatalf("seed last_error: %v", err)
+	}
+	calls := 0
+	w := &Worker{
+		Store: st,
+		Handlers: map[string]Handler{"ai-variant": func(ctx context.Context, j store.Job) error {
+			calls++
+			return nil
+		}},
+		Breaker: BreakerConfig{Failures: 1, Cooldown: time.Minute},
+	}
+	w.breaker("ai-variant").fail(w.breakerConfig(), time.Now())
+
+	w.handle(ctx, claimed)
+
+	if calls != 0 {
+		t.Fatalf("the open circuit still ran the handler")
+	}
+	got, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if got.Status != "pending" || got.Attempts != 0 {
+		t.Fatalf("deferred job = status %q attempts %d, want pending/0", got.Status, got.Attempts)
+	}
+	if got.LastError != providerErr {
+		t.Fatalf("last_error = %q, want the provider error kept", got.LastError)
+	}
+	if got.LeaseUntil != "" {
+		t.Fatalf("deferred job still holds a lease: %q", got.LeaseUntil)
+	}
+	if got.RunAfter <= store.Now() {
+		t.Fatalf("deferred job must wait for the circuit, run_after = %s", got.RunAfter)
+	}
+}
+
+// The renewer keeps a long attempt alive...
+func TestKeepLeaseRenewsWhileRunning(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	u := workerUser(t, st, "renew-worker@example.test")
+	if _, err := st.EnqueueJob(ctx, u.ID, "work", "", map[string]string{}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	release := make(chan struct{})
+	w := &Worker{
+		Store: st,
+		Lease: 100 * time.Millisecond,
+		Handlers: map[string]Handler{"work": func(ctx context.Context, j store.Job) error {
+			<-release
+			return nil
+		}},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.handle(ctx, claimed)
+	}()
+	time.Sleep(250 * time.Millisecond) // several renew ticks
+	got, err := st.Job(ctx, u.ID, claimed.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if got.LeaseUntil <= claimed.LeaseUntil {
+		t.Fatalf("lease was not renewed: %q -> %q", claimed.LeaseUntil, got.LeaseUntil)
+	}
+	close(release)
+	<-done
+	final, err := st.Job(ctx, u.ID, claimed.ID)
+	if err != nil {
+		t.Fatalf("final job: %v", err)
+	}
+	if final.Status != "done" {
+		t.Fatalf("job status = %q, want done", final.Status)
+	}
+}
+
+// ...and abandons the attempt once another slot reclaimed the job, so a stale
+// attempt cannot write anything into the new run.
+func TestKeepLeaseAbandonsAttemptWhenLeaseIsLost(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	u := workerUser(t, st, "lost@example.test")
+	if _, err := st.EnqueueJob(ctx, u.ID, "work", "", map[string]string{}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	// The lease expires and a second slot takes the job over.
+	if _, err := st.DB.Exec(`UPDATE jobs SET lease_until = ? WHERE id = ?`,
+		store.FormatTime(time.Now().Add(-time.Hour)), claimed.ID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	second, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("second claim: %v", err)
+	}
+	w := &Worker{
+		Store: st,
+		Lease: 100 * time.Millisecond,
+		Handlers: map[string]Handler{"work": func(ctx context.Context, j store.Job) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.handle(ctx, claimed)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a lost lease did not cancel the stale attempt")
+	}
+	got, err := st.Job(ctx, u.ID, claimed.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if got.Status != "running" || got.Attempts != second.Attempts || got.LastError != "" {
+		t.Fatalf("stale attempt changed the new run: %+v", got)
+	}
+}
+
+func workerStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func workerUser(t *testing.T, st *store.Store, email string) store.UserRecord {
+	t.Helper()
+	u, err := st.UpsertUser(context.Background(), "test", email, email, "Test "+email)
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	return u
+}
+
+// runWorker starts w in the background and stops it before the test ends.
+func runWorker(t *testing.T, w *Worker) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+// A slow AI job of one owner must not block the link import of another
+// owner: the slots run in parallel and the per-owner cap keeps the slow
+// owner from taking a second slot.
+func TestSlowJobDoesNotBlockAnotherOwner(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	slow := workerUser(t, st, "slow@example.test")
+	fast := workerUser(t, st, "fast@example.test")
+	if _, err := st.EnqueueJob(ctx, slow.ID, "ai-variant", "", map[string]string{"n": "slow"}); err != nil {
+		t.Fatalf("enqueue slow: %v", err)
+	}
+	if _, err := st.EnqueueJob(ctx, fast.ID, "link-import", "", map[string]string{"n": "fast"}); err != nil {
+		t.Fatalf("enqueue fast: %v", err)
+	}
+
+	slowStarted := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	fastDone := make(chan struct{})
+	w := &Worker{
+		Store:       st,
+		Poll:        5 * time.Millisecond,
+		Slots:       2,
+		MaxPerOwner: 1,
+		Handlers: map[string]Handler{
+			"ai-variant": func(ctx context.Context, j store.Job) error {
+				close(slowStarted)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil
+			},
+			"link-import": func(ctx context.Context, j store.Job) error {
+				close(fastDone)
+				return nil
+			},
+		},
+	}
+	runWorker(t, w)
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slow job never started")
+	}
+	select {
+	case <-fastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a slow job blocked the link import of another owner")
+	}
+}
+
+// One owner never runs more jobs at once than MaxPerOwner, even when free
+// slots exist.
+func TestWorkerCapsConcurrentJobsPerOwner(t *testing.T) {
+	ctx := context.Background()
+	st := workerStore(t)
+	a := workerUser(t, st, "cap-a@example.test")
+	b := workerUser(t, st, "cap-b@example.test")
+	const jobsA = 3
+	for i := 0; i < jobsA; i++ {
+		if _, err := st.EnqueueJob(ctx, a.ID, "work", "", map[string]int{"i": i}); err != nil {
+			t.Fatalf("enqueue a: %v", err)
+		}
+	}
+	if _, err := st.EnqueueJob(ctx, b.ID, "work", "", map[string]int{"i": 0}); err != nil {
+		t.Fatalf("enqueue b: %v", err)
+	}
+
+	var mu sync.Mutex
+	running := map[string]int{}
+	maxA := 0
+	finished := make(chan struct{}, jobsA+1)
+	w := &Worker{
+		Store:       st,
+		Poll:        5 * time.Millisecond,
+		Slots:       3,
+		MaxPerOwner: 1,
+		Handlers: map[string]Handler{"work": func(ctx context.Context, j store.Job) error {
+			mu.Lock()
+			running[j.OwnerID]++
+			if j.OwnerID == a.ID && running[j.OwnerID] > maxA {
+				maxA = running[j.OwnerID]
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			mu.Lock()
+			running[j.OwnerID]--
+			mu.Unlock()
+			finished <- struct{}{}
+			return nil
+		}},
+	}
+	runWorker(t, w)
+	for i := 0; i < jobsA+1; i++ {
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("job %d did not finish", i)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxA > 1 {
+		t.Fatalf("owner A ran %d jobs at once, want at most 1", maxA)
 	}
 }
 
