@@ -840,7 +840,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
             &state.draft_title,
             "capture-title",
             "Neue Idee",
-            "Was ist dir aufgefallen?",
+            "Was möchtest du fotografieren?",
             false,
             t,
         )
@@ -927,7 +927,7 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
                     if state.capture_busy {
                         "Speichert …"
                     } else {
-                        "Speichern"
+                        "Festhalten"
                     },
                     can_save,
                     true,
@@ -1287,10 +1287,14 @@ fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             dark,
         ),
         Load::Ready(ideas) => {
-            let mut list = col().w_full().gap(20.0).py(8.0);
+            // A responsive card grid: three columns on a desktop, one on a
+            // phone. Cards carry a minimum width and share the free space of
+            // their line, so the collection breathes instead of stretching.
+            let mut grid = row().w_full().gap(16.0).flex_wrap();
             for idea in ideas {
-                list = list.child(idea_card(idea, state, cx, t, dark));
+                grid = grid.child(idea_card(idea, state, cx, t, dark));
             }
+            let mut list = col().w_full().gap(16.0).py(8.0).child(grid);
             if state.inbox_has_more {
                 list = list.child(
                     action(
@@ -1440,7 +1444,8 @@ fn idea_card(idea: &Idea, state: &State, cx: &mut Cx<State>, t: Theme, dark: boo
 
     let mut card = col()
         .key(format!("idea-card-{id}"))
-        .w_full()
+        .min_w(300.0)
+        .grow(1.0)
         .gap(8.0)
         .padding(14.0)
         .radius(12.0)
