@@ -2936,6 +2936,7 @@ fn ai_card_shows_the_configuration_state() {
     rt.frame(0.0);
     assert!(rt.find("ai-card").is_some());
     assert!(rt.find("ai-request-variants").is_some());
+    assert!(rt.find("ai-request-tags").is_some());
     assert!(rt.find("ai-not-configured").is_none());
 
     let mut state = detail_state();

@@ -2648,10 +2648,11 @@ fn dictation_card(state: &State, t: Theme, dark: bool) -> El {
 // --- AI suggestions ---------------------------------------------------------
 
 /// The request buttons of the AI card.
-const AI_ACTIONS: [(&str, &str); 3] = [
+const AI_ACTIONS: [(&str, &str); 4] = [
     ("title", "Titel vorschlagen"),
     ("variants", "Varianten anfordern"),
     ("summary", "Zusammenfassung"),
+    ("tags", "Tags vorschlagen"),
 ];
 
 fn ai_card(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
@@ -2866,10 +2867,10 @@ fn ai_apply_label(state: &State) -> String {
 
 /// The edited value the variants are compared with, shortened for the header.
 fn original_preview(state: &State) -> String {
-    let source = if state.ai.kind == "title" {
-        &state.detail_title.text
-    } else {
-        &state.detail_body.text
+    let source = match state.ai.kind.as_str() {
+        "title" => &state.detail_title.text,
+        "tags" => &state.detail_tags.text,
+        _ => &state.detail_body.text,
     };
     let trimmed = source.trim();
     if trimmed.is_empty() {
