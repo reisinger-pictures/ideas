@@ -224,6 +224,7 @@ mod web {
         LayoutSettings, LinkStatus, Me, MoodboardPlan, PendingShare, Published, Shooting,
         TRANSCRIPT_KIND, entry, object, to_json,
     };
+    use rune::Tx;
     use rune::rune_json::Value;
 
     #[derive(Default)]
@@ -917,6 +918,17 @@ mod web {
         });
     }
 
+    /// Moves focus to the control that replaced the pressed portal one, as
+    /// the views do: only a keyboard-driven action draws the ring, and an
+    /// offscreen target is revealed first.
+    fn focus_portal(state: &mut State, tx: &mut Tx) {
+        if let Some(key) = state.take_portal_focus() {
+            let ring = tx.focus_visible();
+            tx.scroll_into_view(key.as_str());
+            tx.focus_when_shown(key, ring);
+        }
+    }
+
     pub fn create_idea_shooting(state: &mut State, idea_id: &str, title: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -955,7 +967,13 @@ mod web {
             let result = send("DELETE", &path, Some(&csrf), None, None)
                 .await
                 .map(|_| ());
-            handle.update_if(move |s, _| s.apply_shooting_removed(seq, &answer_id, result));
+            handle.update_if(move |s, tx| {
+                let applied = s.apply_shooting_removed(seq, &answer_id, result);
+                if applied {
+                    focus_portal(s, tx);
+                }
+                applied
+            });
         });
     }
 
@@ -1034,7 +1052,13 @@ mod web {
                     Ok(raw) => parse::<HandoffEnvelope>(&raw).map(|answer| answer.handoff),
                     Err(err) => Err(err),
                 };
-            handle.update_if(move |s, _| s.apply_handoff_delivered(seq, &answer_id, result));
+            handle.update_if(move |s, tx| {
+                let applied = s.apply_handoff_delivered(seq, &answer_id, result);
+                if applied {
+                    focus_portal(s, tx);
+                }
+                applied
+            });
         });
     }
 

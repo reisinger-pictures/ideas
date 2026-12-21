@@ -411,6 +411,8 @@ pub struct State {
     pub idea_comment_draft: TextEdit,
     pub idea_comment_busy: bool,
     pub idea_comment_error: Option<String>,
+    /// Last saved comment, announced by the section's status region.
+    pub idea_comment_notice: Option<String>,
     pub idea_comment_seq: u64,
     /// Title input for a new shooting of the open idea.
     pub shooting_title: TextEdit,
@@ -418,6 +420,10 @@ pub struct State {
     /// "finished:<asset id>", "handoff:<target>" or "deliver:<handoff id>".
     pub portal_busy: Option<String>,
     pub portal_error: Option<String>,
+    /// Last portal answer, announced by the section's status region.
+    pub portal_notice: Option<String>,
+    /// Control that takes focus once a portal answer is on screen.
+    pub portal_focus: Option<String>,
     pub portal_seq: u64,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
@@ -620,10 +626,13 @@ impl Default for State {
             idea_comment_draft: TextEdit::new(""),
             idea_comment_busy: false,
             idea_comment_error: None,
+            idea_comment_notice: None,
             idea_comment_seq: 0,
             shooting_title: TextEdit::new(""),
             portal_busy: None,
             portal_error: None,
+            portal_notice: None,
+            portal_focus: None,
             portal_seq: 0,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
@@ -1582,10 +1591,13 @@ impl State {
         self.idea_comment_draft.clear();
         self.idea_comment_busy = false;
         self.idea_comment_error = None;
+        self.idea_comment_notice = None;
         self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
         self.shooting_title.clear();
         self.portal_busy = None;
         self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
         self.portal_seq = Self::next(&mut self.portal_seq);
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
@@ -1694,10 +1706,13 @@ impl State {
         self.idea_comment_draft.clear();
         self.idea_comment_busy = false;
         self.idea_comment_error = None;
+        self.idea_comment_notice = None;
         self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
         self.shooting_title.clear();
         self.portal_busy = None;
         self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
         self.portal_seq = Self::next(&mut self.portal_seq);
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
@@ -2543,6 +2558,7 @@ impl State {
         }
         self.idea_comment_busy = true;
         self.idea_comment_error = None;
+        self.idea_comment_notice = None;
         self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
         api::add_idea_comment(self, &idea_id, &body);
     }
@@ -2560,9 +2576,13 @@ impl State {
                     detail.idea_comments.push(comment);
                 }
                 self.idea_comment_error = None;
+                self.idea_comment_notice = Some("Kommentar gespeichert.".to_owned());
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.idea_comment_error = Some(err.message()),
+            Err(err) => {
+                self.idea_comment_notice = None;
+                self.idea_comment_error = Some(err.message());
+            }
         }
         true
     }
@@ -2576,8 +2596,62 @@ impl State {
         let idea_id = self.current_idea_id().map(str::to_owned)?;
         self.portal_busy = Some(busy);
         self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
         self.portal_seq = Self::next(&mut self.portal_seq);
         Some(idea_id)
+    }
+
+    /// The control that should take focus after `shooting_id` is unlinked:
+    /// the nearest remaining shooting's remove button, else the portal
+    /// heading. Only keys this state actually renders are returned.
+    fn portal_focus_after_shooting(&self, shooting_id: &str) -> String {
+        let Some(detail) = self.detail.ready() else {
+            return "portal-heading".to_owned();
+        };
+        if let Some(index) = detail
+            .shootings
+            .iter()
+            .position(|shooting| shooting.id == shooting_id)
+            && let Some(next) = detail.shootings[index + 1..]
+                .iter()
+                .chain(detail.shootings[..index].iter().rev())
+                .next()
+        {
+            return format!("shooting-remove-{}", next.id);
+        }
+        "portal-heading".to_owned()
+    }
+
+    /// The control that should take focus after a handoff stops being
+    /// deliverable: the nearest prepared handoff, else the portal heading.
+    fn portal_focus_after_handoff(&self, handoff_id: &str) -> String {
+        let Some(detail) = self.detail.ready() else {
+            return "portal-heading".to_owned();
+        };
+        if let Some(index) = detail
+            .handoffs
+            .iter()
+            .position(|handoff| handoff.id == handoff_id)
+        {
+            for handoff in detail.handoffs[index + 1..]
+                .iter()
+                .chain(detail.handoffs[..index].iter().rev())
+            {
+                if handoff.is_prepared() {
+                    return format!("handoff-deliver-{}", handoff.id);
+                }
+            }
+        }
+        if let Some(handoff) = detail.handoffs.iter().find(|handoff| handoff.is_prepared()) {
+            return format!("handoff-deliver-{}", handoff.id);
+        }
+        "portal-heading".to_owned()
+    }
+
+    /// Takes the focus request of the last portal answer, if any.
+    pub fn take_portal_focus(&mut self) -> Option<String> {
+        self.portal_focus.take()
     }
 
     /// Creates and links a shooting with the typed title.
@@ -2607,9 +2681,13 @@ impl State {
                     detail.shootings.push(shooting);
                 }
                 self.portal_error = None;
+                self.portal_notice = Some("Shooting verknüpft.".to_owned());
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.portal_error = Some(err.message()),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
         }
         true
     }
@@ -2634,13 +2712,29 @@ impl State {
         self.portal_busy = None;
         match result {
             Ok(()) => {
+                // The removed shooting is still in the list: pick its
+                // neighbour before the row disappears.
+                let focus = self.portal_focus_after_shooting(shooting_id);
+                let mut label = String::new();
                 if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(shooting) = detail.shootings.iter().find(|s| s.id == shooting_id) {
+                        label = shooting.label();
+                    }
                     detail.shootings.retain(|s| s.id != shooting_id);
                 }
+                self.portal_focus = Some(focus);
+                self.portal_notice = Some(if label.is_empty() {
+                    "Shooting entfernt.".to_owned()
+                } else {
+                    format!("Shooting „{label}“ entfernt.")
+                });
                 self.portal_error = None;
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.portal_error = Some(err.message()),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
         }
         true
     }
@@ -2666,16 +2760,29 @@ impl State {
         self.portal_busy = None;
         match result {
             Ok(()) => {
+                let mut name = String::new();
                 if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(asset) = detail.assets.iter().find(|asset| asset.id == asset_id) {
+                        name = asset.display_name().to_owned();
+                    }
                     detail.finished_asset_ids.retain(|id| id != asset_id);
                     if finished {
                         detail.finished_asset_ids.push(asset_id.to_owned());
                     }
                 }
+                self.portal_notice = Some(match (finished, name.is_empty()) {
+                    (true, true) => "Bild als fertig markiert.".to_owned(),
+                    (true, false) => format!("„{name}“ als fertig markiert."),
+                    (false, true) => "Fertig-Markierung entfernt.".to_owned(),
+                    (false, false) => format!("Fertig-Markierung für „{name}“ entfernt."),
+                });
                 self.portal_error = None;
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.portal_error = Some(err.message()),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
         }
         true
     }
@@ -2695,14 +2802,22 @@ impl State {
         self.portal_busy = None;
         match result {
             Ok(handoff) => {
+                let target = handoff.target.clone();
                 if let Load::Ready(detail) = &mut self.detail {
                     detail.handoffs.retain(|h| h.id != handoff.id);
                     detail.handoffs.insert(0, handoff);
                 }
                 self.portal_error = None;
+                self.portal_notice = Some(format!(
+                    "Übergabe an {} vorbereitet.",
+                    crate::models::handoff_target_label(&target)
+                ));
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.portal_error = Some(err.message()),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
         }
         true
     }
@@ -2735,6 +2850,22 @@ impl State {
                 {
                     *existing = handoff;
                 }
+                let target = self
+                    .detail
+                    .ready()
+                    .and_then(|detail| detail.handoffs.iter().find(|h| h.id == handoff_id))
+                    .map(|handoff| handoff.target.clone())
+                    .unwrap_or_default();
+                let focus = self.portal_focus_after_handoff(handoff_id);
+                self.portal_focus = Some(focus);
+                self.portal_notice = Some(if target.is_empty() {
+                    "Übergabe erfolgt.".to_owned()
+                } else {
+                    format!(
+                        "Übergabe an {} erfolgt.",
+                        crate::models::handoff_target_label(&target)
+                    )
+                });
                 self.portal_error = None;
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -2752,6 +2883,18 @@ impl State {
                         existing.reason = "blocked_asset".to_owned();
                     }
                 }
+                // The pressed button only disappears when the handoff can no
+                // longer be delivered; otherwise it keeps focus.
+                let still_prepared = self
+                    .detail
+                    .ready()
+                    .and_then(|detail| detail.handoffs.iter().find(|h| h.id == handoff_id))
+                    .is_some_and(|handoff| handoff.is_prepared());
+                if !still_prepared {
+                    let focus = self.portal_focus_after_handoff(handoff_id);
+                    self.portal_focus = Some(focus);
+                }
+                self.portal_notice = None;
                 self.portal_error = Some(err.message());
             }
         }

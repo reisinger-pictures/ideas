@@ -461,7 +461,16 @@ fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool)
     card
 }
 
-fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: bool) -> El {
+/// The surface, text and accessible name shared by the action variants.
+fn action_surface(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    enabled: bool,
+    primary: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
     let fill = if !enabled {
         t.control_off
     } else if primary {
@@ -478,13 +487,36 @@ fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: 
     };
     el().key(key)
         .role("button")
-        .label(label)
-        .disabled(!enabled)
+        .label(accessible)
         .px(14.0)
         .py(10.0)
         .radius(10.0)
         .fill(fill)
         .child(text(label.to_owned()).font(type_::LABEL).color(ink))
+}
+
+fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: bool) -> El {
+    action_surface(key, label, label, enabled, primary, t, dark).disabled(!enabled)
+}
+
+/// A control that stays in the focus order while its own request runs:
+/// `aria_disabled` tells assistive tech instead of dropping keyboard focus,
+/// and the press handler ignores extra presses.
+fn busy_action(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    enabled: bool,
+    busy: bool,
+    primary: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    action_surface(key, label, accessible, enabled, primary, t, dark)
+        .aria_disabled(!enabled)
+        .busy(busy)
+        .focusable(true)
+        .press_on_return()
 }
 
 fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
@@ -3496,6 +3528,20 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
     block
 }
 
+/// Progress and last answer of the discussion, announced politely.
+fn idea_comments_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if state.idea_comment_busy {
+        return "Wird gesendet …".to_owned();
+    }
+    let Some(notice) = &state.idea_comment_notice else {
+        return String::new();
+    };
+    match detail.idea_comments.len() {
+        1 => format!("{notice} 1 Kommentar."),
+        n => format!("{notice} {n} Kommentare."),
+    }
+}
+
 /// The collaboration discussion. Every account with access reads it; only a
 /// comment-capable grant (or the owner) gets the composer.
 fn idea_comments_section(
@@ -3515,6 +3561,9 @@ fn idea_comments_section(
         .py(6.0)
         .child(
             text(format!("Kommentare ({})", detail.idea_comments.len()))
+                .key("idea-comments-heading")
+                .role("heading")
+                .level(2)
                 .font(type_::TITLE)
                 .color(t.text),
         )
@@ -3522,6 +3571,20 @@ fn idea_comments_section(
             text("Sichtbar für alle Konten mit Zugriff auf diese Idee.".to_owned())
                 .font(type_::LABEL)
                 .color(t.text_secondary),
+        )
+        // Persistent: only its text changes, so a reader announces sending,
+        // the saved comment and the new count without losing the region.
+        .child(
+            el().key("idea-comments-status")
+                .role("status")
+                .w_full()
+                .child(
+                    text(idea_comments_status(state, detail))
+                        .key("idea-comments-status-text")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
         );
     if detail.idea_comments.is_empty() {
         section = section.child(
@@ -3535,6 +3598,27 @@ fn idea_comments_section(
     }
     if can_comment {
         let can_send = !state.idea_comment_busy && !state.idea_comment_draft.text.trim().is_empty();
+        let send = if state.idea_comment_busy {
+            busy_action(
+                "idea-comment-send",
+                "Kommentar senden",
+                "Kommentar senden",
+                false,
+                true,
+                true,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                "idea-comment-send",
+                "Kommentar senden",
+                can_send,
+                true,
+                t,
+                dark,
+            )
+        };
         let mut add = col()
             .w_full()
             .gap(4.0)
@@ -3564,17 +3648,7 @@ fn idea_comments_section(
                         .color(t.text_secondary)
                         .grow(1.0),
                     )
-                    .child(
-                        action(
-                            "idea-comment-send",
-                            "Kommentar senden",
-                            can_send,
-                            true,
-                            t,
-                            dark,
-                        )
-                        .on_press(|s: &mut State| s.add_idea_comment()),
-                    ),
+                    .child(send.on_press(|s: &mut State| s.add_idea_comment())),
             );
         if let Some(error) = &state.idea_comment_error {
             add = add.child(error_line(error, dark));
@@ -3660,10 +3734,19 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         )
         .child(
             row()
+                .key("grant-capabilities")
+                .role("group")
+                .label("Rechte")
                 .w_full()
                 .gap(6.0)
                 .flex_wrap()
-                .child(text("Rechte").font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    text("Rechte")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        // The group already carries this name for assistive tech.
+                        .a11y_hidden(),
+                )
                 .child(
                     chip(
                         "grant-capability-read",
@@ -3775,6 +3858,43 @@ fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
     line
 }
 
+/// Progress and last answer of the portal section, announced politely.
+fn portal_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if let Some(busy) = &state.portal_busy {
+        if busy == "shooting" {
+            return "Shooting wird verknüpft …".to_owned();
+        }
+        if let Some(id) = busy.strip_prefix("shooting-remove:") {
+            return match detail.shootings.iter().find(|s| s.id == id) {
+                Some(shooting) => format!("Shooting „{}“ wird entfernt …", shooting.label()),
+                None => "Shooting wird entfernt …".to_owned(),
+            };
+        }
+        if let Some(id) = busy.strip_prefix("finished:") {
+            return match detail.assets.iter().find(|asset| asset.id == id) {
+                Some(asset) => format!("„{}“ wird als fertig markiert …", asset.display_name()),
+                None => "Fertige Bilder werden aktualisiert …".to_owned(),
+            };
+        }
+        if let Some(target) = busy.strip_prefix("handoff:") {
+            return format!(
+                "Übergabe an {} wird vorbereitet …",
+                crate::models::handoff_target_label(target)
+            );
+        }
+        if let Some(id) = busy.strip_prefix("deliver:") {
+            return match detail.handoffs.iter().find(|h| h.id == id) {
+                Some(handoff) => format!(
+                    "Übergabe an {} läuft …",
+                    crate::models::handoff_target_label(&handoff.target)
+                ),
+                None => "Übergabe läuft …".to_owned(),
+            };
+        }
+    }
+    state.portal_notice.clone().unwrap_or_default()
+}
+
 /// Private shooting context and the audited handoff of the idea. Only the
 /// owner ever sees this section.
 fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
@@ -3789,6 +3909,12 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         .py(6.0)
         .child(
             text("Shootings und Übergabe")
+                .key("portal-heading")
+                .role("heading")
+                .level(2)
+                .focusable(true)
+                // A focus target after a removed control, not an extra Tab stop.
+                .tab_index(-1)
                 .font(type_::TITLE)
                 .color(t.text),
         )
@@ -3797,6 +3923,17 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 .font(type_::LABEL)
                 .color(t.text_secondary)
                 .wrap(),
+        )
+        // Persistent: only its text changes, so a reader announces progress
+        // and the last answer without losing the region.
+        .child(
+            el().key("portal-status").role("status").w_full().child(
+                text(portal_status(state, detail))
+                    .key("portal-status-text")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
         );
 
     if detail.shootings.is_empty() {
@@ -3809,34 +3946,61 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
     for shooting in &detail.shootings {
         let id = shooting.id.clone();
         let removing = busy == Some(format!("shooting-remove:{}", shooting.id).as_str());
+        let name = shooting.label();
+        let accessible = format!("Shooting entfernen: {name}");
+        let control = if removing {
+            busy_danger_action(
+                &format!("shooting-remove-{}", shooting.id),
+                "Wird entfernt …",
+                &accessible,
+                false,
+                true,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                &format!("shooting-remove-{}", shooting.id),
+                "Entfernen",
+                busy.is_none(),
+                false,
+                t,
+                dark,
+            )
+            .label(accessible)
+        };
         section = section.child(
             row()
+                .key(format!("shooting-{}", shooting.id))
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(
-                    text(shooting.label())
-                        .font(type_::BODY)
-                        .color(t.text)
-                        .grow(1.0),
-                )
-                .child(
-                    action(
-                        &format!("shooting-remove-{}", shooting.id),
-                        if removing {
-                            "Wird entfernt …"
-                        } else {
-                            "Entfernen"
-                        },
-                        busy.is_none(),
-                        false,
-                        t,
-                        dark,
-                    )
-                    .on_press(move |s: &mut State| s.remove_shooting(&id)),
-                ),
+                .child(text(name).font(type_::BODY).color(t.text).grow(1.0))
+                .child(control.on_press(move |s: &mut State| s.remove_shooting(&id))),
         );
     }
+    let adding = busy == Some("shooting");
+    let add = if adding {
+        busy_action(
+            "shooting-add",
+            "Wird verknüpft …",
+            "Shooting verknüpfen",
+            false,
+            true,
+            true,
+            t,
+            dark,
+        )
+    } else {
+        action(
+            "shooting-add",
+            "Verknüpfen",
+            busy.is_none() && !state.shooting_title.text.trim().is_empty(),
+            true,
+            t,
+            dark,
+        )
+    };
     section = section.child(
         row()
             .w_full()
@@ -3854,17 +4018,7 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 .grow(1.0)
                 .on_edit(|s: &mut State| &mut s.shooting_title),
             )
-            .child(
-                action(
-                    "shooting-add",
-                    "Verknüpfen",
-                    busy.is_none() && !state.shooting_title.text.trim().is_empty(),
-                    true,
-                    t,
-                    dark,
-                )
-                .on_press(|s: &mut State| s.add_shooting()),
-            ),
+            .child(add.on_press(|s: &mut State| s.add_shooting())),
     );
 
     section = section.child(
@@ -3872,6 +4026,9 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
             "Fertige Bilder ({})",
             detail.finished_asset_ids.len()
         ))
+        .key("finished-heading")
+        .role("heading")
+        .level(3)
         .font(type_::BODY)
         .color(t.text),
     );
@@ -3879,77 +4036,111 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         let id = asset.id.clone();
         let finished = detail.finished_asset_ids.contains(&asset.id);
         let toggling = busy == Some(format!("finished:{}", asset.id).as_str());
+        let name = asset.display_name().to_owned();
+        let accessible = if finished {
+            format!("Fertig-Markierung für „{name}“ aufheben")
+        } else {
+            format!("„{name}“ als fertig markieren")
+        };
+        // The visible name stays stable while the request runs; aria-busy and
+        // the status region report it instead of a bare "…".
+        let control = if toggling {
+            busy_action(
+                &format!("finished-{}", asset.id),
+                if finished { "Fertig ✓" } else { "Als fertig" },
+                &accessible,
+                false,
+                true,
+                finished,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                &format!("finished-{}", asset.id),
+                if finished { "Fertig ✓" } else { "Als fertig" },
+                busy.is_none(),
+                finished,
+                t,
+                dark,
+            )
+            .label(accessible)
+        };
         section = section.child(
             row()
+                .key(format!("finished-row-{}", asset.id))
                 .w_full()
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(asset.display_name().to_owned())
+                    text(name)
                         .font(type_::LABEL)
                         .color(t.text_secondary)
                         .grow(1.0),
                 )
-                .child(
-                    action(
-                        &format!("finished-{}", asset.id),
-                        if toggling {
-                            "…"
-                        } else if finished {
-                            "Fertig ✓"
-                        } else {
-                            "Als fertig"
-                        },
-                        busy.is_none(),
-                        finished,
-                        t,
-                        dark,
-                    )
-                    .on_press(move |s: &mut State| s.set_finished_asset(&id, !finished)),
-                ),
+                .child(control.on_press(move |s: &mut State| s.set_finished_asset(&id, !finished))),
         );
     }
 
-    section = section.child(text("Übergabe").font(type_::BODY).color(t.text));
-    let mut targets = row().w_full().gap(8.0).flex_wrap();
+    section = section.child(
+        text("Übergabe")
+            .key("handoff-heading")
+            .role("heading")
+            .level(3)
+            .font(type_::BODY)
+            .color(t.text),
+    );
+    let mut targets = row().key("handoff-targets").w_full().gap(8.0).flex_wrap();
     for target in crate::models::HANDOFF_TARGETS {
         let preparing = busy == Some(format!("handoff:{target}").as_str());
-        targets = targets.child(
+        let target_label = crate::models::handoff_target_label(target);
+        let accessible = format!("Übergabe vorbereiten: {target_label}");
+        let control = if preparing {
+            busy_action(
+                &format!("handoff-{target}"),
+                "Wird vorbereitet …",
+                &accessible,
+                false,
+                true,
+                false,
+                t,
+                dark,
+            )
+        } else {
             action(
                 &format!("handoff-{target}"),
-                if preparing {
-                    "Wird vorbereitet …"
-                } else {
-                    crate::models::handoff_target_label(target)
-                },
+                target_label,
                 busy.is_none(),
                 false,
                 t,
                 dark,
             )
-            .on_press(move |s: &mut State| s.prepare_handoff(target)),
-        );
+            .label(accessible)
+        };
+        targets = targets.child(control.on_press(move |s: &mut State| s.prepare_handoff(target)));
     }
     section = section.child(targets);
 
     for handoff in &detail.handoffs {
         let id = handoff.id.clone();
         let delivering = busy == Some(format!("deliver:{}", handoff.id).as_str());
+        let target_label = crate::models::handoff_target_label(&handoff.target);
+        let image_count = match handoff.assets.len() {
+            1 => "1 Bild".to_owned(),
+            n => format!("{n} Bilder"),
+        };
         let mut info = col()
             .gap(2.0)
             .grow(1.0)
             .shrink()
             .child(
-                text(format!(
-                    "{} · {}",
-                    crate::models::handoff_target_label(&handoff.target),
-                    handoff.status_label()
-                ))
-                .font(type_::BODY)
-                .color(t.text),
+                text(format!("{} · {}", target_label, handoff.status_label()))
+                    .font(type_::BODY)
+                    .color(t.text),
             )
             .child(
-                text(format!("{} Bilder", handoff.assets.len()))
+                text(image_count.as_str())
+                    .key(format!("handoff-count-{}", handoff.id))
                     .font(type_::LABEL)
                     .color(t.text_secondary),
             );
@@ -3968,21 +4159,30 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
             .center_y()
             .child(info);
         if handoff.is_prepared() {
-            line = line.child(
+            let accessible = format!("Übergabe an {target_label} für {image_count} starten");
+            let control = if delivering {
+                busy_action(
+                    &format!("handoff-deliver-{}", handoff.id),
+                    "Wird übergeben …",
+                    &accessible,
+                    false,
+                    true,
+                    true,
+                    t,
+                    dark,
+                )
+            } else {
                 action(
                     &format!("handoff-deliver-{}", handoff.id),
-                    if delivering {
-                        "Wird übergeben …"
-                    } else {
-                        "Übergeben"
-                    },
+                    "Übergeben",
                     busy.is_none(),
                     true,
                     t,
                     dark,
                 )
-                .on_press(move |s: &mut State| s.deliver_handoff(&id)),
-            );
+                .label(accessible)
+            };
+            line = line.child(control.on_press(move |s: &mut State| s.deliver_handoff(&id)));
         }
         section = section.child(line);
     }

@@ -1900,6 +1900,295 @@ fn a_blocked_handoff_delivery_marks_the_handoff_rejected() {
 }
 
 #[test]
+fn shooting_removal_moves_focus_and_announces_it() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.shootings = vec![
+            Shooting {
+                id: "shoot_1".to_owned(),
+                title: "Erstes".to_owned(),
+                ..Shooting::default()
+            },
+            Shooting {
+                id: "shoot_2".to_owned(),
+                title: "Zweites".to_owned(),
+                ..Shooting::default()
+            },
+        ];
+    }
+    state.remove_shooting("shoot_1");
+    let seq = state.portal_seq;
+    assert!(state.apply_shooting_removed(seq, "shoot_1", Ok(())));
+    // Focus follows the next remove button, once.
+    assert_eq!(
+        state.take_portal_focus().as_deref(),
+        Some("shooting-remove-shoot_2")
+    );
+    assert!(state.take_portal_focus().is_none());
+    assert_eq!(
+        state.portal_notice.as_deref(),
+        Some("Shooting „Erstes“ entfernt.")
+    );
+}
+
+#[test]
+fn the_last_shooting_removal_focuses_the_portal_heading() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.shootings.push(Shooting {
+            id: "shoot_1".to_owned(),
+            title: "Einziges".to_owned(),
+            ..Shooting::default()
+        });
+    }
+    state.remove_shooting("shoot_1");
+    let seq = state.portal_seq;
+    assert!(state.apply_shooting_removed(seq, "shoot_1", Ok(())));
+    assert_eq!(state.take_portal_focus().as_deref(), Some("portal-heading"));
+}
+
+#[test]
+fn delivering_a_handoff_moves_focus_to_the_next_prepared_one() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.handoffs = vec![
+            Handoff {
+                id: "handoff_1".to_owned(),
+                target: "website".to_owned(),
+                status: "prepared".to_owned(),
+                ..Handoff::default()
+            },
+            Handoff {
+                id: "handoff_2".to_owned(),
+                target: "instagram".to_owned(),
+                status: "prepared".to_owned(),
+                ..Handoff::default()
+            },
+        ];
+    }
+    state.deliver_handoff("handoff_1");
+    let seq = state.portal_seq;
+    let delivered = Handoff {
+        id: "handoff_1".to_owned(),
+        target: "website".to_owned(),
+        status: "delivered".to_owned(),
+        ..Handoff::default()
+    };
+    assert!(state.apply_handoff_delivered(seq, "handoff_1", Ok(delivered)));
+    assert_eq!(
+        state.take_portal_focus().as_deref(),
+        Some("handoff-deliver-handoff_2")
+    );
+    assert_eq!(
+        state.portal_notice.as_deref(),
+        Some("Übergabe an Website erfolgt.")
+    );
+}
+
+#[test]
+fn the_last_handoff_delivery_focuses_the_portal_heading() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.handoffs.push(Handoff {
+            id: "handoff_1".to_owned(),
+            target: "website".to_owned(),
+            status: "prepared".to_owned(),
+            ..Handoff::default()
+        });
+    }
+    state.deliver_handoff("handoff_1");
+    let seq = state.portal_seq;
+    let delivered = Handoff {
+        id: "handoff_1".to_owned(),
+        target: "website".to_owned(),
+        status: "delivered".to_owned(),
+        ..Handoff::default()
+    };
+    assert!(state.apply_handoff_delivered(seq, "handoff_1", Ok(delivered)));
+    assert_eq!(state.take_portal_focus().as_deref(), Some("portal-heading"));
+}
+
+#[test]
+fn a_failed_handoff_delivery_keeps_focus_on_the_retry() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.handoffs.push(Handoff {
+            id: "handoff_1".to_owned(),
+            target: "website".to_owned(),
+            status: "prepared".to_owned(),
+            ..Handoff::default()
+        });
+    }
+    state.deliver_handoff("handoff_1");
+    let seq = state.portal_seq;
+    assert!(state.apply_handoff_delivered(seq, "handoff_1", Err(ApiError::Network)));
+    // The button stays, so nothing steals focus; the alert carries the error.
+    assert!(state.take_portal_focus().is_none());
+    assert!(state.portal_notice.is_none());
+    assert!(state.portal_error.is_some());
+}
+
+#[test]
+fn portal_sections_are_headings_and_in_flight_controls_stay_focusable() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.shootings.push(Shooting {
+            id: "shoot_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..Shooting::default()
+        });
+        detail.handoffs.push(Handoff {
+            id: "handoff_1".to_owned(),
+            target: "website".to_owned(),
+            status: "prepared".to_owned(),
+            ..Handoff::default()
+        });
+    }
+    state.portal_busy = Some("shooting-remove:shoot_1".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    for key in ["portal-heading", "finished-heading", "handoff-heading"] {
+        assert_eq!(element(&rt, key).role, "heading", "{key}");
+    }
+    assert_eq!(element(&rt, "portal-heading").level, Some(2));
+    assert_eq!(element(&rt, "finished-heading").level, Some(3));
+    assert_eq!(element(&rt, "handoff-heading").level, Some(3));
+    assert!(element(&rt, "portal-heading").focusable);
+
+    // The pressed control keeps its place in the focus order and says why.
+    let remove = element(&rt, "shooting-remove-shoot_1");
+    assert!(remove.focusable, "the in-flight control stays focusable");
+    assert!(remove.busy);
+    assert_eq!(remove.label.as_deref(), Some("Shooting entfernen: Strand"));
+    assert_eq!(
+        element_text(&rt, "portal-status-text"),
+        "Shooting „Strand“ wird entfernt …"
+    );
+}
+
+#[test]
+fn the_finished_toggle_keeps_its_name_and_reports_busy() {
+    let mut state = detail_state();
+    state.portal_busy = Some("finished:asset_1".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let toggle = element(&rt, "finished-asset_1");
+    assert!(toggle.focusable);
+    assert!(toggle.busy);
+    assert_eq!(
+        toggle.label.as_deref(),
+        Some("„strand.jpg“ als fertig markieren")
+    );
+    assert_eq!(
+        element_text(&rt, "portal-status-text"),
+        "„strand.jpg“ wird als fertig markiert …"
+    );
+}
+
+#[test]
+fn repeated_portal_controls_name_their_item() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.shootings = vec![
+            Shooting {
+                id: "shoot_1".to_owned(),
+                title: "Erstes".to_owned(),
+                ..Shooting::default()
+            },
+            Shooting {
+                id: "shoot_2".to_owned(),
+                title: "Zweites".to_owned(),
+                ..Shooting::default()
+            },
+        ];
+        detail.assets.push(asset("asset_2"));
+        if let Some(second) = detail.assets.iter_mut().find(|asset| asset.id == "asset_2") {
+            second.original_name = "hafen.jpg".to_owned();
+        }
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(
+        element(&rt, "shooting-remove-shoot_1").label.as_deref(),
+        Some("Shooting entfernen: Erstes")
+    );
+    assert_eq!(
+        element(&rt, "shooting-remove-shoot_2").label.as_deref(),
+        Some("Shooting entfernen: Zweites")
+    );
+    assert_eq!(
+        element(&rt, "finished-asset_1").label.as_deref(),
+        Some("„strand.jpg“ als fertig markieren")
+    );
+    assert_eq!(
+        element(&rt, "finished-asset_2").label.as_deref(),
+        Some("„hafen.jpg“ als fertig markieren")
+    );
+}
+
+#[test]
+fn capability_chips_form_a_labelled_group() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    let group = element(&rt, "grant-capabilities");
+    assert_eq!(group.role, "group");
+    assert_eq!(group.label.as_deref(), Some("Rechte"));
+}
+
+#[test]
+fn a_handoff_with_one_image_reads_ein_bild() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.handoffs.push(Handoff {
+            id: "handoff_1".to_owned(),
+            target: "website".to_owned(),
+            status: "delivered".to_owned(),
+            assets: vec![crate::models::HandoffAsset {
+                asset_id: "asset_1".to_owned(),
+                derivative_name: "strand.webp".to_owned(),
+            }],
+            ..Handoff::default()
+        });
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(element_text(&rt, "handoff-count-handoff_1"), "1 Bild");
+}
+
+#[test]
+fn a_saved_comment_is_announced_with_the_new_count() {
+    let mut rt = runtime(detail_state());
+    rt.frame(0.0);
+    assert_eq!(element(&rt, "idea-comments-heading").role, "heading");
+
+    rt.state.idea_comment_draft.replace_text("Neue Frage");
+    rt.state.add_idea_comment();
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(
+        element_text(&rt, "idea-comments-status-text"),
+        "Wird gesendet …"
+    );
+
+    let seq = rt.state.idea_comment_seq;
+    let comment = IdeaComment {
+        id: "c1".to_owned(),
+        author_email: "test@example.test".to_owned(),
+        body: "Neue Frage".to_owned(),
+        ..IdeaComment::default()
+    };
+    assert!(rt.state.apply_idea_comment(seq, Ok(comment)));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(
+        element_text(&rt, "idea-comments-status-text"),
+        "Kommentar gespeichert. 1 Kommentar."
+    );
+    assert_eq!(element_text(&rt, "idea-comments-heading"), "Kommentare (1)");
+}
+
+#[test]
 fn share_banner_offers_take_or_discard() {
     let mut state = ready_state();
     state.share_account = Some("user_1".to_owned());
