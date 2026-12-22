@@ -57,6 +57,8 @@ type Block struct {
 	Kind    string `json:"kind"`
 	Text    string `json:"text,omitempty"`
 	AssetID string `json:"asset_id,omitempty"`
+	// Display carries the editor's per-block choice into the guest page.
+	Display string `json:"display,omitempty"`
 }
 
 type Service struct {
@@ -117,40 +119,74 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID, intro, outro stri
 	}
 	for _, sec := range board.Sections {
 		out := Section{Title: sec.Title, Kind: sec.Kind}
+		// addImage freezes one picture of the stand. A red mark blocks the whole
+		// publication, an unapproved yellow one asks the owner to look first,
+		// and a missing picture is skipped instead of failing the share.
+		addImage := func(assetID, caption, display string) error {
+			if assetID == "" {
+				return nil
+			}
+			a, err := s.Store.Asset(ctx, ownerID, assetID)
+			if err != nil {
+				return nil
+			}
+			if a.Kind != "image" {
+				return nil
+			}
+			if a.Red {
+				return ErrRedAsset
+			}
+			if a.Yellow && !a.YellowApproved {
+				return ErrYellowUnapproved
+			}
+			derivative := media.PreviewName(a.StoredName)
+			src := media.PreviewPath(s.DataDir, a.StoredName)
+			if _, err := os.Stat(src); err != nil {
+				return nil
+			}
+			out.Blocks = append(out.Blocks, Block{Kind: "image", AssetID: a.ID, Text: caption, Display: display})
+			built.Derivatives[a.ID] = derivative
+			built.Paths[a.ID] = src
+			return nil
+		}
 		for _, b := range sec.Blocks {
+			// "Nur Text" hides the picture and keeps the caption.
+			if b.Display == "text" {
+				if strings.TrimSpace(b.Text) != "" {
+					out.Blocks = append(out.Blocks, Block{Kind: "text", Text: b.Text})
+				}
+				continue
+			}
 			switch b.Kind {
 			case "text":
 				if strings.TrimSpace(b.Text) == "" {
 					continue
 				}
 				out.Blocks = append(out.Blocks, Block{Kind: "text", Text: b.Text})
+			case "link":
+				// The guest page shows the captured link as its source line.
+				if strings.TrimSpace(b.Text) == "" {
+					continue
+				}
+				out.Blocks = append(out.Blocks, Block{Kind: "text", Text: b.Text})
+			case "gallery":
+				ids := b.AssetIDs
+				if len(ids) == 0 && b.AssetID != "" {
+					ids = []string{b.AssetID}
+				}
+				for i, id := range ids {
+					caption := ""
+					if i == 0 {
+						caption = b.Text
+					}
+					if err := addImage(id, caption, "gallery"); err != nil {
+						return Built{}, err
+					}
+				}
 			case "image":
-				if b.AssetID == "" {
-					continue
+				if err := addImage(b.AssetID, b.Text, b.Display); err != nil {
+					return Built{}, err
 				}
-				a, err := s.Store.Asset(ctx, ownerID, b.AssetID)
-				if err != nil {
-					continue
-				}
-				if a.Kind != "image" {
-					continue
-				}
-				if a.Red {
-					return Built{}, ErrRedAsset
-				}
-				// Yellow means the preview is anonymized but the owner must
-				// have looked at it and approved it before it is shared.
-				if a.Yellow && !a.YellowApproved {
-					return Built{}, ErrYellowUnapproved
-				}
-				derivative := media.PreviewName(a.StoredName)
-				src := media.PreviewPath(s.DataDir, a.StoredName)
-				if _, err := os.Stat(src); err != nil {
-					continue
-				}
-				out.Blocks = append(out.Blocks, Block{Kind: "image", AssetID: a.ID, Text: b.Text})
-				built.Derivatives[a.ID] = derivative
-				built.Paths[a.ID] = src
 			}
 		}
 		built.Snapshot.Sections = append(built.Snapshot.Sections, out)

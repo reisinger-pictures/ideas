@@ -193,6 +193,56 @@ pub fn pick_link_screenshot(state: &mut State) {
     pick(state, "image/*", PickTarget::LinkScreenshot);
 }
 
+/// Lets files dropped on the app reach it instead of opening in the browser,
+/// and gives the page a way to wake the app when a file arrives.
+pub fn install_file_drops(state: &State) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let handle = state.handle.clone();
+        let wake = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || {
+            if let Some(handle) = &handle {
+                handle.wake();
+            }
+        });
+        js::install_file_drops(wake.as_ref().unchecked_ref());
+        WAKE.with(|slot| *slot.borrow_mut() = Some(wake));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = state;
+}
+
+// The wake callback the page calls after a drop, kept alive for the app.
+#[cfg(target_arch = "wasm32")]
+std::thread_local! {
+    static WAKE: std::cell::RefCell<Option<wasm_bindgen::closure::Closure<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hands files dropped on the board editor to the uploader. The poll runs
+/// every frame; drops elsewhere in the app are discarded.
+pub fn poll_file_drops(state: &mut State) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let files = js::take_dropped_files();
+        let notice = js::take_drop_notice();
+        // Drops elsewhere in the app are discarded, notice included.
+        if !matches!(state.route, crate::models::Route::Board(_)) {
+            return;
+        }
+        if !notice.is_empty() {
+            state.board_error = Some(notice);
+        }
+        if files.length() == 0 {
+            return;
+        }
+        let files: Vec<wasm_bindgen::JsValue> = files.iter().collect();
+        crate::api::upload_dropped_board_images(state, files);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = state;
+}
+
 fn pick(state: &mut State, accept: &str, target: PickTarget) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -386,6 +436,12 @@ mod js {
         pub fn sleep(ms: f64) -> js_sys::Promise;
         #[wasm_bindgen(js_name = randomUuid)]
         pub fn random_uuid() -> String;
+        #[wasm_bindgen(js_name = installFileDrops)]
+        pub fn install_file_drops(wake: &js_sys::Function);
+        #[wasm_bindgen(js_name = takeDroppedFiles)]
+        pub fn take_dropped_files() -> js_sys::Array;
+        #[wasm_bindgen(js_name = takeDropNotice)]
+        pub fn take_drop_notice() -> String;
     }
 }
 

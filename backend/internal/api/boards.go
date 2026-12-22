@@ -100,8 +100,20 @@ func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, b := range sec.Blocks {
 			blocks++
-			if b.Kind != "image" && b.Kind != "text" {
-				s.fail(w, r, http.StatusBadRequest, "invalid_input", "block kind must be image or text")
+			switch b.Kind {
+			case "image", "text", "gallery", "link":
+			default:
+				s.fail(w, r, http.StatusBadRequest, "invalid_input", "block kind must be image, text, gallery or link")
+				return
+			}
+			switch b.Display {
+			case "", "single", "gallery", "text":
+			default:
+				s.fail(w, r, http.StatusBadRequest, "invalid_input", "block display must be single, gallery or text")
+				return
+			}
+			if len(b.AssetIDs) > 4 {
+				s.fail(w, r, http.StatusBadRequest, "invalid_input", "a gallery holds at most 4 images")
 				return
 			}
 			if len([]rune(b.Text)) > 5000 {
@@ -115,6 +127,10 @@ func (s *Server) putBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.ReplaceBoardContent(r.Context(), user.ID, id, req.Title, req.Template, req.Sections); err != nil {
+		if errors.Is(err, store.ErrBlockAsset) {
+			s.fail(w, r, http.StatusBadRequest, "invalid_input", "a block references an unknown asset")
+			return
+		}
 		s.failStore(w, r, err)
 		return
 	}

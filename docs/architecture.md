@@ -196,7 +196,7 @@ Tabellen hängen über `owner_id` an `users`.
 | `idea_grants` | explizite Fähigkeit (`read`/`comment`/`edit`) für ein benanntes Konto, widerrufbar | `grantee_user_id` |
 | `idea_comments` | Zusammenarbeits-Kommentare einer Idee mit Autor und Zeitpunkt | über `idea_id` |
 | `prep_items` | Shootingvorbereitung einer Idee: Requisiten, Einkauf (Menge, Preis), Outfits, Farben, Locations, Licht, Kamera | über `idea_id`; Preise nur in eigentümergebundenen Abfragen |
-| `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-/Textblöcken | `owner_id` |
+| `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-, Galerie-, Link- und Textblöcken (Darstellung und bis zu vier Galeriebilder je Block) | `owner_id` |
 | `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
 | `publication_assets` | bereinigte Ableitungen im Freigabestand | über `publication_id` |
 | `share_links` | Links; gespeichert wird nur der Token-Hash | über `publication_id` |

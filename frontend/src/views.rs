@@ -2,15 +2,15 @@
 
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Align, Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, hex, row,
-    text, text_input,
+    Align, Color, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
+    el, hex, row, text, text_input,
 };
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, DirectingPlan, Grant, Idea, IdeaComment,
-    LinkCandidate, Load, PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route, STATUS_EDIT,
-    STATUS_FILTERS, Session, Source, format_price_cents, percent_encode, prep_groups, split_tags,
-    status_label, template_label,
+    Asset, BLOCK_DISPLAYS, BOARD_TEMPLATES, Board, COMMENT_FIELDS, DirectingPlan, Grant, Idea,
+    IdeaComment, LinkCandidate, Load, PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, format_price_cents, percent_encode, prep_groups,
+    split_tags, status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -2723,7 +2723,7 @@ fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
                     .color(t.text_secondary),
             );
         } else {
-            card = card.child(candidate_picker(state, cx, t, dark));
+            card = card.child(candidate_picker(state, cx.env().scale, t, dark));
         }
     }
     card.child(screenshot_row(state, t, dark))
@@ -2760,7 +2760,7 @@ fn source_row(source: &Source, t: Theme) -> El {
     )
 }
 
-fn candidate_picker(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+fn candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     let mut picker = col()
         .w_full()
         .gap(6.0)
@@ -2775,7 +2775,7 @@ fn candidate_picker(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
                 .color(t.text_secondary),
         );
     for (index, candidate) in state.link_candidates.iter().enumerate() {
-        picker = picker.child(candidate_row(state, candidate, index, cx, t, dark));
+        picker = picker.child(candidate_row(state, candidate, index, scale, t, dark));
     }
     picker.child(
         row()
@@ -2804,7 +2804,7 @@ fn candidate_row(
     state: &State,
     candidate: &LinkCandidate,
     index: usize,
-    cx: &mut Cx<State>,
+    scale: f32,
     t: Theme,
     dark: bool,
 ) -> El {
@@ -2828,7 +2828,7 @@ fn candidate_row(
         .fill(if selected { t.control_track } else { t.bg })
         .on_press(move |s: &mut State| s.toggle_link_candidate(&id));
     if let Some(cache) = state.images.as_ref() {
-        let preview = cache.url(&candidate.preview_path(), 56.0, cx.env().scale);
+        let preview = cache.url(&candidate.preview_path(), 56.0, scale);
         row = row.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
     }
     row.child(
@@ -5408,6 +5408,8 @@ fn section_editor(
 ) -> El {
     let mut card = col()
         .key(format!("section-{index}"))
+        .role("group")
+        .label(format!("Bereich {}", index + 1))
         .w_full()
         .gap(6.0)
         .padding(10.0)
@@ -5416,6 +5418,8 @@ fn section_editor(
         .child({
             let mut head = row().w_full().gap(6.0).center_y().child(
                 text(format!("Bereich {}", index + 1))
+                    .role("heading")
+                    .level(2)
                     .font(type_::TITLE)
                     .color(t.text)
                     .grow(1.0),
@@ -5534,6 +5538,30 @@ fn section_editor(
                 .on_press(move |s: &mut State| {
                     s.add_image_block(index);
                 }),
+            )
+            .child(
+                action(
+                    &format!("block-gallery-{index}"),
+                    "+ Galerie",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .label(format!("Galerieblock zu Bereich {} hinzufügen", index + 1))
+                .on_press(move |s: &mut State| s.add_gallery_block(index)),
+            )
+            .child(
+                action(
+                    &format!("block-link-{index}"),
+                    "+ Link",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .label(format!("Linkblock zu Bereich {} hinzufügen", index + 1))
+                .on_press(move |s: &mut State| s.add_link_block(index)),
             ),
     )
 }
@@ -5549,9 +5577,49 @@ fn block_editor(
 ) -> El {
     let block = &draft.blocks[index];
     let count = draft.blocks.len();
-    let image = block.kind == "image";
-    let mut head = row().w_full().gap(6.0).center_y().child(
-        text(if image { "Bildblock" } else { "Textblock" })
+    let image = block.is_image();
+    let link = block.kind == "link";
+    let display = block.display.as_str();
+    // While the open link import runs, the block it belongs to does not move
+    // or disappear: its async result lands back on this block.
+    let busy = matches!(state.link_phase, LinkPhase::Importing | LinkPhase::Saving)
+        && state.board_link_block == Some((section, index));
+    let drag_origin = state.board_drag.map(|(_, from)| from);
+    let drag_target = state.board_drag.map(|(s, _)| s) == Some(section)
+        && state.board_drag_target == Some(index)
+        && drag_origin != Some(index);
+    let mut handle = el()
+        .key(format!("block-drag-{section}-{index}"))
+        // Pointer-only affordance: ↑/↓ are the keyboard alternative, so the
+        // handle stays out of the accessibility tree.
+        .a11y_hidden()
+        .px(6.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if drag_target {
+            t.control_track
+        } else {
+            t.control_off
+        })
+        .child(text("⠿").font(type_::BODY).color(t.text_secondary));
+    if !busy {
+        handle = handle.on_drag(
+            move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => s.begin_block_drag(section, index),
+                Phase::Move => s.move_block_drag(d.dy, 56.0),
+                Phase::Up => {
+                    let cancelled = d.cancelled();
+                    let target = s.board_drag_target.unwrap_or(index);
+                    s.end_block_drag(cancelled);
+                    if !cancelled {
+                        tx.focus(format!("block-text-{section}-{target}"), false);
+                    }
+                }
+            },
+        );
+    }
+    let mut head = row().w_full().gap(6.0).center_y().child(handle).child(
+        text(block.kind_label())
             .font(type_::LABEL)
             .color(t.text_secondary)
             .grow(1.0),
@@ -5582,27 +5650,52 @@ fn block_editor(
     head = head
         .child(
             action(
+                &format!("block-text-after-{section}-{index}"),
+                "＋ Text",
+                !busy,
+                false,
+                t,
+                dark,
+            )
+            .label(format!(
+                "Textblock nach Block {} in Bereich {} einfügen",
+                index + 1,
+                section + 1
+            ))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.insert_text_block_at(section, index + 1);
+                tx.focus(format!("block-text-{section}-{}", index + 1), false);
+            }),
+        )
+        .child(
+            action(
                 &format!("block-up-{section}-{index}"),
                 "↑",
-                index > 0,
+                index > 0 && !busy,
                 false,
                 t,
                 dark,
             )
             .label(format!("Block {} nach oben", index + 1))
-            .on_press(move |s: &mut State| s.move_block(section, index, -1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.move_block(section, index, -1);
+                tx.focus(format!("block-text-{section}-{}", index - 1), false);
+            }),
         )
         .child(
             action(
                 &format!("block-down-{section}-{index}"),
                 "↓",
-                index + 1 < count,
+                index + 1 < count && !busy,
                 false,
                 t,
                 dark,
             )
             .label(format!("Block {} nach unten", index + 1))
-            .on_press(move |s: &mut State| s.move_block(section, index, 1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.move_block(section, index, 1);
+                tx.focus(format!("block-text-{section}-{}", index + 1), false);
+            }),
         )
         .child(
             action(
@@ -5628,59 +5721,342 @@ fn block_editor(
             danger_action(
                 &format!("block-remove-{section}-{index}"),
                 "Entfernen",
-                true,
+                !busy,
                 t,
                 dark,
             )
             .label(format!("Block {} entfernen", index + 1))
-            .on_press(move |s: &mut State| s.remove_block(section, index)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.remove_block(section, index);
+                let focus = match s.board_sections.get(section) {
+                    Some(sec) if !sec.blocks.is_empty() => {
+                        format!("block-text-{section}-{}", index.min(sec.blocks.len() - 1))
+                    }
+                    // The last block is gone: the section's add actions are
+                    // what the user reaches next.
+                    _ => format!("block-text-{section}"),
+                };
+                tx.focus(focus, false);
+            }),
         );
     let mut card = col()
         .key(format!("block-{section}-{index}"))
+        .role("group")
+        .label(format!("Block {}: {}", index + 1, block.kind_label()))
         .w_full()
         .gap(4.0)
         .padding(8.0)
         .radius(8.0)
-        .fill(t.card)
-        .child(head);
-    if image
-        && !block.asset_id.is_empty()
-        && let Some(cache) = state.images.as_ref()
-    {
-        let preview = cache.url(
-            &format!("/api/assets/{}/preview", block.asset_id),
-            56.0,
-            scale,
-        );
-        card = card.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
-    } else if image {
+        .fill(if drag_target { t.control_track } else { t.card })
+        .on_key(move |s: &mut State, key: &KeyEvent, tx: &mut Tx| {
+            if !s.handle_block_key(section, index, key) {
+                return false;
+            }
+            let last = s
+                .board_sections
+                .get(section)
+                .map_or(index, |sec| sec.blocks.len().saturating_sub(1));
+            let target = match &key.key {
+                Key::Up => index.saturating_sub(1),
+                Key::Down => (index + 1).min(last),
+                _ => index,
+            };
+            tx.focus(format!("block-text-{section}-{target}"), false);
+            true
+        });
+    if drag_target {
+        // Not only the colour: a line and words say where the block lands.
         card = card.child(
-            text("Noch kein Bild – wähle eins unten in der Materialauswahl.")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap(),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().h(3.0).grow(1.0).radius(2.0).fill(accent(0, dark)))
+                .child(
+                    text("Einfügen hier")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
         );
     }
-    card.child(
+    card = card.child(head);
+    if image {
+        // "Nur Text" hides the picture on the stand; a strip here would make
+        // the chip look like a no-op.
+        if display != "text" {
+            let pictures = block.image_ids();
+            if !pictures.is_empty()
+                && let Some(cache) = state.images.as_ref()
+            {
+                let size = if display == "gallery" || block.kind == "gallery" {
+                    44.0
+                } else {
+                    56.0
+                };
+                let mut strip = row().w_full().gap(4.0);
+                for asset_id in pictures.iter().take(4) {
+                    let preview =
+                        cache.url(&format!("/api/assets/{asset_id}/preview"), size, scale);
+                    strip = strip.child(el().w(size).h(size).radius(8.0).pixels(preview.pixels()));
+                }
+                card = card.child(strip);
+            } else {
+                card = card.child(
+                    text("Noch kein Bild – wähle eins unten in der Materialauswahl.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            }
+        }
+        let mut displays = row().w_full().gap(4.0).flex_wrap();
+        for (value, label) in BLOCK_DISPLAYS {
+            let active = if value == "single" {
+                display.is_empty() || display == "single"
+            } else {
+                display == value
+            };
+            displays = displays.child(
+                chip(
+                    &format!("block-display-{section}-{index}-{value}"),
+                    label,
+                    active,
+                    t,
+                    dark,
+                )
+                .label(format!("Darstellung: {label}"))
+                .on_press(move |s: &mut State| s.set_block_display(section, index, value)),
+            );
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .role("group")
+                .label("Darstellung")
+                .child(caption("Darstellung", t))
+                .child(displays),
+        );
+    }
+    card = card.child(
         field(
             &block.text,
             &format!("block-text-{section}-{index}"),
-            if image { "Bildunterschrift" } else { "Text" },
-            if image {
+            if link {
+                "Link"
+            } else if image {
+                "Bildunterschrift"
+            } else {
+                "Text"
+            },
+            if link {
+                "https://…"
+            } else if image {
                 "Beschreibung des Bildes"
             } else {
                 "Text des Blocks"
             },
-            image,
+            image || link,
             t,
         )
         .on_edit(move |s: &mut State| &mut s.board_sections[section].blocks[index].text),
+    );
+    if link {
+        // The visible words are the start of the accessible name (WCAG 2.5.3)
+        // and the name carries the phase, so a reader hears the change.
+        let visible = if busy {
+            "Link abrufen läuft …"
+        } else {
+            "Link abrufen"
+        };
+        card = card.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    action(
+                        &format!("block-link-fetch-{section}-{index}"),
+                        visible,
+                        !busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!(
+                        "{} – Block {}, Bereich {}",
+                        visible,
+                        index + 1,
+                        section + 1
+                    ))
+                    .on_press(move |s: &mut State| s.start_board_link_import(section, index)),
+                )
+                .child(
+                    text("Bilder einzeln oder als Galerie übernehmen.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        );
+        // A status node that exists for the whole life of the link block:
+        // only then does a reader announce the phase changes reliably.
+        let status = if state.board_link_block == Some((section, index)) {
+            match state.link_phase {
+                LinkPhase::Importing => "Link wird abgerufen …",
+                LinkPhase::Saving => "Wird gespeichert …",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        card = card.child(
+            el().key(format!("block-link-status-{section}-{index}"))
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .w_full()
+                .child(
+                    text(status.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+        if state.board_link_block == Some((section, index)) {
+            card = card.child(board_link_panel(state, scale, t, dark));
+        }
+    }
+    card
+}
+
+/// The candidate flow of one board link block: the same preview, accept and
+/// discard steps as the idea's link import, but the accepted pictures become
+/// board blocks.
+fn board_link_panel(state: &State, scale: f32, t: Theme, dark: bool) -> El {
+    let phase = state.link_phase;
+    let mut card = col().key("board-link-import").w_full().gap(6.0);
+    for source in &state.link_sources {
+        card = card.child(source_row(source, t));
+    }
+    if phase == LinkPhase::Importing {
+        card = card.child(
+            row().w_full().gap(8.0).center_y().child(
+                action("board-link-poll", "Erneut prüfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.poll_link_import()),
+            ),
+        );
+    }
+    if let Some(error) = &state.link_error {
+        card = card.child(error_line(error, dark));
+    }
+    if let Some(notice) = &state.link_notice {
+        card = card.child(
+            el().role("status").w_full().child(
+                text(notice.clone())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+        );
+    }
+    if phase == LinkPhase::Ready {
+        if state.link_candidates.is_empty() {
+            if state.link_notice.is_none() {
+                card = card.child(
+                    text("Keine Bilder gefunden. Es wurde kein Block angelegt.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+        } else {
+            card = card.child(board_candidate_picker(state, scale, t, dark));
+        }
+    }
+    card
+}
+
+fn board_candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
+    let selected = state.link_selected.len();
+    let mut picker = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Bilder der Seite")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            text("Wähle aus, welche Bilder ins Moodboard kommen.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    for (index, candidate) in state.link_candidates.iter().enumerate() {
+        picker = picker.child(candidate_row(state, candidate, index, scale, t, dark));
+    }
+    picker = picker.child(
+        el().key("board-gallery-hint").role("note").child(
+            text("Galerie: 2–4 Bilder")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        ),
+    );
+    picker.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                action(
+                    "board-link-import-selected",
+                    &format!("Einzeln übernehmen ({selected})"),
+                    selected > 0,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| {
+                    s.link_as_gallery = false;
+                    s.import_link_candidates();
+                }),
+            )
+            .child(
+                action(
+                    "board-link-import-gallery",
+                    &format!("Als Galerie übernehmen ({selected})"),
+                    (2..=4).contains(&selected),
+                    false,
+                    t,
+                    dark,
+                )
+                .described_by("board-gallery-hint")
+                .on_press(|s: &mut State| {
+                    s.link_as_gallery = true;
+                    s.import_link_candidates();
+                }),
+            )
+            .child(
+                action("board-link-dismiss", "Alle verwerfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.dismiss_link_candidates()),
+            ),
     )
 }
 
 /// Adds ideas of the inbox to the target section as image or text blocks.
 fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     let has_sections = !state.board_sections.is_empty();
+    // A focused gallery shows how full it is: a fifth picture is dropped by
+    // the state, so the picker says the limit instead of failing silently.
+    let gallery_count = state
+        .board_target_block
+        .and_then(|index| {
+            state
+                .board_sections
+                .get(state.board_target)
+                .map(|sec| (sec, index))
+        })
+        .and_then(|(sec, index)| sec.blocks.get(index))
+        .filter(|block| block.kind == "gallery")
+        .map(|block| block.asset_ids.len().min(4));
+    let gallery_full = gallery_count == Some(4);
     let mut card = col()
         .key("board-idea-picker")
         .w_full()
@@ -5746,6 +6122,31 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                         .on_press(|s: &mut State| s.clear_board_block_target()),
                 ),
         );
+        if let Some(count) = gallery_count {
+            card = card.child(
+                el()
+                    .key("gallery-count")
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .w_full()
+                    .child(
+                        text(if gallery_full {
+                            format!(
+                                "Galerie: {count} von 4 Bildern – voll. Entferne ein Bild, um ein weiteres hinzuzufügen."
+                            )
+                        } else {
+                            format!("Galerie: {count} von 4 Bildern")
+                        })
+                        .font(type_::LABEL)
+                        .color(if gallery_full {
+                            t.text
+                        } else {
+                            t.text_secondary
+                        })
+                        .wrap(),
+                    ),
+            );
+        }
     }
     // The picker shares the inbox list: an active filter would hide material
     // without a way back on this page.
@@ -5804,7 +6205,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
             for idea in ideas {
                 let image_id = idea.id.clone();
                 let text_id = idea.id.clone();
-                let has_image = !idea.cover_asset_id.is_empty() && has_sections;
+                let has_image = !idea.cover_asset_id.is_empty() && has_sections && !gallery_full;
                 let mut material = row().w_full().gap(6.0).center_y().padding(4.0);
                 // The material shows its picture: a title alone hides what
                 // the moodboard will actually look like.
@@ -5882,6 +6283,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                             el().key(format!("picker-image-{}-{number}", idea.id))
                                 .role("button")
                                 .label(format!("Bild {} von {} verwenden", number + 1, idea.title))
+                                .disabled(gallery_full)
                                 .w(32.0)
                                 .h(32.0)
                                 .radius(6.0)

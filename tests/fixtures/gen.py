@@ -93,6 +93,9 @@ def main() -> None:
 
     normal = png(800, 600, gradient(800, 600))
     write("normal.png", normal)
+    # A second unmarked picture: a picker with two visible images needs two
+    # distinct files (identical bytes would dedupe into one asset).
+    write("normal2.png", png(640, 480, gradient(640, 480)))
 
     # Markers come from the "-Rot" file name convention and from XMP labels;
     # the colour itself is cosmetic. Yellow has no file name convention, so its

@@ -234,10 +234,67 @@ func (s *Store) DeleteAsset(ctx context.Context, ownerID, id string) (Asset, err
 	if err := reindexIdeaTx(ctx, tx, a.IdeaID); err != nil {
 		return Asset{}, err
 	}
+	// A gallery keeps its pictures as JSON, where no foreign key can clear
+	// them: drop the deleted id from every stored list so the owner's board
+	// does not keep a picture that no longer exists.
+	if err := removeGalleryAssetID(ctx, tx, ownerID, id); err != nil {
+		return Asset{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Asset{}, err
 	}
 	return a, nil
+}
+
+// removeGalleryAssetID rewrites the deleting owner's gallery lists that still
+// name assetID. Rows whose JSON cannot be read are left alone; the board load
+// already treats them as empty.
+func removeGalleryAssetID(ctx context.Context, tx *sql.Tx, ownerID, assetID string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT b.id, b.asset_ids FROM blocks b
+		JOIN sections s ON s.id = b.section_id
+		JOIN boards bo ON bo.id = s.board_id
+		WHERE bo.owner_id = ? AND b.asset_ids LIKE ?`, ownerID, "%"+assetID+"%")
+	if err != nil {
+		return err
+	}
+	type change struct{ id, raw string }
+	var changes []change
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		ids := decodeAssetIDs(raw)
+		if ids == nil {
+			continue
+		}
+		kept := ids[:0]
+		for _, candidate := range ids {
+			if candidate != assetID {
+				kept = append(kept, candidate)
+			}
+		}
+		if len(kept) != len(ids) {
+			changes = append(changes, change{id: id, raw: encodeAssetIDs(kept)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, c := range changes {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE blocks SET asset_ids = ? WHERE id = ? AND section_id IN (
+				SELECT s.id FROM sections s JOIN boards bo ON bo.id = s.board_id
+				WHERE bo.owner_id = ?
+			)`, c.raw, c.id, ownerID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PublicationAsset checks that assetID belongs to the immutable published
