@@ -642,7 +642,7 @@ func TestStaleAttemptCannotTouchANewerRun(t *testing.T) {
 	if err := st.CompleteJob(ctx, job.ID, first.Attempts); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale complete = %v, want ErrLeaseLost", err)
 	}
-	if err := st.FailJob(ctx, job.ID, first.Attempts, "stale failure"); !errors.Is(err, ErrLeaseLost) {
+	if err := st.FailJob(ctx, job.ID, first.Attempts, "stale failure", false); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale fail = %v, want ErrLeaseLost", err)
 	}
 	if err := st.RenewJobLease(ctx, job.ID, first.Attempts, time.Hour); !errors.Is(err, ErrLeaseLost) {

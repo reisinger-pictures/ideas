@@ -209,7 +209,7 @@ func (w *Worker) handle(ctx context.Context, j store.Job) {
 		// read: strip URLs down to scheme and host before anything is written.
 		msg := redact.Error(err)
 		log.Warn("job failed", "job", j.ID, "kind", j.Kind, "attempt", j.Attempts, "err", msg)
-		if ferr := w.Store.FailJob(ctx, j.ID, j.Attempts, msg); ferr != nil {
+		if ferr := w.Store.FailJob(ctx, j.ID, j.Attempts, msg, errors.Is(err, ErrPermanent)); ferr != nil {
 			w.logWrite("record job failure", j, ferr)
 		}
 	default:

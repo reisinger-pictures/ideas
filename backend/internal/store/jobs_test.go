@@ -337,6 +337,34 @@ func TestEnqueueJobWithinQuotaCountsTheWindow(t *testing.T) {
 
 // FailJob is the boundary to jobs.last_error, which the owner can read. Even a
 // caller that passes a raw URL cannot store its userinfo or query token.
+func TestPermanentFailJobEndsTheRetries(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	u := testUser(t, st, "permanent@example.test")
+	job, err := st.EnqueueJob(ctx, u.ID, "link-import", "", map[string]string{})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := st.ClaimJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	// A permanent error fails the job on its first attempt, without backoff.
+	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts, "target address is not allowed", true); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+	got, err := st.Job(ctx, u.ID, job.ID)
+	if err != nil {
+		t.Fatalf("job: %v", err)
+	}
+	if got.Status != "failed" {
+		t.Fatalf("status = %q, want failed", got.Status)
+	}
+	if got.LastError != "target address is not allowed" {
+		t.Fatalf("last_error = %q", got.LastError)
+	}
+}
+
 func TestFailJobRedactsCredentials(t *testing.T) {
 	ctx := context.Background()
 	st := openTest(t)
@@ -350,7 +378,7 @@ func TestFailJobRedactsCredentials(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts,
-		`request https://alice:hunter2@host/x?token=secret failed`); err != nil {
+		`request https://alice:hunter2@host/x?token=secret failed`, false); err != nil {
 		t.Fatalf("fail job: %v", err)
 	}
 	got, err := st.Job(ctx, u.ID, job.ID)
@@ -730,7 +758,7 @@ func TestRunningJobDeletedWithItsIdea(t *testing.T) {
 	if err := st.CompleteJob(ctx, claimed.ID, claimed.Attempts); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("complete deleted job = %v, want ErrLeaseLost", err)
 	}
-	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts, "boom"); !errors.Is(err, ErrLeaseLost) {
+	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts, "boom", false); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("fail deleted job = %v, want ErrLeaseLost", err)
 	}
 	if err := st.ReleaseJob(ctx, claimed.ID, claimed.Attempts, time.Now()); !errors.Is(err, ErrLeaseLost) {
