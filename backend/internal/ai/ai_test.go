@@ -307,3 +307,65 @@ func TestPromptsContainOnlyIdeaText(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanSchemaValidatesNestedObjects(t *testing.T) {
+	valid := map[string]any{
+		"order": []any{"idea_1", "idea_2"},
+		"descriptions": []any{
+			map[string]any{"idea_id": "idea_1", "description": "Ruhiger Auftakt"},
+		},
+		"questions": []any{"Welche Location?"},
+		"checklist": []any{"Akkus laden"},
+	}
+	if err := PlanSchema().Validate(valid); err != nil {
+		t.Fatalf("valid plan rejected: %v", err)
+	}
+	invalid := []map[string]any{
+		{"descriptions": []any{map[string]any{"idea_id": "idea_1"}}},
+		{"descriptions": []any{map[string]any{"idea_id": "idea_1", "description": "x", "extra": "y"}}},
+		{"descriptions": []any{"kein Objekt"}},
+		{"order": []any{"idea_1", "idea_2", "idea_3", "idea_4", "idea_5", "idea_6", "idea_7", "idea_8", "idea_9", "idea_10", "idea_11", "idea_12", "idea_13", "idea_14", "idea_15", "idea_16", "idea_17", "idea_18", "idea_19", "idea_20", "idea_21"}},
+	}
+	for index, answer := range invalid {
+		if err := PlanSchema().Validate(answer); err == nil {
+			t.Errorf("invalid plan %d was accepted: %+v", index, answer)
+		}
+	}
+}
+
+func TestPlanPromptCarriesRequirementsAndNoAssetIDs(t *testing.T) {
+	system, user := PlanPrompt(PlanInput{
+		Ideas: []PlanIdea{
+			{ID: "idea_1", Title: "Strand", Body: "Gegenlicht", Tags: []string{"ruhig"}, Images: 2},
+			{ID: "idea_2", Title: "Hafen", Body: "Blau", Images: 0},
+		},
+		Constraints: []string{"Goldene Stunde"},
+		Exclusions:  []string{"keine Drohne"},
+		Instruction: "Ruhige Serie",
+	})
+	for _, want := range []string{"idea_1", "idea_2", "Goldene Stunde", "keine Drohne", "Ruhige Serie"} {
+		if !strings.Contains(user, want) {
+			t.Fatalf("plan prompt misses %q: %q", want, user)
+		}
+	}
+	if strings.Contains(user, "asset_") || strings.Contains(user, ".jpg") {
+		t.Fatalf("plan prompt must not contain asset ids or file names: %q", user)
+	}
+	if !strings.Contains(system, "question") {
+		t.Fatalf("system prompt must ask for questions on contradictions: %q", system)
+	}
+}
+
+func TestCompletePlanAnswer(t *testing.T) {
+	srv := chatServer(t, `{"order": ["idea_1"], "descriptions": [{"idea_id": "idea_1", "description": "Ruhig"}], "questions": [], "checklist": ["Akkus laden"]}`)
+	defer srv.Close()
+	c := New(srv.URL, "", "test-model")
+	c.HTTP = srv.Client()
+	out, err := c.Complete(context.Background(), "system", "user", PlanSchema())
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if len(out["order"].([]any)) != 1 {
+		t.Fatalf("unexpected answer: %+v", out)
+	}
+}

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Ideas Schnellerfassung",
+  "version": "0.1.0",
+  "description": "Auswahl, Link oder Seite in Ideas erfassen – ohne Medien zu übertragen.",
+  "permissions": ["contextMenus", "storage"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "Ideas-Einstellungen"
+  }
+}

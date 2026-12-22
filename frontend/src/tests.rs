@@ -11,10 +11,11 @@ use rune::{ElementInfo, Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEd
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Grant, GuestSelection, Handoff,
-    INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, Invitation, InvitationFeedback, Invited,
-    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare, Publication, Published,
-    Route, Section, Session, Shooting, Source, User, split_tags,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, DirectingPlan, Grant,
+    GuestSelection, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, Invitation,
+    InvitationFeedback, Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare,
+    PlanQuestion, PlanStep, PrepItem, Publication, Published, Route, Section, Session, Shooting,
+    Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
@@ -283,10 +284,13 @@ fn capture_keeps_the_draft_until_the_answer_arrives() {
     assert_eq!(rt.state.draft_title.text, "Sonnenuntergang am See");
 
     let seq = rt.state.capture_seq;
-    assert!(
-        rt.state
-            .apply_capture(seq, CaptureOutcome::Failed("Keine Verbindung.".to_owned()))
-    );
+    assert!(rt.state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Keine Verbindung.".to_owned(),
+            retryable: true,
+        }
+    ));
     assert!(!rt.state.capture_busy);
     assert_eq!(rt.state.draft_title.text, "Sonnenuntergang am See");
 
@@ -630,6 +634,7 @@ fn detail_state() -> State {
         idea_comments: Vec::new(),
         ai_results: Vec::new(),
         grants: Vec::new(),
+        prep: Vec::new(),
         shootings: Vec::new(),
         finished_asset_ids: Vec::new(),
         handoffs: Vec::new(),
@@ -3016,6 +3021,206 @@ fn selection_mode_collects_ideas_for_a_moodboard() {
 }
 
 #[test]
+fn directing_plan_uses_the_selection_and_applies_scoped_answers() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand"), idea("idea_2", "Hafen")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_2");
+    state.toggle_idea_selected("idea_1");
+    state
+        .plan_constraints
+        .replace_text(" Goldene Stunde \n\nkeine Drohne ".to_owned());
+    state.plan_exclusions.replace_text("kein Stativ".to_owned());
+    state
+        .plan_instruction
+        .replace_text(" Ruhige Serie ".to_owned());
+
+    let request = state.plan_request().expect("request");
+    assert_eq!(
+        request.idea_ids,
+        vec!["idea_1".to_owned(), "idea_2".to_owned()]
+    );
+    assert_eq!(request.constraints, vec!["Goldene Stunde", "keine Drohne"]);
+    assert_eq!(request.exclusions, vec!["kein Stativ"]);
+    assert_eq!(request.instruction, "Ruhige Serie");
+
+    state.generate_plan();
+    assert!(state.plan_busy);
+    assert_eq!(state.route, Route::Plan);
+    let seq = state.plan_seq;
+    let plan = DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Widerspruch: mit Hut und ohne Hut".to_owned(),
+            kind: "conflict".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        ..DirectingPlan::default()
+    };
+    assert!(!state.apply_plan(seq.saturating_sub(1), Ok(plan.clone())));
+    assert!(state.plan_busy, "a stale answer changes nothing");
+    assert!(state.apply_plan(seq, Ok(plan)));
+    assert!(!state.plan_busy);
+    assert!(matches!(&state.plan, Load::Ready(_)));
+
+    state.close_plan();
+    assert_eq!(state.route, Route::Inbox);
+    assert_eq!(state.selected_ideas.len(), 2, "closing keeps the selection");
+}
+
+#[test]
+fn a_failed_plan_shows_the_message_and_keeps_the_selection() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.generate_plan();
+    let seq = state.plan_seq;
+
+    assert!(state.apply_plan(seq, Err(ApiError::Server)));
+    match &state.plan {
+        Load::Failed(message) => assert_eq!(message, &ApiError::Server.message()),
+        other => panic!("plan = {other:?}"),
+    }
+    assert_eq!(state.selected_ideas.len(), 1);
+    assert_eq!(state.route, Route::Plan);
+}
+
+#[test]
+fn plan_view_offers_the_requirement_inputs_and_starts_the_request() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    state.plan = Load::Ready(DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            description: "Gegenlicht am Meer.".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Welches Objektiv?".to_owned(),
+            kind: "open".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        checklist: vec!["Akkus laden".to_owned()],
+        ..DirectingPlan::default()
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert!(rt.find("plan").is_some());
+    assert!(rt.find("plan-constraints").is_some());
+    assert!(rt.find("plan-exclusions").is_some());
+    assert!(rt.find("plan-instruction").is_some());
+    press(&mut rt, "plan-create");
+    assert!(rt.state.plan_busy);
+    assert_eq!(rt.state.route, Route::Plan);
+}
+
+#[test]
+fn leaving_the_plan_returns_focus_to_the_selection_bar() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // The selection survives, so the focus target of the inbox is the
+    // selection bar, not the "Moodboard zusammenstellen" toggle.
+    assert!(rt.find("select-mode").is_none());
+    rt.click("back");
+    // The selection bar reappears with the next frame; the focus request
+    // resolves once its target is shown.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.route, Route::Inbox);
+    assert!(rt.state.selecting);
+    assert_eq!(focused_key(&rt).as_deref(), Some("plan-open"));
+}
+
+#[test]
+fn opening_the_plan_focuses_its_first_field() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "plan-open");
+    assert_eq!(rt.state.route, Route::Plan);
+    assert_eq!(focused_key(&rt).as_deref(), Some("plan-constraints"));
+}
+
+#[test]
+fn a_running_plan_keeps_its_button_focusable_and_announces_the_result() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "plan-create");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.plan_busy);
+    let create = element(&rt, "plan-create");
+    assert!(create.focusable, "the pressed control stays focusable");
+    assert!(create.disabled, "busy is announced, not the disabled state");
+    assert!(create.busy);
+    assert_eq!(
+        element_text(&rt, "plan-status-text"),
+        "Regieplan wird erstellt …"
+    );
+
+    let seq = rt.state.plan_seq;
+    let plan = DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Welches Objektiv?".to_owned(),
+            kind: "open".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        checklist: vec!["Akkus laden".to_owned()],
+        ..DirectingPlan::default()
+    };
+    assert!(rt.state.apply_plan(seq, Ok(plan)));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // The finished plan announces through the persistent status line and its
+    // sections are real headings.
+    assert_eq!(
+        element_text(&rt, "plan-status-text"),
+        "Regieplan fertig: 1 Schritt, 1 Frage, 1 Punkt auf der Checkliste."
+    );
+    assert_eq!(element(&rt, "plan-heading").level, Some(2));
+    assert_eq!(element(&rt, "plan-questions-heading").level, Some(3));
+    assert_eq!(element(&rt, "plan-checklist-heading").level, Some(3));
+}
+
+#[test]
 fn offline_status_shows_the_german_banner() {
     let mut rt = runtime(ready_state());
     rt.frame(0.0);
@@ -3308,6 +3513,192 @@ fn an_unrestored_draft_is_not_overwritten_by_typing() {
     );
 }
 
+#[test]
+fn a_saved_capture_keeps_an_unrelated_stored_draft() {
+    let mut state = signed_in();
+    let draft = OfflineDraft::new("user_1", "Alter Entwurf", "", 1_000.0);
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+
+    // A new capture is typed and saved without restoring the stored draft.
+    state.draft_title = TextEdit::new("Neue Idee");
+    state.save_capture();
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Alter Entwurf")
+    );
+}
+
+#[test]
+fn offline_save_keeps_the_submission_pending() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    let draft = state.draft.clone().expect("draft");
+    assert!(draft.is_pending());
+    assert!(!draft.client_id.is_empty());
+    assert_eq!(
+        state.capture_client_id.as_deref(),
+        Some(draft.client_id.as_str())
+    );
+}
+
+#[test]
+fn reconnecting_sends_a_pending_draft_with_its_key() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    let key = state.draft.as_ref().expect("draft").client_id.clone();
+
+    assert!(state.apply_network(true));
+    assert!(state.capture_busy);
+    let sent = state.capture_submitted.clone().expect("submission");
+    assert_eq!(sent.client_id, key);
+    assert_eq!(sent.body, "Offline erfasst");
+
+    // A reconnect during the request does not start a second one.
+    state.apply_network(false);
+    state.apply_network(true);
+    assert!(state.capture_busy);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert!(state.draft.is_none());
+    // Nothing is left to send on the next reconnect.
+    state.apply_network(false);
+    state.apply_network(true);
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_plain_autosave_is_not_sent_on_reconnect() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Nur getippt");
+    assert!(state.autosave_draft());
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn editing_after_an_offline_save_drops_the_pending_send() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Erster Stand");
+    state.save_capture();
+    assert!(state.draft.as_ref().is_some_and(OfflineDraft::is_pending));
+    let key = state.capture_client_id.clone();
+
+    state.draft_title = TextEdit::new("Zweiter Stand");
+    assert!(state.autosave_draft());
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+    // The next send is a new request, not a retry of the old content.
+    assert!(state.capture_client_id.is_none());
+    assert_ne!(state.capture_client_id, key);
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_retryable_failure_keeps_the_pending_draft() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    state.apply_network(true);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Keine Verbindung.".to_owned(),
+            retryable: true,
+        }
+    ));
+    assert!(state.draft.as_ref().is_some_and(OfflineDraft::is_pending));
+
+    state.apply_network(false);
+    assert!(state.apply_network(true));
+    assert!(state.capture_busy);
+}
+
+#[test]
+fn a_rejected_retry_is_not_sent_again_automatically() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    state.apply_network(true);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Die Anfrage wurde abgelehnt.".to_owned(),
+            retryable: false,
+        }
+    ));
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+
+    state.apply_network(false);
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_loaded_pending_draft_is_sent_once() {
+    let mut state = signed_in();
+    let draft =
+        OfflineDraft::new("user_1", "Aus dem Speicher", "", 1_000.0).submitted("cap-stored");
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+    assert!(state.capture_busy);
+    assert_eq!(
+        state
+            .capture_submitted
+            .as_ref()
+            .map(|submission| submission.client_id.as_str()),
+        Some("cap-stored")
+    );
+}
+
+#[test]
+fn a_foreign_or_expired_pending_draft_is_not_sent() {
+    let mut state = signed_in();
+    let foreign = OfflineDraft::new("user_2", "Fremd", "", 1_000.0).submitted("cap-foreign");
+    assert!(!state.apply_draft(Some(foreign), 2_000.0));
+    assert!(!state.capture_busy);
+
+    let old = OfflineDraft::new("user_1", "Alt", "", 1_000.0).submitted("cap-old");
+    assert!(!state.apply_draft(Some(old), 1_000.0 + DRAFT_TTL_MS + 1.0));
+    assert!(!state.capture_busy);
+}
+
 // --- PWA shell -------------------------------------------------------------
 
 fn web_file(name: &str) -> String {
@@ -3337,6 +3728,7 @@ fn manifest_is_installable_and_registers_the_share_target() {
             .to_owned()
     };
     assert_eq!(string(&manifest, "name"), "Ideas");
+    assert_eq!(string(&manifest, "id"), "/");
     assert_eq!(string(&manifest, "start_url"), "/");
     assert_eq!(string(&manifest, "scope"), "/");
     assert_eq!(string(&manifest, "display"), "standalone");
@@ -3404,12 +3796,15 @@ fn service_worker_caches_only_the_public_shell_and_handles_shares() {
         .nth(1)
         .and_then(|rest| rest.split(';').next())
         .expect("private prefixes");
-    for prefix in ["/api/", "/media/", "/p/", "/i/", "/s/", "/share"] {
+    for prefix in ["/api", "/media", "/p", "/s", "/i", "/share", "/auth"] {
         assert!(
             private.contains(&format!("'{prefix}'")),
             "not private: {prefix}"
         );
     }
+    // A personalized answer is never stored, whatever its extension says.
+    assert!(sw.contains("no-store|private"));
+    assert!(sw.contains("has('Set-Cookie')"));
 
     // The share-target POST is parked before the cache rules and only ever
     // lands in IndexedDB, never in a Cache.
@@ -4414,4 +4809,265 @@ fn closing_a_board_returns_focus_to_its_card() {
     rt.click("back");
     assert_eq!(rt.state.route, Route::Boards);
     assert_eq!(focused_key(&rt).as_deref(), Some("board-board_1"));
+}
+
+fn prep_entry(id: &str, kind: &str, title: &str, price: Option<i64>) -> PrepItem {
+    PrepItem {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        title: title.to_owned(),
+        quantity: 1,
+        price_cents: price,
+        ..PrepItem::default()
+    }
+}
+
+#[test]
+fn prep_draft_reads_kind_quantity_and_price() {
+    let mut state = detail_state();
+    state.prep_kind = "shopping".to_owned();
+    state.prep_title.replace_text("Film");
+    state.prep_quantity.replace_text("3");
+    state.prep_price.replace_text("4,99");
+    let draft = state.prep_draft().expect("draft");
+    assert_eq!(draft.kind, "shopping");
+    assert_eq!(draft.quantity, 3);
+    assert_eq!(draft.price_cents, 499);
+
+    // Costs belong to the shopping list; another list stays free.
+    state.prep_kind = "prop".to_owned();
+    assert_eq!(state.prep_draft().expect("draft").price_cents, 0);
+
+    state.prep_quantity.replace_text("0");
+    assert!(state.prep_draft().is_none());
+    assert_eq!(
+        state.prep_draft_error(),
+        Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.")
+    );
+}
+
+#[test]
+fn prep_list_edits_replace_and_delete_entries() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![
+            prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250)),
+            prep_entry("prep_2", "prop", "Stuhl", None),
+        ];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("prep-group-shopping").is_some());
+    assert!(rt.find("prep-item-prep_1").is_some());
+    assert!(rt.find("prep-editor").is_some());
+    assert!(rt.find("prep-pdf").is_some());
+
+    // Editing loads the stored entry into the draft.
+    rt.state.begin_prep_edit("prep_1");
+    assert_eq!(rt.state.prep_editing.as_deref(), Some("prep_1"));
+    assert_eq!(rt.state.prep_title.text, "Sonnenblumen");
+    assert_eq!(rt.state.prep_price.text, "12,50 €");
+
+    // Saving marks the request; the answer replaces the entry and clears
+    // the draft.
+    rt.state.prep_title.replace_text("Sonnenblumen groß");
+    rt.state.prep_price.replace_text("15,00");
+    rt.state.save_prep();
+    assert!(rt.state.prep_busy);
+    let seq = rt.state.prep_seq;
+    let saved = PrepItem {
+        title: "Sonnenblumen groß".to_owned(),
+        price_cents: Some(1500),
+        ..prep_entry("prep_1", "shopping", "", None)
+    };
+    assert!(rt.state.apply_prep_saved(seq, Ok(saved)));
+    assert!(!rt.state.prep_busy);
+    assert!(rt.state.prep_editing.is_none());
+    let detail = rt.state.detail.ready().expect("detail");
+    let item = detail
+        .prep
+        .iter()
+        .find(|item| item.id == "prep_1")
+        .expect("item");
+    assert_eq!(item.title, "Sonnenblumen groß");
+    assert_eq!(item.price_cents, Some(1500));
+
+    // The first delete press only arms; the second one removes the entry.
+    rt.state.delete_prep("prep_2");
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_2"));
+    rt.state.delete_prep("prep_2");
+    assert!(rt.state.prep_busy);
+    let seq = rt.state.prep_seq;
+    assert!(rt.state.apply_prep_deleted(seq, "prep_2", Ok(())));
+    let detail = rt.state.detail.ready().expect("detail");
+    assert!(detail.prep.iter().all(|item| item.id != "prep_2"));
+}
+
+#[test]
+fn reader_prep_is_read_only_and_without_costs() {
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![
+            prep_entry("prep_1", "shopping", "Sonnenblumen", None),
+            prep_entry("prep_2", "location", "Hafen", None),
+        ];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("prep-item-prep_1").is_some());
+    assert!(rt.find("prep-group-location").is_some());
+    for absent in [
+        "prep-editor",
+        "prep-save",
+        "prep-pdf",
+        "prep-edit-prep_1",
+        "prep-delete-prep_1",
+    ] {
+        assert!(
+            rt.find(absent).is_none(),
+            "{absent} must not render for a reader"
+        );
+    }
+    let detail = rt.state.detail.ready().expect("detail");
+    assert!(detail.prep.iter().all(|item| item.price_cents.is_none()));
+}
+
+#[test]
+fn prep_controls_name_their_entry_and_sections_are_headings() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250))];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(
+        element_label(&rt, "prep-edit-prep_1"),
+        "Sonnenblumen bearbeiten"
+    );
+    assert_eq!(
+        element_label(&rt, "prep-delete-prep_1"),
+        "Sonnenblumen löschen"
+    );
+    // The preparation note must not share the name of the idea's note.
+    assert_eq!(element_label(&rt, "prep-note"), "Notiz zum Eintrag");
+    assert_ne!(
+        element_label(&rt, "prep-note"),
+        element_label(&rt, "detail-body")
+    );
+    let heading = element(&rt, "prep-heading");
+    assert_eq!(heading.role, "heading");
+    assert_eq!(heading.level, Some(2));
+}
+
+#[test]
+fn prep_form_fields_carry_visible_captions() {
+    let mut state = detail_state();
+    state.prep_kind = "shopping".to_owned();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for expected in [
+        "Bezeichnung",
+        "Notiz zum Eintrag (optional)",
+        "Menge",
+        "Preis in Euro",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "missing caption {expected}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_prep_draft_shows_an_alert_next_to_the_fields() {
+    let mut state = detail_state();
+    state.prep_title.replace_text("Film");
+    state.prep_quantity.replace_text("0");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(element(&rt, "prep-draft-error").role, "alert");
+    assert!(rt.elements().into_iter().any(|element| {
+        element.text.as_deref() == Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.")
+    }));
+}
+
+#[test]
+fn prep_deletion_keeps_focus_and_reports_through_the_status_line() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250))];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prep-delete-prep_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "Erneut drücken löscht „Sonnenblumen“ dauerhaft. Escape bricht ab."
+    );
+
+    // The second press sends the delete: the control stays focusable and the
+    // focus moves to the editor, whose row disappears on success.
+    press_key(&mut rt, Key::Enter);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.prep_busy);
+    assert_eq!(rt.state.prep_delete_busy.as_deref(), Some("prep_1"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("prep-title"));
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "„Sonnenblumen“ wird gelöscht …"
+    );
+    let delete = element(&rt, "prep-delete-prep_1");
+    assert!(delete.focusable, "the busy delete stays focusable");
+    assert!(delete.disabled);
+    assert!(delete.busy);
+
+    let seq = rt.state.prep_seq;
+    assert!(rt.state.apply_prep_deleted(seq, "prep_1", Ok(())));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "Eintrag „Sonnenblumen“ gelöscht."
+    );
+    assert!(rt.find("prep-item-prep_1").is_none());
+}
+
+#[test]
+fn escape_cancels_an_armed_prep_delete() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "prop", "Stuhl", None)];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prep-delete-prep_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.prep_delete_armed.is_none());
+    assert_eq!(
+        rt.state.prep_notice.as_deref(),
+        Some("Löschen abgebrochen.")
+    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("prep-delete-prep_1"));
 }

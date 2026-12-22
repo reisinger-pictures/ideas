@@ -66,6 +66,10 @@ Code und Tests englisch.
 - PWA-Teilen kontogebunden: Warteschlangen-Einträge gehören genau einem Konto, doppelte
   Zustellungen werden verworfen, je Konto ein Offline-Entwurf mit Ablauf und Löschoption
   (`frontend/src/shares.rs`, `web/sw.js`).
+- Offline-Erfassung wird beim nächsten Verbinden genau einmal gesendet: der Entwurf merkt sich
+  die ausdrückliche Abgabe und ihren Idempotenz-Schlüssel, ein bloßes Autosave wird nicht
+  automatisch gesendet, und der Kaltstart kennt den Verbindungszustand
+  (`frontend/src/state.rs`, `frontend/src/shares.rs`).
 - UI-Review-Screenshot-Harness unter `tests/screenshots`: manifestgetriebene Page-Matrix,
   abschnittsweise PNGs und Abdeckungs-JSON (Playwright, getrennt von den E2E-Tests).
 - Go-API mit eigentümergebundenen Endpunkten, Leserechten, Linkimport (SSRF-sicher), Diktat-
@@ -73,6 +77,13 @@ Code und Tests englisch.
   PDF-Erzeugung.
 - Web-Shell mit deutschem PWA-Manifest, Share Target (`/share`), Service Worker (nur öffentliche
   App-Shell im Cache, Build-ID für Updates), Offline-Seite und generierten Icons.
+- Lesender MCP-Zugang (`POST /mcp`, `backend/internal/mcp`): zwei Lesewerkzeuge, feste
+  Feldliste ohne Medien, Personenvermerke, Kommentare, Freigaben oder Quellen,
+  eigentümergebundene Abfragen und keine Schreibwerkzeuge; eine fremde Idee liefert keinen
+  Inhalt (`TestMCPContractIsReadOnlyAndOwnerScoped`).
+- Schnellerfassung `/capture` für eine Manifest-V3-Browser-Erweiterung (`extension/`, ohne
+  Host-Rechte) und einen Desktop-Share-Helfer (`scripts/ideas-share.mjs`); beide übertragen
+  nur Text, Titel und Link und speichern über die Sitzung des angemeldeten Kontos.
 - `compose.yaml` mit App- und Testprofil, Healthcheck (`/healthz`), persistentem Volume,
   mehrstufigem Dockerfile und `.env.example`.
 - Backup und Restore des Daten-Volumes: konsistente Sicherung von Datenbank und Medien,
@@ -122,6 +133,10 @@ Code und Tests englisch.
   (Löschen eines Assets entfernt den veröffentlichten Stand nicht) und prüfen Rot bei jeder
   Gastseite, jedem Medium, jedem PDF und beim Eigentümer-Export erneut. Share-Tokens werden in
   Logs redigiert; API-Antworten sind `no-store`.
+- Der Service Worker cached nur öffentliche Shell-Dateien: private Pfade (`/api`, `/p`, `/i`,
+  `/s`, `/share`, `/auth`, `/media`) werden als ganze Segmente erkannt, Antworten mit
+  `Cache-Control: no-store/private` oder `Set-Cookie` nie gespeichert und alte private
+  Einträge beim Aktivieren gelöscht (`web/sw.js`).
 - Passwortgeschützte Gastseiten begrenzen Rateversuche; Formulare mit `Origin: null` (durch
   `Referrer-Policy: no-referrer`) werden über `Sec-Fetch-Site` statt über den fehlenden Origin
   geprüft.

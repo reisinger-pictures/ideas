@@ -32,7 +32,8 @@ const SHELL = [
 ];
 
 // Paths that carry user content and must never be cached by the shell.
-const PRIVATE_PREFIXES = ['/api/', '/media/', '/p/', '/i/', '/s/', '/share'];
+// Matched as whole segments: '/api' covers '/api' and '/api/...'.
+const PRIVATE_PREFIXES = ['/api', '/media', '/p', '/s', '/i', '/share', '/auth'];
 
 // Runtime caching is limited to static asset types: an HTML answer may be a shared
 // moodboard or a private page, and the extension check keeps those out of the cache.
@@ -83,8 +84,9 @@ function shareFingerprintOf(share) {
 
 function isPrivate(url) {
   return (
-    PRIVATE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
-    url.searchParams.has('share')
+    PRIVATE_PREFIXES.some(
+      (prefix) => url.pathname === prefix || url.pathname.startsWith(`${prefix}/`),
+    ) || url.searchParams.has('share')
   );
 }
 
@@ -102,7 +104,21 @@ self.addEventListener('activate', (event) => {
     (async () => {
       const keys = await caches.keys();
       await Promise.all(
-        keys.filter((key) => !key.startsWith(VERSION)).map((key) => caches.delete(key)),
+        keys.map(async (key) => {
+          if (!key.startsWith(VERSION)) {
+            await caches.delete(key);
+            return;
+          }
+          // Defense in depth: if an earlier shell ever stored a private URL,
+          // it is dropped before this cache is used again.
+          const cache = await caches.open(key);
+          const requests = await cache.keys();
+          await Promise.all(
+            requests
+              .filter((request) => isPrivate(new URL(request.url)))
+              .map((request) => cache.delete(request)),
+          );
+        }),
       );
       await self.clients.claim();
     })(),
@@ -150,13 +166,25 @@ async function networkFirstNavigation(request) {
   }
 }
 
+// Only a public, unpersonalized answer may become shared cache storage.
+function cacheable(response) {
+  if (!response.ok || response.type !== 'basic') {
+    return false;
+  }
+  const control = response.headers.get('Cache-Control') ?? '';
+  if (/no-store|private/i.test(control)) {
+    return false;
+  }
+  return !response.headers.has('Set-Cookie');
+}
+
 async function cacheFirst(request) {
   const cached = await caches.match(request, { ignoreSearch: true });
   if (cached) {
     return cached;
   }
   const response = await fetch(request);
-  if (response.ok && response.type === 'basic') {
+  if (cacheable(response)) {
     const cache = await caches.open(RUNTIME_CACHE);
     cache.put(request, response.clone()).catch(() => {});
   }

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ideas Schnellerfassung – Einstellungen</title>
+<style>
+:root { color-scheme: light dark; --bg: #faf8f5; --fg: #1d1b19; --muted: #6b6560; --card: #ffffff; --line: #e6e0d8; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #171614; --fg: #f2eee8; --muted: #a8a29a; --card: #211f1c; --line: #35312c; }
+}
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 520px; margin: 0 auto; padding: 32px 16px; }
+h1 { font-size: 1.3rem; margin: 0 0 4px; }
+p.meta { color: var(--muted); font-size: 0.92rem; margin: 0 0 20px; }
+label { display: block; margin: 0 0 6px; font-size: 0.92rem; }
+input { width: 100%; padding: 10px 12px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); box-sizing: border-box; }
+button { margin-top: 14px; padding: 10px 16px; font: inherit; border: 0; border-radius: 8px; background: var(--fg); color: var(--bg); cursor: pointer; }
+#status { min-height: 1.5em; margin: 12px 0 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Ideas Schnellerfassung</h1>
+<p class="meta">Die Erweiterung öffnet nur die Erfassungsseite deiner Ideas-Instanz. Gespeichert wird mit dem Konto, das im Browser angemeldet ist.</p>
+<label for="base">Adresse der Ideas-Instanz</label>
+<input id="base" type="url" inputmode="url" placeholder="https://ideas.example.org" autocomplete="off">
+<button id="save" type="button">Speichern</button>
+<p id="status" role="status" aria-live="polite"></p>
+</main>
+<script type="module" src="options.js"></script>
+</body>
+</html>

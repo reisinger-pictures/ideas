@@ -12,11 +12,12 @@ use rune::{AppHandle, ImageCache, TextEdit, Tx};
 use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome};
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Grant, Handoff,
-    INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, IdeaFilter, InvitationFeedback, Invited,
-    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, Published,
-    Route, SCREEN_DESKTOP, Section, Session, Shooting, Source, User, expired_at, screen_class,
-    split_tags, status_label,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, DirectingPlan,
+    Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, IdeaFilter, InvitationFeedback,
+    Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare,
+    PlanRequest, PrepItem, PrepSubmission, Published, Route, SCREEN_DESKTOP, Section, Session,
+    Shooting, Source, User, expired_at, format_price_cents, parse_price_cents, parse_quantity,
+    screen_class, split_lines, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -425,6 +426,24 @@ pub struct State {
     /// Control that takes focus once a portal answer is on screen.
     pub portal_focus: Option<String>,
     pub portal_seq: u64,
+    /// Shooting-preparation draft: the kind chip and the editable fields of
+    /// the entry that is being added or edited.
+    pub prep_kind: String,
+    pub prep_title: TextEdit,
+    pub prep_note: TextEdit,
+    pub prep_quantity: TextEdit,
+    pub prep_price: TextEdit,
+    /// The entry being edited; `None` means a new one.
+    pub prep_editing: Option<String>,
+    pub prep_busy: bool,
+    pub prep_error: Option<String>,
+    pub prep_seq: u64,
+    /// The entry whose delete is armed (a second press deletes).
+    pub prep_delete_armed: Option<String>,
+    /// The entry a running delete belongs to, so only its control reads busy.
+    pub prep_delete_busy: Option<String>,
+    /// The polite status line of the preparation: armed, running and finished.
+    pub prep_notice: Option<String>,
     pub dictation: DictationPhase,
     /// Field that receives the next accepted transcript.
     pub dictation_target: DictationTarget,
@@ -498,6 +517,15 @@ pub struct State {
     pub moodboard_busy: bool,
     pub moodboard_seq: u64,
     pub moodboard_error: Option<String>,
+    /// The directing plan of the current selection and the inputs it is built
+    /// from. The plan is derived, never stored: it always reflects the ideas
+    /// and images as they are now.
+    pub plan: Load<DirectingPlan>,
+    pub plan_seq: u64,
+    pub plan_busy: bool,
+    pub plan_instruction: TextEdit,
+    pub plan_constraints: TextEdit,
+    pub plan_exclusions: TextEdit,
     pub publication: Option<Published>,
     pub publication_revoked: bool,
     /// The share settings are expanded; a published board leads with its guest view.
@@ -634,6 +662,18 @@ impl Default for State {
             portal_notice: None,
             portal_focus: None,
             portal_seq: 0,
+            prep_kind: "prop".to_owned(),
+            prep_title: TextEdit::new(""),
+            prep_note: TextEdit::new(""),
+            prep_quantity: TextEdit::new("1"),
+            prep_price: TextEdit::new(""),
+            prep_editing: None,
+            prep_busy: false,
+            prep_error: None,
+            prep_seq: 0,
+            prep_delete_armed: None,
+            prep_delete_busy: None,
+            prep_notice: None,
             dictation: DictationPhase::Idle,
             dictation_target: DictationTarget::default(),
             dictation_audio: None,
@@ -685,6 +725,12 @@ impl Default for State {
             moodboard_busy: false,
             moodboard_seq: 0,
             moodboard_error: None,
+            plan: Load::Idle,
+            plan_seq: 0,
+            plan_busy: false,
+            plan_instruction: TextEdit::new(""),
+            plan_constraints: TextEdit::new(""),
+            plan_exclusions: TextEdit::new(""),
             publication: None,
             publication_revoked: false,
             publication_more_open: false,
@@ -795,7 +841,17 @@ impl State {
             return;
         }
         self.booted = true;
-        self.load_me();
+        // The network change event only fires on changes: a cold start
+        // without a connection would otherwise look online until the first
+        // failed request.
+        let online = bridge::is_online();
+        self.apply_network(online);
+        if online {
+            self.load_me();
+        } else {
+            self.session =
+                Session::Failed("Keine Verbindung. Bitte prüfe dein Netzwerk.".to_owned());
+        }
     }
 
     pub fn load_me(&mut self) {
@@ -880,6 +936,13 @@ impl State {
         self.grant_seq = self.grant_seq.wrapping_add(1);
         self.grant_revoke_busy = None;
         self.grant_revoke_seq = self.grant_revoke_seq.wrapping_add(1);
+        self.prep_busy = false;
+        self.prep_seq = self.prep_seq.wrapping_add(1);
+        self.prep_editing = None;
+        self.prep_error = None;
+        self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
         self.leave_after_save = false;
         self.detail_leave_prompt = false;
         self.create_board_after_save = false;
@@ -892,6 +955,12 @@ impl State {
         self.selected_ideas.clear();
         self.selected_snapshots.clear();
         self.moodboard_busy = false;
+        self.plan = Load::Idle;
+        self.plan_busy = false;
+        self.plan_seq = self.plan_seq.wrapping_add(1);
+        self.plan_instruction.clear();
+        self.plan_constraints.clear();
+        self.plan_exclusions.clear();
         self.reset_ai();
         self.reset_board_drafts();
         // The queue and the draft are account-bound: hide them at once. Their
@@ -907,6 +976,11 @@ impl State {
         self.draft_saved = None;
         self.draft_title.clear();
         self.draft_url.clear();
+        // A half-started capture belongs to the account that started it.
+        self.capture_busy = false;
+        self.capture_client_id = None;
+        self.capture_idea_id = None;
+        self.capture_submitted = None;
         // The layout belongs to the account that chose it.
         self.reset_layout();
     }
@@ -926,6 +1000,11 @@ impl State {
         self.draft_saved = None;
         self.draft_title.clear();
         self.draft_url.clear();
+        // A half-started capture belongs to the account that started it.
+        self.capture_busy = false;
+        self.capture_client_id = None;
+        self.capture_idea_id = None;
+        self.capture_submitted = None;
         // Tags belong to the account that used them.
         self.recent_tags.clear();
         bridge::remember_account(account);
@@ -1459,7 +1538,8 @@ impl State {
             return;
         }
         // Offline nothing can be sent: keep the form as the account's draft
-        // instead of losing it in a failed request.
+        // instead of losing it in a failed request. The draft remembers the
+        // submission, so the next connection can send it exactly once.
         if !self.share_online {
             if self.draft.is_some() && !self.draft_restored {
                 self.capture_error = Some(
@@ -1468,17 +1548,21 @@ impl State {
                 );
                 return;
             }
-            let stored = self.persist_draft();
+            if self.capture_client_id.is_none() {
+                self.capture_client_id = Some(bridge::random_uuid());
+            }
+            let client_id = self.capture_client_id.clone().unwrap_or_default();
+            let stored = self.persist_draft_as(bridge::now_ms(), Some(&client_id));
             if self.picked_file.is_some() {
                 self.capture_error = Some(if stored {
-                    "Keine Verbindung: Text und Quelle sind als Entwurf gespeichert. Dateien werden offline nicht gesichert."
+                    "Keine Verbindung: Text und Quelle sind gespeichert und werden beim nächsten Verbinden gesendet. Dateien werden offline nicht gesichert."
                         .to_owned()
                 } else {
                     "Keine Verbindung: Dateien werden offline nicht gesichert.".to_owned()
                 });
             } else if stored {
                 self.capture_error = Some(
-                    "Keine Verbindung: Text und Quelle sind als Entwurf gespeichert und werden wieder angeboten."
+                    "Keine Verbindung: Text und Quelle sind gespeichert und werden beim nächsten Verbinden gesendet."
                         .to_owned(),
                 );
             }
@@ -1520,7 +1604,16 @@ impl State {
                     }
                 }
                 // The form reached the server: its offline copy is obsolete.
-                self.clear_draft();
+                // A different draft (for example a pending capture the user
+                // did not restore) stays stored and offered.
+                let saved_draft = submitted.as_ref().is_some_and(|submitted| {
+                    self.draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.matches(&submitted.body, &submitted.source_url))
+                });
+                if self.draft.is_none() || saved_draft {
+                    self.clear_draft();
+                }
                 self.capture_client_id = None;
                 self.capture_idea_id = None;
                 self.capture_error = None;
@@ -1537,9 +1630,14 @@ impl State {
             CaptureOutcome::Partial { idea_id, message } => {
                 self.capture_idea_id = Some(idea_id);
                 self.capture_error = Some(message);
+                // The idea exists: a retry would only repeat the file upload.
+                self.settle_pending(false);
             }
-            CaptureOutcome::Failed(message) => {
+            CaptureOutcome::Failed { message, retryable } => {
                 self.capture_error = Some(message);
+                // A lost connection retries on the next one; a rejected
+                // request waits for the user's next explicit attempt.
+                self.settle_pending(retryable);
             }
         }
         true
@@ -1599,6 +1697,13 @@ impl State {
         self.portal_notice = None;
         self.portal_focus = None;
         self.portal_seq = Self::next(&mut self.portal_seq);
+        self.cancel_prep_edit();
+        self.prep_busy = false;
+        self.prep_error = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
         self.reset_ai();
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
@@ -1714,6 +1819,13 @@ impl State {
         self.portal_notice = None;
         self.portal_focus = None;
         self.portal_seq = Self::next(&mut self.portal_seq);
+        self.cancel_prep_edit();
+        self.prep_busy = false;
+        self.prep_error = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
         self.reset_ai();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -2896,6 +3008,210 @@ impl State {
                 }
                 self.portal_notice = None;
                 self.portal_error = Some(err.message());
+            }
+        }
+        true
+    }
+    // --- shooting preparation --------------------------------------------
+
+    /// The draft as a request, `None` while the title is empty or a number
+    /// field is invalid.
+    pub fn prep_draft(&self) -> Option<PrepSubmission> {
+        let title = self.prep_title.text.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let quantity = parse_quantity(&self.prep_quantity.text)?;
+        // Costs belong to the shopping list; other lists stay free.
+        let price_cents = if self.prep_kind == "shopping" {
+            parse_price_cents(&self.prep_price.text)?
+        } else {
+            0
+        };
+        Some(PrepSubmission {
+            kind: self.prep_kind.clone(),
+            title: title.to_owned(),
+            note: self.prep_note.text.trim().to_owned(),
+            quantity,
+            price_cents,
+        })
+    }
+
+    /// Whether the typed amount is not a valid quantity. An empty form is not
+    /// an error, it simply does nothing.
+    pub fn prep_quantity_invalid(&self) -> bool {
+        !self.prep_title.text.trim().is_empty()
+            && parse_quantity(&self.prep_quantity.text).is_none()
+    }
+
+    /// Whether the typed price is not a valid amount (shopping list only).
+    pub fn prep_price_invalid(&self) -> bool {
+        !self.prep_title.text.trim().is_empty()
+            && self.prep_kind == "shopping"
+            && parse_price_cents(&self.prep_price.text).is_none()
+    }
+
+    /// A short German hint for an invalid draft field, `None` when it is ok.
+    /// An empty form is not an error, it simply does nothing.
+    pub fn prep_draft_error(&self) -> Option<&'static str> {
+        if self.prep_quantity_invalid() {
+            return Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.");
+        }
+        if self.prep_price_invalid() {
+            return Some("Der Preis muss eine Zahl wie 12,50 sein.");
+        }
+        None
+    }
+
+    pub fn prep_can_save(&self) -> bool {
+        !self.prep_busy && !self.detail_read_only() && self.prep_draft().is_some()
+    }
+
+    /// Loads one stored entry into the draft.
+    pub fn begin_prep_edit(&mut self, item_id: &str) {
+        let item = self
+            .detail
+            .ready()
+            .and_then(|detail| detail.prep.iter().find(|item| item.id == item_id))
+            .cloned();
+        let Some(item) = item else {
+            return;
+        };
+        self.prep_editing = Some(item.id);
+        self.prep_kind = item.kind;
+        self.prep_title.replace_text(item.title);
+        self.prep_note.replace_text(item.note);
+        self.prep_quantity
+            .replace_text(item.quantity.max(1).to_string());
+        self.prep_price
+            .replace_text(item.price_cents.map(format_price_cents).unwrap_or_default());
+        self.prep_error = None;
+        self.prep_delete_armed = None;
+        self.prep_notice = None;
+    }
+
+    /// Empties the draft and leaves the edit mode.
+    pub fn cancel_prep_edit(&mut self) {
+        self.prep_editing = None;
+        self.prep_title.clear();
+        self.prep_note.clear();
+        self.prep_quantity.replace_text("1");
+        self.prep_price.clear();
+    }
+
+    pub fn save_prep(&mut self) {
+        if !self.prep_can_save() {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.prep_busy = true;
+        self.prep_error = None;
+        self.prep_delete_armed = None;
+        self.prep_notice = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        api::save_prep(self, &idea_id);
+    }
+
+    pub fn apply_prep_saved(&mut self, seq: u64, result: Result<PrepItem, ApiError>) -> bool {
+        if seq != self.prep_seq {
+            return false;
+        }
+        self.prep_busy = false;
+        self.prep_delete_busy = None;
+        match result {
+            Ok(item) => {
+                if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(existing) = detail
+                        .prep
+                        .iter_mut()
+                        .find(|existing| existing.id == item.id)
+                    {
+                        *existing = item;
+                    } else {
+                        detail.prep.push(item);
+                    }
+                }
+                self.cancel_prep_edit();
+                self.prep_error = None;
+                self.prep_notice = Some("Eintrag gespeichert.".to_owned());
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.prep_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Arms the delete on the first press; the second one removes the entry.
+    pub fn delete_prep(&mut self, item_id: &str) {
+        if self.prep_busy || self.detail_read_only() {
+            return;
+        }
+        if self.prep_delete_armed.as_deref() != Some(item_id) {
+            self.prep_delete_armed = Some(item_id.to_owned());
+            self.prep_notice = None;
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let item_id = item_id.to_owned();
+        self.prep_delete_armed = None;
+        self.prep_busy = true;
+        self.prep_delete_busy = Some(item_id.clone());
+        self.prep_error = None;
+        self.prep_notice = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        api::delete_prep(self, &idea_id, &item_id);
+    }
+
+    /// Disarms a confirmed delete without removing anything.
+    pub fn cancel_prep_delete(&mut self, item_id: &str) {
+        if self.prep_delete_armed.as_deref() == Some(item_id) {
+            self.prep_delete_armed = None;
+            self.prep_notice = Some("Löschen abgebrochen.".to_owned());
+        }
+    }
+
+    pub fn apply_prep_deleted(
+        &mut self,
+        seq: u64,
+        item_id: &str,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.prep_seq {
+            return false;
+        }
+        self.prep_busy = false;
+        self.prep_delete_busy = None;
+        match result {
+            Ok(()) => {
+                let mut removed_title = String::new();
+                if let Load::Ready(detail) = &mut self.detail {
+                    removed_title = detail
+                        .prep
+                        .iter()
+                        .find(|item| item.id == item_id)
+                        .map(|item| item.title.clone())
+                        .unwrap_or_default();
+                    detail.prep.retain(|item| item.id != item_id);
+                }
+                if self.prep_editing.as_deref() == Some(item_id) {
+                    self.cancel_prep_edit();
+                }
+                self.prep_delete_armed = None;
+                self.prep_error = None;
+                self.prep_notice = Some(if removed_title.is_empty() {
+                    "Eintrag gelöscht.".to_owned()
+                } else {
+                    format!("Eintrag „{removed_title}“ gelöscht.")
+                });
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.prep_notice = None;
+                self.prep_error = Some(err.message());
             }
         }
         true
@@ -4551,6 +4867,71 @@ impl State {
         true
     }
 
+    // --- directing plan from a selection ----------------------------------
+
+    /// Opens the plan view for the current selection; nothing is requested
+    /// until "Regieplan erstellen" is pressed, so requirements can be typed
+    /// first.
+    pub fn open_plan(&mut self) {
+        if self.selected_ideas.is_empty() {
+            return;
+        }
+        self.route = Route::Plan;
+        self.plan = Load::Idle;
+    }
+
+    /// Leaves the plan view. The selection stays, so it can be reopened.
+    pub fn close_plan(&mut self) {
+        self.route = Route::Inbox;
+        self.plan = Load::Idle;
+        self.plan_busy = false;
+        self.plan_seq = Self::next(&mut self.plan_seq);
+    }
+
+    /// The request of the current selection and the plan inputs, if any idea
+    /// is selected.
+    pub fn plan_request(&self) -> Option<PlanRequest> {
+        let ideas = self.selected_ideas();
+        if ideas.is_empty() {
+            return None;
+        }
+        Some(PlanRequest {
+            idea_ids: ideas.iter().map(|idea| idea.id.clone()).collect(),
+            constraints: split_lines(&self.plan_constraints.text),
+            exclusions: split_lines(&self.plan_exclusions.text),
+            instruction: self.plan_instruction.text.trim().to_owned(),
+        })
+    }
+
+    /// Asks the server for a plan of the selected ideas.
+    pub fn generate_plan(&mut self) {
+        if self.plan_busy {
+            return;
+        }
+        let Some(request) = self.plan_request() else {
+            return;
+        };
+        self.plan_seq = Self::next(&mut self.plan_seq);
+        self.plan_busy = true;
+        self.plan = Load::Loading;
+        self.route = Route::Plan;
+        api::create_directing_plan(self, request);
+    }
+
+    /// Applies one plan answer. A stale answer changes nothing.
+    pub fn apply_plan(&mut self, seq: u64, result: Result<DirectingPlan, ApiError>) -> bool {
+        if seq != self.plan_seq {
+            return false;
+        }
+        self.plan_busy = false;
+        match result {
+            Ok(plan) => self.plan = Load::Ready(plan),
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.plan = Load::Failed(err.message()),
+        }
+        true
+    }
+
     pub fn create_board(&mut self) {
         let Some(idea) = self.detail.ready().map(|detail| detail.idea.clone()) else {
             return;
@@ -4795,8 +5176,14 @@ impl State {
         self.draft_saved = usable
             .as_ref()
             .map(|draft| (draft.title.clone(), draft.url.clone()));
+        let pending = usable.as_ref().is_some_and(OfflineDraft::is_pending);
         self.draft = usable;
         self.draft_restored = false;
+        // A stored submission is sent as soon as its account is known, the
+        // connection is up and the capture screen is visible.
+        if pending {
+            self.retry_pending_draft();
+        }
         true
     }
 
@@ -4839,6 +5226,16 @@ impl State {
 
     /// [`Self::persist_draft`] with an explicit clock, for the headless tests.
     pub fn persist_draft_at(&mut self, now: f64) -> bool {
+        self.persist_draft_as(now, None)
+    }
+
+    /// Persists the form, optionally as an explicitly submitted capture.
+    ///
+    /// A submission carries its idempotency key until it is sent; a plain
+    /// autosave only keeps the pending mark while the form still matches the
+    /// submitted content. Editing a pending draft therefore makes it a new,
+    /// unsent draft instead of silently resending the old key.
+    fn persist_draft_as(&mut self, now: f64, submission: Option<&str>) -> bool {
         let Some(account) = self.share_account.clone() else {
             return false;
         };
@@ -4852,9 +5249,43 @@ impl State {
             return false;
         }
         if self.draft_saved.as_ref() == Some(&(title.clone(), url.clone())) {
-            return false;
+            // The same content is stored, but a submission may still need to
+            // upgrade a mere autosave to a pending send.
+            let upgrade = submission.is_some_and(|id| {
+                self.draft
+                    .as_ref()
+                    .is_none_or(|draft| !draft.is_pending() || draft.client_id != id)
+            });
+            if !upgrade {
+                return false;
+            }
         }
-        let draft = OfflineDraft::new(&account, &title, &url, now);
+        // Editing the content invalidates the identity of the last attempt: a
+        // later send is a new request, not a retry of the old one.
+        if let Some(submitted) = self.capture_submitted.clone()
+            && (submitted.body != title || submitted.source_url != url.trim())
+        {
+            self.capture_client_id = None;
+            self.capture_idea_id = None;
+        }
+        let previous = self.draft.clone();
+        let (pending, client_id) = match submission {
+            Some(id) => (true, id.to_owned()),
+            None => match &previous {
+                Some(draft) if draft.is_pending() && draft.matches(&title, &url) => {
+                    (true, draft.client_id.clone())
+                }
+                Some(draft) if draft.is_pending() => {
+                    // The edited form is no longer the submitted content.
+                    self.capture_client_id = None;
+                    (false, String::new())
+                }
+                _ => (false, String::new()),
+            },
+        };
+        let mut draft = OfflineDraft::new(&account, &title, &url, now);
+        draft.pending = pending;
+        draft.client_id = client_id;
         bridge::save_draft(&account, &draft);
         self.draft_saved = Some((title, url));
         self.draft = Some(draft);
@@ -4890,8 +5321,70 @@ impl State {
         }
     }
 
+    /// Settles the pending mark after an attempt: a retryable failure keeps
+    /// it for the next connection, everything else turns it back into a
+    /// normal draft the user can inspect and resend.
+    fn settle_pending(&mut self, keep: bool) {
+        let Some(account) = self.share_account.clone() else {
+            return;
+        };
+        let Some(mut draft) = self.draft.clone() else {
+            return;
+        };
+        if !draft.pending || keep {
+            return;
+        }
+        draft.pending = false;
+        draft.client_id = String::new();
+        bridge::save_draft(&account, &draft);
+        self.draft = Some(draft);
+    }
+
+    /// Sends the stored pending capture once the connection is back.
+    ///
+    /// The form must be empty or still hold exactly the submitted content, so
+    /// a retry never overwrites what the user is typing. The stored
+    /// idempotency key makes the retry safe even when the first request
+    /// reached the server but its answer was lost.
+    pub fn retry_pending_draft(&mut self) -> bool {
+        if !self.share_online
+            || self.capture_busy
+            || self.capture_idea_id.is_some()
+            || !matches!(self.route, Route::Inbox)
+            || self.shared_inbox
+        {
+            return false;
+        }
+        let Some(account) = self.share_account.clone() else {
+            return false;
+        };
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        if !draft.is_pending() || !draft.usable_for(&account, bridge::now_ms()) {
+            return false;
+        }
+        let empty =
+            self.draft_title.text.trim().is_empty() && self.draft_url.text.trim().is_empty();
+        if !empty && !draft.matches(&self.draft_title.text, &self.draft_url.text) {
+            return false;
+        }
+        if !self.draft_restored {
+            self.draft_title.replace_text(draft.title.clone());
+            self.draft_url.replace_text(draft.url.clone());
+            self.draft_restored = true;
+        }
+        self.capture_client_id = Some(draft.client_id.clone());
+        let Some(submission) = self.start_capture() else {
+            return false;
+        };
+        api::save_capture(self, submission);
+        true
+    }
+
     /// Applies a connectivity report. Losing the connection writes the form
-    /// to the draft store; regaining it keeps the draft offered.
+    /// to the draft store; regaining it refreshes the queues, retries a
+    /// pending capture and reloads what failed while offline.
     pub fn apply_network(&mut self, online: bool) -> bool {
         if self.share_online == online {
             return false;
@@ -4899,7 +5392,21 @@ impl State {
         self.share_online = online;
         if !online {
             self.persist_draft();
+            return true;
         }
+        bridge::load_pending_shares(self);
+        bridge::load_draft(self);
+        if matches!(self.session, Session::Failed(_)) {
+            self.load_me();
+        } else if matches!(self.session, Session::Ready(_)) {
+            if matches!(self.route, Route::Inbox) && matches!(self.inbox, Load::Failed(_)) {
+                self.load_ideas();
+            }
+            if matches!(self.route, Route::Boards) && matches!(self.boards, Load::Failed(_)) {
+                self.load_boards();
+            }
+        }
+        self.retry_pending_draft();
         true
     }
 
@@ -4908,6 +5415,7 @@ impl State {
         match &self.route {
             Route::Inbox => "Ideen",
             Route::Boards => "Moodboards",
+            Route::Plan => "Regieplan",
             Route::Idea(_) => "Idee",
             Route::Board(_) => "Moodboard",
         }
