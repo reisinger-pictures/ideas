@@ -185,6 +185,11 @@ func Handler(t *Transcriber, st *store.Store) jobs.Handler {
 		if a.Kind != "audio" {
 			return errors.New("transcribe needs an audio asset")
 		}
+		// A blocked asset never reaches a model: red is a hard block, yellow
+		// waits for the owner's approval of the anonymized preview.
+		if a.Red || (a.Yellow && !a.YellowApproved) {
+			return store.ErrAssetBlocked
+		}
 		text, err := t.Transcribe(ctx, media.OriginalPath(st.DataDir, a.StoredName))
 		if err != nil {
 			return err

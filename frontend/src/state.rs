@@ -13,11 +13,11 @@ use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, DirectingPlan,
-    Grant, INBOX_PAGE_SIZE, Idea, IdeaDetail, IdeaFilter, InvitationFeedback, Invited,
-    LayoutSettings, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare, PlanRequest,
-    PrepItem, PrepSubmission, Published, Route, SCREEN_DESKTOP, Section, Session, Source, User,
-    expired_at, format_price_cents, parse_price_cents, parse_quantity, screen_class, split_lines,
-    split_tags, status_label,
+    Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, IdeaFilter, InvitationFeedback,
+    Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, PendingShare,
+    PlanRequest, PrepItem, PrepSubmission, Published, Route, SCREEN_DESKTOP, Section, Session,
+    Shooting, Source, User, expired_at, format_price_cents, parse_price_cents, parse_quantity,
+    screen_class, split_lines, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -434,6 +434,8 @@ pub struct State {
     pub remove_seq: u64,
     /// Email input of the grant form and its request state.
     pub grant_email: TextEdit,
+    /// Capability the next grant carries: "read", "comment" or "edit".
+    pub grant_capability: String,
     pub grant_busy: bool,
     pub grant_error: Option<String>,
     pub grant_seq: u64,
@@ -441,6 +443,24 @@ pub struct State {
     pub grant_revoke_busy: Option<String>,
     pub grant_revoke_error: Option<String>,
     pub grant_revoke_seq: u64,
+    /// Draft and request state of the collaboration comment.
+    pub idea_comment_draft: TextEdit,
+    pub idea_comment_busy: bool,
+    pub idea_comment_error: Option<String>,
+    /// Last saved comment, announced by the section's status region.
+    pub idea_comment_notice: Option<String>,
+    pub idea_comment_seq: u64,
+    /// Title input for a new shooting of the open idea.
+    pub shooting_title: TextEdit,
+    /// The one portal request in flight: "shooting", "shooting-remove:<id>",
+    /// "finished:<asset id>", "handoff:<target>" or "deliver:<handoff id>".
+    pub portal_busy: Option<String>,
+    pub portal_error: Option<String>,
+    /// Last portal answer, announced by the section's status region.
+    pub portal_notice: Option<String>,
+    /// Control that takes focus once a portal answer is on screen.
+    pub portal_focus: Option<String>,
+    pub portal_seq: u64,
     /// Shooting-preparation draft: the kind chip and the editable fields of
     /// the entry that is being added or edited.
     pub prep_kind: String,
@@ -666,12 +686,24 @@ impl Default for State {
             remove_focus: None,
             remove_seq: 0,
             grant_email: TextEdit::new(""),
+            grant_capability: "read".to_owned(),
             grant_busy: false,
             grant_error: None,
             grant_seq: 0,
             grant_revoke_busy: None,
             grant_revoke_error: None,
             grant_revoke_seq: 0,
+            idea_comment_draft: TextEdit::new(""),
+            idea_comment_busy: false,
+            idea_comment_error: None,
+            idea_comment_notice: None,
+            idea_comment_seq: 0,
+            shooting_title: TextEdit::new(""),
+            portal_busy: None,
+            portal_error: None,
+            portal_notice: None,
+            portal_focus: None,
+            portal_seq: 0,
             prep_kind: "prop".to_owned(),
             prep_title: TextEdit::new(""),
             prep_note: TextEdit::new(""),
@@ -1693,12 +1725,24 @@ impl State {
         self.remove_focus = None;
         self.remove_seq = Self::next(&mut self.remove_seq);
         self.grant_email.clear();
+        self.grant_capability = "read".to_owned();
         self.grant_busy = false;
         self.grant_error = None;
         self.grant_seq = Self::next(&mut self.grant_seq);
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        self.idea_comment_draft.clear();
+        self.idea_comment_busy = false;
+        self.idea_comment_error = None;
+        self.idea_comment_notice = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        self.shooting_title.clear();
+        self.portal_busy = None;
+        self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
         self.cancel_prep_edit();
         self.prep_busy = false;
         self.prep_error = None;
@@ -1810,6 +1854,17 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
+        self.idea_comment_draft.clear();
+        self.idea_comment_busy = false;
+        self.idea_comment_error = None;
+        self.idea_comment_notice = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        self.shooting_title.clear();
+        self.portal_busy = None;
+        self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
         self.cancel_prep_edit();
         self.prep_busy = false;
         self.prep_error = None;
@@ -1905,9 +1960,15 @@ impl State {
         self.leave_detail();
     }
 
-    /// A granted reader may look, but never edit: no autosave, no tag editor.
+    /// Only the owner and an edit grant open the editor: no autosave, no tag
+    /// editor for a reader or a commenter.
     pub fn detail_read_only(&self) -> bool {
-        matches!(&self.detail, Load::Ready(detail) if !detail.is_owner())
+        matches!(&self.detail, Load::Ready(detail) if !detail.can_edit())
+    }
+
+    /// Whether the open detail allows a collaboration comment.
+    pub fn detail_can_comment(&self) -> bool {
+        matches!(&self.detail, Load::Ready(detail) if detail.can_comment())
     }
 
     pub fn detail_dirty(&self) -> bool {
@@ -2550,7 +2611,17 @@ impl State {
         self.grant_busy = true;
         self.grant_error = None;
         self.grant_seq = Self::next(&mut self.grant_seq);
-        api::create_grant(self, &idea_id, &email);
+        let capability = self.grant_capability.clone();
+        api::create_grant(self, &idea_id, &email, &capability);
+    }
+
+    /// Picks the capability of the next grant; unknown values fall back to
+    /// read-only.
+    pub fn set_grant_capability(&mut self, capability: &str) {
+        self.grant_capability = match capability {
+            "comment" | "edit" => capability.to_owned(),
+            _ => "read".to_owned(),
+        };
     }
 
     pub fn apply_grant_created(&mut self, seq: u64, result: Result<Grant, ApiError>) -> bool {
@@ -2569,9 +2640,11 @@ impl State {
                         .iter_mut()
                         .find(|grant| grant.user_id == created.user_id)
                     {
-                        // A new grant revives the audit entry of a revoked one.
+                        // A new grant revives the audit entry of a revoked one
+                        // and replaces its capability.
                         existing.revoked_at.clear();
                         existing.email = created.email;
+                        existing.capability = created.capability;
                     } else {
                         detail.grants.push(created);
                     }
@@ -2626,6 +2699,365 @@ impl State {
         true
     }
 
+    // --- collaboration comments -------------------------------------------
+
+    /// Sends the comment draft when the open detail allows commenting.
+    pub fn add_idea_comment(&mut self) {
+        if self.idea_comment_busy || !self.detail_can_comment() {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        let body = self.idea_comment_draft.text.trim().to_owned();
+        if body.is_empty() {
+            self.idea_comment_error = Some("Bitte einen Kommentar eingeben.".to_owned());
+            return;
+        }
+        self.idea_comment_busy = true;
+        self.idea_comment_error = None;
+        self.idea_comment_notice = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        api::add_idea_comment(self, &idea_id, &body);
+    }
+
+    /// Applies one stored collaboration comment to the open detail.
+    pub fn apply_idea_comment(&mut self, seq: u64, result: Result<IdeaComment, ApiError>) -> bool {
+        if seq != self.idea_comment_seq {
+            return false;
+        }
+        self.idea_comment_busy = false;
+        match result {
+            Ok(comment) => {
+                self.idea_comment_draft.clear();
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.idea_comments.push(comment);
+                }
+                self.idea_comment_error = None;
+                self.idea_comment_notice = Some("Kommentar gespeichert.".to_owned());
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.idea_comment_notice = None;
+                self.idea_comment_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    // --- portal -----------------------------------------------------------
+
+    fn start_portal_request(&mut self, busy: String) -> Option<String> {
+        if self.portal_busy.is_some() {
+            return None;
+        }
+        let idea_id = self.current_idea_id().map(str::to_owned)?;
+        self.portal_busy = Some(busy);
+        self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
+        Some(idea_id)
+    }
+
+    /// The control that should take focus after `shooting_id` is unlinked:
+    /// the nearest remaining shooting's remove button, else the portal
+    /// heading. Only keys this state actually renders are returned.
+    fn portal_focus_after_shooting(&self, shooting_id: &str) -> String {
+        let Some(detail) = self.detail.ready() else {
+            return "portal-heading".to_owned();
+        };
+        if let Some(index) = detail
+            .shootings
+            .iter()
+            .position(|shooting| shooting.id == shooting_id)
+            && let Some(next) = detail.shootings[index + 1..]
+                .iter()
+                .chain(detail.shootings[..index].iter().rev())
+                .next()
+        {
+            return format!("shooting-remove-{}", next.id);
+        }
+        "portal-heading".to_owned()
+    }
+
+    /// The control that should take focus after a handoff stops being
+    /// deliverable: the nearest prepared handoff, else the portal heading.
+    fn portal_focus_after_handoff(&self, handoff_id: &str) -> String {
+        let Some(detail) = self.detail.ready() else {
+            return "portal-heading".to_owned();
+        };
+        if let Some(index) = detail
+            .handoffs
+            .iter()
+            .position(|handoff| handoff.id == handoff_id)
+        {
+            for handoff in detail.handoffs[index + 1..]
+                .iter()
+                .chain(detail.handoffs[..index].iter().rev())
+            {
+                if handoff.is_prepared() {
+                    return format!("handoff-deliver-{}", handoff.id);
+                }
+            }
+        }
+        if let Some(handoff) = detail.handoffs.iter().find(|handoff| handoff.is_prepared()) {
+            return format!("handoff-deliver-{}", handoff.id);
+        }
+        "portal-heading".to_owned()
+    }
+
+    /// Takes the focus request of the last portal answer, if any.
+    pub fn take_portal_focus(&mut self) -> Option<String> {
+        self.portal_focus.take()
+    }
+
+    /// Creates and links a shooting with the typed title.
+    pub fn add_shooting(&mut self) {
+        let title = self.shooting_title.text.trim().to_owned();
+        if title.is_empty() {
+            self.portal_error = Some("Bitte gib einen Shooting-Titel ein.".to_owned());
+            return;
+        }
+        let Some(idea_id) = self.start_portal_request("shooting".to_owned()) else {
+            return;
+        };
+        api::create_idea_shooting(self, &idea_id, &title);
+    }
+
+    pub fn apply_shooting_added(&mut self, seq: u64, result: Result<Shooting, ApiError>) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(shooting) => {
+                self.shooting_title.clear();
+                if let Load::Ready(detail) = &mut self.detail
+                    && !detail.shootings.iter().any(|s| s.id == shooting.id)
+                {
+                    detail.shootings.push(shooting);
+                }
+                self.portal_error = None;
+                self.portal_notice = Some("Shooting verknüpft.".to_owned());
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    pub fn remove_shooting(&mut self, shooting_id: &str) {
+        let Some(idea_id) = self.start_portal_request(format!("shooting-remove:{shooting_id}"))
+        else {
+            return;
+        };
+        api::unlink_shooting(self, &idea_id, shooting_id);
+    }
+
+    pub fn apply_shooting_removed(
+        &mut self,
+        seq: u64,
+        shooting_id: &str,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(()) => {
+                // The removed shooting is still in the list: pick its
+                // neighbour before the row disappears.
+                let focus = self.portal_focus_after_shooting(shooting_id);
+                let mut label = String::new();
+                if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(shooting) = detail.shootings.iter().find(|s| s.id == shooting_id) {
+                        label = shooting.label();
+                    }
+                    detail.shootings.retain(|s| s.id != shooting_id);
+                }
+                self.portal_focus = Some(focus);
+                self.portal_notice = Some(if label.is_empty() {
+                    "Shooting entfernt.".to_owned()
+                } else {
+                    format!("Shooting „{label}“ entfernt.")
+                });
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Marks one image as finished material or takes the mark back.
+    pub fn set_finished_asset(&mut self, asset_id: &str, finished: bool) {
+        let Some(idea_id) = self.start_portal_request(format!("finished:{asset_id}")) else {
+            return;
+        };
+        api::set_finished_asset(self, &idea_id, asset_id, finished);
+    }
+
+    pub fn apply_finished_changed(
+        &mut self,
+        seq: u64,
+        asset_id: &str,
+        finished: bool,
+        result: Result<(), ApiError>,
+    ) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(()) => {
+                let mut name = String::new();
+                if let Load::Ready(detail) = &mut self.detail {
+                    if let Some(asset) = detail.assets.iter().find(|asset| asset.id == asset_id) {
+                        name = asset.display_name().to_owned();
+                    }
+                    detail.finished_asset_ids.retain(|id| id != asset_id);
+                    if finished {
+                        detail.finished_asset_ids.push(asset_id.to_owned());
+                    }
+                }
+                self.portal_notice = Some(match (finished, name.is_empty()) {
+                    (true, true) => "Bild als fertig markiert.".to_owned(),
+                    (true, false) => format!("„{name}“ als fertig markiert."),
+                    (false, true) => "Fertig-Markierung entfernt.".to_owned(),
+                    (false, false) => format!("Fertig-Markierung für „{name}“ entfernt."),
+                });
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Prepares a handoff of the open idea to one target.
+    pub fn prepare_handoff(&mut self, target: &str) {
+        let Some(idea_id) = self.start_portal_request(format!("handoff:{target}")) else {
+            return;
+        };
+        api::prepare_handoff(self, &idea_id, target);
+    }
+
+    pub fn apply_handoff_prepared(&mut self, seq: u64, result: Result<Handoff, ApiError>) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(handoff) => {
+                let target = handoff.target.clone();
+                if let Load::Ready(detail) = &mut self.detail {
+                    detail.handoffs.retain(|h| h.id != handoff.id);
+                    detail.handoffs.insert(0, handoff);
+                }
+                self.portal_error = None;
+                self.portal_notice = Some(format!(
+                    "Übergabe an {} vorbereitet.",
+                    crate::models::handoff_target_label(&target)
+                ));
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
+        }
+        true
+    }
+
+    /// Delivers one prepared handoff after the server checked it again.
+    pub fn deliver_handoff(&mut self, handoff_id: &str) {
+        if self
+            .start_portal_request(format!("deliver:{handoff_id}"))
+            .is_none()
+        {
+            return;
+        }
+        api::deliver_handoff(self, handoff_id);
+    }
+
+    pub fn apply_handoff_delivered(
+        &mut self,
+        seq: u64,
+        handoff_id: &str,
+        result: Result<Handoff, ApiError>,
+    ) -> bool {
+        if seq != self.portal_seq {
+            return false;
+        }
+        self.portal_busy = None;
+        match result {
+            Ok(handoff) => {
+                if let Load::Ready(detail) = &mut self.detail
+                    && let Some(existing) = detail.handoffs.iter_mut().find(|h| h.id == handoff_id)
+                {
+                    *existing = handoff;
+                }
+                let target = self
+                    .detail
+                    .ready()
+                    .and_then(|detail| detail.handoffs.iter().find(|h| h.id == handoff_id))
+                    .map(|handoff| handoff.target.clone())
+                    .unwrap_or_default();
+                let focus = self.portal_focus_after_handoff(handoff_id);
+                self.portal_focus = Some(focus);
+                self.portal_notice = Some(if target.is_empty() {
+                    "Übergabe erfolgt.".to_owned()
+                } else {
+                    format!(
+                        "Übergabe an {} erfolgt.",
+                        crate::models::handoff_target_label(&target)
+                    )
+                });
+                self.portal_error = None;
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => {
+                // A blocked delivery still changed the stored handoff to
+                // rejected; mirror that locally instead of offering the same
+                // button again.
+                if let ApiError::Client { code, .. } = &err
+                    && (code == "asset_blocked" || code == "not_prepared")
+                    && let Load::Ready(detail) = &mut self.detail
+                    && let Some(existing) = detail.handoffs.iter_mut().find(|h| h.id == handoff_id)
+                {
+                    existing.status = "rejected".to_owned();
+                    if code == "asset_blocked" {
+                        existing.reason = "blocked_asset".to_owned();
+                    }
+                }
+                // The pressed button only disappears when the handoff can no
+                // longer be delivered; otherwise it keeps focus.
+                let still_prepared = self
+                    .detail
+                    .ready()
+                    .and_then(|detail| detail.handoffs.iter().find(|h| h.id == handoff_id))
+                    .is_some_and(|handoff| handoff.is_prepared());
+                if !still_prepared {
+                    let focus = self.portal_focus_after_handoff(handoff_id);
+                    self.portal_focus = Some(focus);
+                }
+                self.portal_notice = None;
+                self.portal_error = Some(err.message());
+            }
+        }
+        true
+    }
     // --- shooting preparation --------------------------------------------
 
     /// The draft as a request, `None` while the title is empty or a number

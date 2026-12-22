@@ -1,0 +1,20 @@
+# Compose variant for the optional object storage. It is an overlay on the
+# main file and only sets the IDEAS_OBJECT_STORAGE_* variables of the test
+# service:
+#
+#   docker compose -f compose.yaml -f tests/compose/object-storage.yaml \
+#     --profile test up -d --build test
+#
+# The endpoint stays loopback on purpose: the config validation allows plain
+# http only for loopback or private addresses in test mode, and the app must
+# start without contacting the store (it connects lazily on the first write).
+# A real S3-compatible server can be put in front of it at integration.
+services:
+  test:
+    environment:
+      IDEAS_OBJECT_STORAGE_ENDPOINT: ${IDEAS_OBJECT_STORAGE_ENDPOINT:-http://127.0.0.1:9000}
+      IDEAS_OBJECT_STORAGE_BUCKET: ${IDEAS_OBJECT_STORAGE_BUCKET:-ideas}
+      IDEAS_OBJECT_STORAGE_REGION: ${IDEAS_OBJECT_STORAGE_REGION:-us-east-1}
+      IDEAS_OBJECT_STORAGE_PREFIX: ${IDEAS_OBJECT_STORAGE_PREFIX:-ideas}
+      IDEAS_OBJECT_STORAGE_ACCESS_KEY: ${IDEAS_OBJECT_STORAGE_ACCESS_KEY:-ideas-test}
+      IDEAS_OBJECT_STORAGE_SECRET_KEY: ${IDEAS_OBJECT_STORAGE_SECRET_KEY:-ideas-test-secret}
