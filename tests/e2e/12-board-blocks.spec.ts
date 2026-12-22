@@ -97,8 +97,9 @@ test.describe.serial('Moodboard-Blöcke', () => {
     });
     const uploaded = await uploadAsset(page.request, idOf(idea), fixtures.normal);
     const assetID = String((uploaded.asset ?? uploaded).id);
-    // A second picture gives the picker its image strip.
-    await uploadAsset(page.request, idOf(idea), fixtures.red);
+    // A second unmarked picture gives the picker its image strip (a red one
+    // would be filtered out).
+    await uploadAsset(page.request, idOf(idea), fixtures.normal2);
     const boardTitle = `Galerie ${suffix}`;
     const board = await createBoard(page.request, boardTitle, idOf(idea));
     // Four pictures fill the gallery; the ids repeat because only the limit
