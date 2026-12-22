@@ -336,3 +336,100 @@ func TestOlderSnapshotStaysStable(t *testing.T) {
 		t.Fatalf("new snapshot is not independent: %s", page2)
 	}
 }
+
+func TestPDFPrintVariants(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Druck")["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	published := a.publishBoard(alice, ideaID, assetID, "")
+	token := published["token"].(string)
+	pubID := published["publication"].(map[string]any)["id"].(string)
+
+	guest := a.newClient()
+	cases := []struct {
+		name  string
+		query string
+		box   string
+	}{
+		{"default a4 portrait", "", "/MediaBox [0 0 595.28 841.89]"},
+		{"a5 portrait", "?format=a5", "/MediaBox [0 0 420.94 595.28]"},
+		{"a5 landscape", "?format=a5&orientation=landscape", "/MediaBox [0 0 595.28 420.94]"},
+		{"letter landscape", "?format=letter&orientation=landscape", "/MediaBox [0 0 792.00 612.00]"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf"+c.query, nil, nil, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("public pdf = %d", resp.StatusCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); ct != "application/pdf" {
+				t.Fatalf("content type = %q", ct)
+			}
+			data := body(t, resp)
+			if !strings.HasPrefix(data, "%PDF-") || !strings.Contains(data, c.box) {
+				t.Fatalf("pdf misses %q", c.box)
+			}
+		})
+	}
+
+	// The owner routes offer the same variants, including the preview.
+	resp := a.do(alice.client, http.MethodGet, "/api/publications/"+pubID+"/pdf?format=a5&orientation=landscape", nil, nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body(t, resp), "/MediaBox [0 0 595.28 420.94]") {
+		t.Fatalf("owner publication pdf = %d", resp.StatusCode)
+	}
+	resp = a.do(alice.client, http.MethodGet, "/api/boards/"+published["publication"].(map[string]any)["board_id"].(string)+"/publication-preview.pdf?format=a5", nil, nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body(t, resp), "/MediaBox [0 0 420.94 595.28]") {
+		t.Fatalf("owner preview pdf = %d", resp.StatusCode)
+	}
+
+	// Unknown variants are a client error, not a silently different document.
+	for _, query := range []string{"?format=b7", "?orientation=diagonal"} {
+		resp := a.do(guest, http.MethodGet, "/p/"+token+"/pdf"+query, nil, nil, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s = %d, want 400", query, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+}
+
+func TestNewTemplateDoesNotChangeAnOldShareLink(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Vorlagenstand")["id"].(string)
+	up := a.upload(alice, ideaID, "bild.jpg", testJPEG(t))
+	assetID := decode(t, up)["asset"].(map[string]any)["id"].(string)
+	boardID := a.newBoard(alice, ideaID)
+	sections := []map[string]any{{
+		"title": "Kapitel", "kind": "gallery",
+		"blocks": []map[string]any{{"kind": "image", "asset_id": assetID, "text": "Strandbild"}},
+	}}
+	a.putBoard(alice, boardID, sections)
+	token := a.publishBoardID(alice, boardID, "")["token"].(string)
+
+	guest := a.newClient()
+	before := body(t, a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""))
+	if !strings.Contains(before, `class="template-hero"`) {
+		t.Fatalf("old stand is not hero: %s", before)
+	}
+
+	// The board switches to the new template after the stand was frozen.
+	resp := a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, map[string]any{
+		"template": "mosaic", "sections": sections,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	second := a.publishBoardID(alice, boardID, "")
+
+	after := body(t, a.do(guest, http.MethodGet, "/p/"+token, nil, nil, ""))
+	if after != before {
+		t.Fatalf("new template changed the old share link:\n--- before ---\n%s\n--- after ---\n%s", before, after)
+	}
+	page := body(t, a.do(guest, http.MethodGet, "/p/"+second["token"].(string), nil, nil, ""))
+	if !strings.Contains(page, `class="template-mosaic"`) {
+		t.Fatalf("new stand does not use mosaic: %s", page)
+	}
+}

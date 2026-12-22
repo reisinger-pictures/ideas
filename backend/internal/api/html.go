@@ -9,7 +9,8 @@ const sharedCSS = `
 html, body { margin: 0; padding: 0; }
 body { background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
 main { width: 100%; max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; }
-header h1 { font-size: clamp(1.5rem, 4vw, 2.2rem); margin: 0 0 4px; }
+header h1 { font-size: clamp(1.5rem, 4vw, 2.2rem); margin: 0 0 4px; color: var(--accent-heading, inherit); }
+header .brand { color: var(--accent-brand, var(--muted)); margin: 0 0 6px; font-size: 0.9rem; font-weight: 600; letter-spacing: 0.03em; }
 header .meta { color: var(--muted); margin: 0 0 28px; font-size: 0.9rem; }
 section { margin: 0 0 32px; }
 section h2 { font-size: 1.15rem; margin: 0 0 12px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
@@ -22,18 +23,24 @@ p.outro { margin: 32px 0 0; white-space: pre-wrap; }
 /* The board template decides how many pictures share a row. Text and
    headings always span the full width; each figure keeps its own cell. */
 body.template-pairs section,
-body.template-quiet section { display: grid; gap: 0 16px; align-items: start; }
+body.template-quiet section,
+body.template-mosaic section { display: grid; gap: 0 16px; align-items: start; }
 body.template-pairs section { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 body.template-quiet section { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+body.template-mosaic section { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 body.template-pairs section > *,
-body.template-quiet section > * { grid-column: 1 / -1; }
+body.template-quiet section > *,
+body.template-mosaic section > * { grid-column: 1 / -1; }
 body.template-pairs section figure,
 body.template-quiet section figure,
 body.template-pairs section .block,
-body.template-quiet section .block { grid-column: auto; }
+body.template-quiet section .block,
+body.template-mosaic section .block,
+body.template-mosaic section figure { grid-column: auto; }
 @media (max-width: 640px) {
   body.template-pairs section,
-  body.template-quiet section { grid-template-columns: minmax(0, 1fr); }
+  body.template-quiet section,
+  body.template-mosaic section { grid-template-columns: minmax(0, 1fr); }
 }
 footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); }
 footer a { color: inherit; }
@@ -80,11 +87,12 @@ const publicPageHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>{{.Title}} – Ideen</title>
-<style>` + sharedCSS + `</style>
+<style>` + sharedCSS + `{{.AccentCSS}}</style>
 </head>
-<body class="template-{{.Template}}">
+<body class="template-{{.Template}}"{{if .Accent}} style="--accent: {{.Accent}}"{{end}}>
 <main>
 <header>
+{{if or .Brand .Tagline}}<p class="brand">{{.Brand}}{{if and .Brand .Tagline}} · {{end}}{{.Tagline}}</p>{{end}}
 <h1>{{.Title}}</h1>
 <p class="meta">Geteiltes Moodboard</p>
 </header>

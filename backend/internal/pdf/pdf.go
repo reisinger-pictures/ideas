@@ -4,6 +4,7 @@
 package pdf
 
 import (
+	"encoding/hex"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -24,12 +25,27 @@ type Doc struct {
 	// Template is the board template that decides how many images share a row.
 	// Unknown or empty values fall back to one image per row.
 	Template string
+	// Format is the paper size: "a4" (default), "a5" or "letter".
+	Format string
+	// Landscape rotates the page; the layout follows the available space.
+	Landscape bool
+	// Branding is the organisation's mark; the zero value keeps the neutral
+	// document unchanged.
+	Branding Branding
 	// Stand is the date of this snapshot; empty hides it.
 	Stand string
 	// Intro and Outro are the owner's personal words; empty hides them.
 	Intro    string
 	Outro    string
 	Sections []Section
+}
+
+// Branding is the optional organisation mark of a document. Accent is a
+// "#RRGGBB" colour; an invalid value is ignored.
+type Branding struct {
+	Name    string
+	Tagline string
+	Accent  string
 }
 
 // Section is one chapter of the approved snapshot.
@@ -70,6 +86,8 @@ const (
 	BodyText
 	OutroText
 	CaptionText
+	BrandText
+	TaglineText
 )
 
 // Element is one draw step in document order. Text is already cleaned and
@@ -82,16 +100,23 @@ type Element struct {
 }
 
 // Elements flattens a document into the ordered elements the renderer draws:
-// the title, the subtitle, the intro note and then, per section, the section
-// title followed by its text and image blocks in exactly the approved order.
-// The outro note and the snapshot note close the document.
+// the organisation brand, the title, the subtitle with its tagline, the intro
+// note and then, per section, the section title followed by its text and image
+// blocks in exactly the approved order. The outro note and the snapshot note
+// close the document.
 func Elements(d Doc) []Element {
 	var out []Element
+	if t := clean(d.Branding.Name); t != "" {
+		out = append(out, Element{Kind: TextElement, Style: BrandText, Text: t})
+	}
 	if t := clean(d.Title); t != "" {
 		out = append(out, Element{Kind: TextElement, Style: TitleText, Text: t})
 	}
 	if t := clean(d.Subtitle); t != "" {
 		out = append(out, Element{Kind: TextElement, Style: SubtitleText, Text: t})
+	}
+	if t := clean(d.Branding.Tagline); t != "" {
+		out = append(out, Element{Kind: TextElement, Style: TaglineText, Text: t})
 	}
 	if t := metaLine(d.Stand); t != "" {
 		out = append(out, Element{Kind: TextElement, Style: MetaText, Text: t})
@@ -148,12 +173,19 @@ var textStyles = map[TextStyle]textStyle{
 	BodyText:     {size: 11, line: 6},
 	OutroText:    {size: 11, line: 6},
 	CaptionText:  {size: 9, line: 5},
+	BrandText:    {size: 10, line: 5},
+	TaglineText:  {size: 10, line: 5},
 }
 
-// Render writes an A4 portrait PDF with automatic page breaks and UTF-8 text
-// (the Go font covers German umlauts).
+// Render writes a PDF with automatic page breaks and UTF-8 text (the Go font
+// covers German umlauts). The default is A4 portrait; Format and Landscape
+// select additional print variants.
 func Render(w io.Writer, d Doc) error {
-	p := fpdf.New("P", "mm", "A4", "")
+	orientation := "P"
+	if d.Landscape {
+		orientation = "L"
+	}
+	p := fpdf.New(orientation, "mm", pageSize(d.Format), "")
 	p.SetMargins(18, 18, 18)
 	p.SetAutoPageBreak(true, 18)
 	p.AddUTF8FontFromBytes("goregular", "", goregular.TTF)
@@ -165,11 +197,15 @@ func Render(w io.Writer, d Doc) error {
 	// German document language so screen readers pick the right voice.
 	p.SetLang("de-DE")
 	shortTitle := shortText(clean(d.Title), 48)
+	brand := shortText(clean(d.Branding.Name), 32)
 	p.AliasNbPages("{nb}")
 	p.SetFooterFunc(func() {
 		p.SetY(-14)
 		p.SetFont("goregular", "", 8)
 		label := fmt.Sprintf("%s · Seite %d von {nb}", shortTitle, p.PageNo())
+		if brand != "" {
+			label = fmt.Sprintf("%s · %s · Seite %d von {nb}", brand, shortTitle, p.PageNo())
+		}
 		p.CellFormat(0, 10, label, "", 0, "C", false, 0, "")
 	})
 	p.AddPage()
@@ -204,8 +240,15 @@ func Render(w io.Writer, d Doc) error {
 		p.SetX(left + textInset)
 		p.MultiCell(textW, st.line, el.Text, "", "L", false)
 		switch el.Style {
-		case TitleText, SubtitleText:
+		case BrandText:
+			p.Ln(2)
+		case TitleText:
+			accentRule(p, d.Branding.Accent, left+textInset, textW)
 			p.Ln(6)
+		case SubtitleText:
+			p.Ln(6)
+		case TaglineText:
+			p.Ln(4)
 		case MetaText:
 			p.Ln(8)
 		case SectionText:
@@ -238,9 +281,51 @@ func templateColumns(template string) int {
 		return 2
 	case "quiet":
 		return 3
+	case "mosaic":
+		return 4
 	default:
 		return 1
 	}
+}
+
+// pageSize maps a print format to the fpdf paper name. Unknown values keep the
+// historical A4 default, so an old caller never changes its output.
+func pageSize(format string) string {
+	switch format {
+	case "a5":
+		return "A5"
+	case "letter":
+		return "Letter"
+	default:
+		return "A4"
+	}
+}
+
+// accentRule draws the organisation colour under the title. An empty or
+// invalid colour draws nothing, so neutral documents stay unchanged.
+func accentRule(p *fpdf.Fpdf, accent string, x, width float64) {
+	r, g, b, ok := accentRGB(accent)
+	if !ok {
+		return
+	}
+	p.SetDrawColor(r, g, b)
+	p.SetLineWidth(0.8)
+	y := p.GetY() + 1
+	p.Line(x, y, x+width, y)
+	p.SetDrawColor(0, 0, 0)
+}
+
+// accentRGB parses "#RRGGBB". Anything else is not a colour we trust in a
+// document.
+func accentRGB(accent string) (r, g, b int, ok bool) {
+	if len(accent) != 7 || accent[0] != '#' {
+		return 0, 0, 0, false
+	}
+	value, err := hex.DecodeString(accent[1:])
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return int(value[0]), int(value[1]), int(value[2]), true
 }
 
 // imageGap separates images of one row in millimetres.

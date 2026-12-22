@@ -379,7 +379,7 @@ func TestShoppingListRendersItemsAndTotal(t *testing.T) {
 }
 
 func TestTemplateColumns(t *testing.T) {
-	cases := map[string]int{"": 1, "hero": 1, "pairs": 2, "quiet": 3, "custom": 1}
+	cases := map[string]int{"": 1, "hero": 1, "pairs": 2, "quiet": 3, "mosaic": 4, "custom": 1}
 	for template, want := range cases {
 		if got := templateColumns(template); got != want {
 			t.Errorf("templateColumns(%q) = %d, want %d", template, got, want)
@@ -412,5 +412,131 @@ func TestPairsTemplateDrawsImagesSideBySide(t *testing.T) {
 	const mmPt = 72.0 / 25.4
 	if boxes[0][0] >= 174*mmPt {
 		t.Fatalf("pair image is not narrower: width %v", boxes[0][0])
+	}
+}
+
+// validPDF checks the structural minimum of a PDF: version header, catalog and
+// page tree, cross-reference table, trailer and the closing marker.
+func validPDF(t *testing.T, data []byte) {
+	t.Helper()
+	if !bytes.HasPrefix(data, []byte("%PDF-1.")) {
+		t.Fatalf("missing PDF header: %q", data[:min(len(data), 8)])
+	}
+	for _, want := range []string{"/Type /Catalog", "/Type /Pages", "xref", "trailer", "startxref"} {
+		if !bytes.Contains(data, []byte(want)) {
+			t.Fatalf("PDF misses %q", want)
+		}
+	}
+	if !bytes.HasSuffix(bytes.TrimSpace(data), []byte("%%EOF")) {
+		t.Fatalf("PDF does not end with its EOF marker")
+	}
+}
+
+var mediaBoxPattern = regexp.MustCompile(`/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]`)
+
+// mediaBox returns the page size in points of the first page.
+func mediaBox(t *testing.T, data []byte) (w, h float64) {
+	t.Helper()
+	m := mediaBoxPattern.FindSubmatch(data)
+	if m == nil {
+		t.Fatalf("no MediaBox in the PDF")
+	}
+	w, _ = strconv.ParseFloat(string(m[1]), 64)
+	h, _ = strconv.ParseFloat(string(m[2]), 64)
+	return w, h
+}
+
+func TestRenderPrintFormatsProduceValidPDF(t *testing.T) {
+	cases := []struct {
+		name      string
+		format    string
+		landscape bool
+		w, h      float64
+	}{
+		{"default is a4 portrait", "", false, 595.28, 841.89},
+		{"a4 portrait", "a4", false, 595.28, 841.89},
+		{"a5 portrait", "a5", false, 420.94, 595.28},
+		{"a5 landscape", "a5", true, 595.28, 420.94},
+		{"letter portrait", "letter", false, 612, 792},
+		{"letter landscape", "letter", true, 792, 612},
+		{"unknown format keeps a4", "b7", false, 595.28, 841.89},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out := render(t, Doc{
+				Title:     "Druck",
+				Format:    c.format,
+				Landscape: c.landscape,
+				Sections:  []Section{{Title: "Kapitel", Blocks: []Block{{Text: "Inhalt"}}}},
+			})
+			validPDF(t, out)
+			w, h := mediaBox(t, out)
+			if !almostEqual(w, c.w) || !almostEqual(h, c.h) {
+				t.Fatalf("page = %vx%v, want %vx%v", w, h, c.w, c.h)
+			}
+		})
+	}
+}
+
+func TestBrandingAddsElementsAndAccent(t *testing.T) {
+	doc := Doc{
+		Title:    "Titel",
+		Branding: Branding{Name: "Studio Nord", Tagline: "Fotografie mit Weitblick", Accent: "#AABBCC"},
+	}
+	got := Elements(doc)
+	if len(got) < 4 {
+		t.Fatalf("branded elements = %+v", got)
+	}
+	if got[0].Style != BrandText || got[0].Text != "Studio Nord" {
+		t.Fatalf("first element = %+v", got[0])
+	}
+	if got[1].Style != TitleText || got[2].Style != TaglineText || got[2].Text != "Fotografie mit Weitblick" {
+		t.Fatalf("branding order = %+v", got[:3])
+	}
+
+	out := render(t, doc)
+	validPDF(t, out)
+	text := contentText(out)
+	if !strings.Contains(text, "Studio Nord") || !strings.Contains(text, "Fotografie mit Weitblick") {
+		t.Fatalf("branding text is missing from the PDF")
+	}
+
+	// The neutral document has no brand element at all.
+	for _, el := range Elements(Doc{Title: "Titel"}) {
+		if el.Style == BrandText || el.Style == TaglineText {
+			t.Fatalf("unbranded document gained %+v", el)
+		}
+	}
+}
+
+func TestAccentRGB(t *testing.T) {
+	if r, g, b, ok := accentRGB("#AABBCC"); !ok || r != 0xAA || g != 0xBB || b != 0xCC {
+		t.Fatalf("accent = %d,%d,%d,%v", r, g, b, ok)
+	}
+	for _, bad := range []string{"", "AABBCC", "#AABB", "#AABBCCDD", "#GGGGGG", "red"} {
+		if _, _, _, ok := accentRGB(bad); ok {
+			t.Errorf("accentRGB(%q) accepted an invalid colour", bad)
+		}
+	}
+}
+
+func TestMosaicTemplateDrawsFourAcross(t *testing.T) {
+	dir := t.TempDir()
+	var blocks []Block
+	for i := 0; i < 4; i++ {
+		blocks = append(blocks, Block{Image: &Image{Path: writeJPEG(t, dir, i, 800, 600)}})
+	}
+	doc := Doc{Title: "Mosaik", Template: "mosaic", Sections: []Section{{Title: "Bilder", Blocks: blocks}}}
+	boxes := imageBoxes(render(t, doc))
+	if len(boxes) != 4 {
+		t.Fatalf("placed images = %d, want 4", len(boxes))
+	}
+	for i := 1; i < len(boxes); i++ {
+		if boxes[i][2] <= boxes[i-1][2] {
+			t.Fatalf("mosaic images are not side by side: %v %v", boxes[i-1], boxes[i])
+		}
+		if boxes[i][3] != boxes[0][3] {
+			t.Fatalf("mosaic images start at different heights: %v %v", boxes[0], boxes[i])
+		}
 	}
 }

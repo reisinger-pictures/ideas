@@ -52,6 +52,8 @@ impl ApiError {
                 "not_audio" => "Die Aufnahme wurde nicht als Audio erkannt.".to_owned(),
                 "not_yellow" => "Nur ein gelb markiertes Bild braucht eine Freigabe.".to_owned(),
                 "unknown_user" => "Zu dieser E-Mail-Adresse gibt es kein Konto.".to_owned(),
+                "invalid_accent" => "Die Akzentfarbe muss ein Hexwert wie #AABBCC sein.".to_owned(),
+                "no_organisation" => "Diesem Konto ist keine Organisation zugeordnet.".to_owned(),
                 "invalid_input" => "Die Eingabe ist ungültig. Bitte prüfe die Angaben.".to_owned(),
                 "not_found" => {
                     "Der Eintrag wurde nicht gefunden oder ist nicht mehr verfügbar.".to_owned()
@@ -220,11 +222,11 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, DirectingPlan,
-        FromJson, Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail,
+        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, Branding,
+        DirectingPlan, FromJson, Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail,
         InvitationFeedback, Invited, Job, LayoutSettings, LinkStatus, Me, MoodboardPlan,
-        PendingShare, PlanRequest, PrepItem, Published, Shooting, TRANSCRIPT_KIND, entry, object,
-        to_json,
+        OrganisationBranding, PendingShare, PlanRequest, PrepItem, Published, Shooting,
+        TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::Tx;
     use rune::rune_json::Value;
@@ -717,6 +719,43 @@ mod web {
         };
         wasm_bindgen_futures::spawn_local(async move {
             let _ = send("PUT", "/api/layout", Some(&csrf), Some(body), None).await;
+        });
+    }
+
+    /// Loads the organisation branding (empty defaults without one).
+    pub fn load_branding(state: &mut State, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<OrganisationBranding, ApiError> =
+                match send("GET", "/api/branding", None, None, None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_branding(seq, result));
+        });
+    }
+
+    /// Saves the organisation branding. The answer updates the stored values
+    /// and the confirmation; a failure keeps the edited fields.
+    pub fn save_branding(state: &mut State, seq: u64, branding: Branding) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Ok(body) = to_json(&branding.request_value()) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<OrganisationBranding, ApiError> =
+                match send("PUT", "/api/branding", Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse(&raw),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_branding_saved(seq, result));
         });
     }
 
@@ -1910,23 +1949,27 @@ pub use web::{
     create_grant, create_idea_shooting, create_invitation, create_moodboard, delete_asset,
     delete_board, delete_dictation_asset, delete_idea, delete_prep, deliver_handoff,
     dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
-    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
-    load_publications, poll_link_status_now, prepare_handoff, publish_board, request_ai,
-    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
-    save_layout, save_prep, save_tags, set_finished_asset, set_idea_favorite, start_dictation,
-    start_link_import, unlink_shooting, upload_dropped_board_images, upload_link_screenshot,
+    load_boards, load_branding, load_feedback, load_idea, load_ideas, load_layout, load_me,
+    load_more_ideas, load_publications, poll_link_status_now, prepare_handoff, publish_board,
+    request_ai, revoke_grant, revoke_publication, save_board, save_branding, save_capture,
+    save_comment, save_idea, save_layout, save_prep, save_tags, set_finished_asset,
+    set_idea_favorite, start_dictation, start_link_import, unlink_shooting,
+    upload_dropped_board_images, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{CaptureSubmission, State};
     use crate::models::{
-        AssetComment, BoardContent, LayoutSettings, MoodboardPlan, PendingShare, PlanRequest,
+        AssetComment, BoardContent, Branding, LayoutSettings, MoodboardPlan, PendingShare,
+        PlanRequest,
     };
 
     pub fn load_me(_: &mut State, _: u64) {}
     pub fn load_layout(_: &mut State, _: &str, _: u64) {}
     pub fn save_layout(_: &mut State, _: &str, _: LayoutSettings) {}
+    pub fn load_branding(_: &mut State, _: u64) {}
+    pub fn save_branding(_: &mut State, _: u64, _: Branding) {}
     pub fn load_ideas(_: &mut State, _: u64) {}
     pub fn load_more_ideas(_: &mut State, _: u64, _: usize) {}
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
@@ -1978,11 +2021,11 @@ pub use native::{
     create_grant, create_idea_shooting, create_invitation, create_moodboard, delete_asset,
     delete_board, delete_dictation_asset, delete_idea, delete_prep, deliver_handoff,
     dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
-    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
-    load_publications, poll_link_status_now, prepare_handoff, publish_board, request_ai,
-    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
-    save_layout, save_prep, save_tags, set_finished_asset, set_idea_favorite, start_dictation,
-    start_link_import, unlink_shooting, upload_link_screenshot,
+    load_boards, load_branding, load_feedback, load_idea, load_ideas, load_layout, load_me,
+    load_more_ideas, load_publications, poll_link_status_now, prepare_handoff, publish_board,
+    request_ai, revoke_grant, revoke_publication, save_board, save_branding, save_capture,
+    save_comment, save_idea, save_layout, save_prep, save_tags, set_finished_asset,
+    set_idea_favorite, start_dictation, start_link_import, unlink_shooting, upload_link_screenshot,
 };
 
 #[cfg(test)]

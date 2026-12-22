@@ -38,8 +38,11 @@ type Snapshot struct {
 	Title   string `json:"title"`
 	// Template is the board layout the owner chose; the guest page and the PDF
 	// follow it.
-	Template  string `json:"template"`
-	CreatedAt string `json:"created_at"`
+	Template string `json:"template"`
+	// Branding is the organisation mark frozen at publish time. Older
+	// snapshots have none and keep the neutral page.
+	Branding  *store.Branding `json:"branding,omitempty"`
+	CreatedAt string          `json:"created_at"`
 	// Intro and Outro are the owner's optional personal words on the guest
 	// page, captured when the board is shared.
 	Intro    string    `json:"intro,omitempty"`
@@ -105,6 +108,10 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID, intro, outro stri
 	if err != nil {
 		return Built{}, err
 	}
+	branding, err := s.Store.BrandingForUser(ctx, ownerID)
+	if err != nil {
+		return Built{}, err
+	}
 	built := Built{
 		Snapshot: Snapshot{
 			Version:   1,
@@ -116,6 +123,9 @@ func (s *Service) Build(ctx context.Context, ownerID, boardID, intro, outro stri
 		},
 		Derivatives: map[string]string{},
 		Paths:       map[string]string{},
+	}
+	if !branding.IsZero() {
+		built.Snapshot.Branding = &branding
 	}
 	for _, sec := range board.Sections {
 		out := Section{Title: sec.Title, Kind: sec.Kind}
@@ -348,8 +358,22 @@ func (s *Service) MediaPath(publicationID, derivative string) (string, error) {
 	return filepath.Join(s.DataDir, "media", "pub", publicationID, name), nil
 }
 
+// PDFOptions selects a print variant. The zero value is the historical A4
+// portrait document, so existing links keep their exact output.
+type PDFOptions struct {
+	// Format is "a4" (default), "a5" or "letter".
+	Format string
+	// Landscape rotates the page.
+	Landscape bool
+}
+
 // PDF renders the snapshot through the shared PDF layout.
 func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) ([]byte, error) {
+	return s.PDFVariant(ctx, p, snap, PDFOptions{})
+}
+
+// PDFVariant renders a snapshot in a chosen print format.
+func (s *Service) PDFVariant(ctx context.Context, p store.Publication, snap Snapshot, opts PDFOptions) ([]byte, error) {
 	rows, err := s.Store.PublicationAssets(ctx, p.ID)
 	if err != nil {
 		return nil, err
@@ -358,7 +382,7 @@ func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) (
 	for _, row := range rows {
 		derivative[row.AssetID] = row.DerivativeName
 	}
-	return renderPDF(snap, func(assetID string) (string, bool) {
+	return renderPDF(snap, opts, func(assetID string) (string, bool) {
 		name, ok := derivative[assetID]
 		if !ok {
 			return "", false
@@ -374,20 +398,34 @@ func (s *Service) PDF(ctx context.Context, p store.Publication, snap Snapshot) (
 // PreviewPDF renders a built stand straight from the owner's cleaned preview
 // files. Nothing is persisted and no publication directory is involved.
 func (s *Service) PreviewPDF(b Built) ([]byte, error) {
-	return renderPDF(b.Snapshot, func(assetID string) (string, bool) {
+	return s.PreviewPDFVariant(b, PDFOptions{})
+}
+
+// PreviewPDFVariant is PreviewPDF for a chosen print format.
+func (s *Service) PreviewPDFVariant(b Built, opts PDFOptions) ([]byte, error) {
+	return renderPDF(b.Snapshot, opts, func(assetID string) (string, bool) {
 		path, ok := b.Paths[assetID]
 		return path, ok
 	})
 }
 
-func renderPDF(snap Snapshot, imagePath func(assetID string) (string, bool)) ([]byte, error) {
+func renderPDF(snap Snapshot, opts PDFOptions, imagePath func(assetID string) (string, bool)) ([]byte, error) {
 	doc := pdf.Doc{
-		Title:    snap.Title,
-		Subtitle: "Moodboard",
-		Template: snap.Template,
-		Stand:    snapshotDate(snap.CreatedAt),
-		Intro:    snap.Intro,
-		Outro:    snap.Outro,
+		Title:     snap.Title,
+		Subtitle:  "Moodboard",
+		Template:  snap.Template,
+		Format:    opts.Format,
+		Landscape: opts.Landscape,
+		Stand:     snapshotDate(snap.CreatedAt),
+		Intro:     snap.Intro,
+		Outro:     snap.Outro,
+	}
+	if snap.Branding != nil {
+		doc.Branding = pdf.Branding{
+			Name:    snap.Branding.Name,
+			Tagline: snap.Branding.Tagline,
+			Accent:  snap.Branding.Accent,
+		}
 	}
 	for _, sec := range snap.Sections {
 		out := pdf.Section{Title: sec.Title}
@@ -425,11 +463,16 @@ func snapshotDate(value string) string {
 
 // PDFForToken resolves a public token and renders its PDF.
 func (s *Service) PDFForToken(ctx context.Context, token string) ([]byte, error) {
+	return s.PDFForTokenVariant(ctx, token, PDFOptions{})
+}
+
+// PDFForTokenVariant resolves a public token and renders a print variant.
+func (s *Service) PDFForTokenVariant(ctx context.Context, token string, opts PDFOptions) ([]byte, error) {
 	p, snap, err := s.Resolve(ctx, token)
 	if err != nil {
 		return nil, err
 	}
-	return s.PDF(ctx, p, snap)
+	return s.PDFVariant(ctx, p, snap, opts)
 }
 
 func copyFile(dst, src string) error {
