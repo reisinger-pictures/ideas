@@ -15,6 +15,8 @@ export const generatedDir = path.join(fixtureDir, 'generated');
 export const fixtures = {
   /** 800x600 deterministic gradient. */
   normal: path.join(generatedDir, 'normal.png'),
+  /** A second unmarked gradient, distinct from `normal`. */
+  normal2: path.join(generatedDir, 'normal2.png'),
   /** Red-ish image whose "-Rot" file name marks it red. */
   red: path.join(generatedDir, 'synthetic-Rot.png'),
   /** Yellow-ish image for the anonymized-preview path. */

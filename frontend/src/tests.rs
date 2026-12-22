@@ -18,7 +18,8 @@ use crate::models::{
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
-    AiPhase, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState, State,
+    AiPhase, BlockDraft, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState,
+    State,
 };
 use crate::views::{date_only, section_count_label, short_account, view};
 
@@ -180,6 +181,31 @@ fn element(rt: &Runtime<State>, key: &str) -> ElementInfo {
         .into_iter()
         .find(|element| element.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+/// The text the element keyed `key` or any of its descendants shows.
+fn element_text_tree(rt: &Runtime<State>, key: &str) -> String {
+    let elements = rt.elements();
+    let Some(index) = elements
+        .iter()
+        .position(|element| element.key.as_deref() == Some(key))
+    else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    for element in &elements {
+        let mut parent = element.parent;
+        while let Some(p) = parent {
+            if p == index {
+                if let Some(text) = &element.text {
+                    texts.push(text.clone());
+                }
+                break;
+            }
+            parent = elements[p].parent;
+        }
+    }
+    texts.join(" ")
 }
 
 #[test]
@@ -2180,6 +2206,22 @@ fn board_drafts_start_clean_and_track_every_edit() {
 }
 
 #[test]
+fn the_picker_target_follows_its_section_through_moves() {
+    let mut state = board_state();
+    state.set_board_target(0);
+    state.move_section(0, 1);
+    assert_eq!(state.board_target, 1, "the target moves with its section");
+    // Moving the other section swaps them back.
+    state.move_section(0, 1);
+    assert_eq!(state.board_target, 0);
+
+    // Removing a section before the target shifts it down.
+    state.set_board_target(1);
+    state.remove_section(0);
+    assert_eq!(state.board_target, 0);
+}
+
+#[test]
 fn board_sections_and_blocks_can_be_reordered_and_edited() {
     let mut state = board_state();
 
@@ -2272,6 +2314,63 @@ fn the_picker_can_choose_another_image_of_an_idea() {
 }
 
 #[test]
+fn a_gallery_keeps_the_picker_until_it_is_full() {
+    let mut state = board_state();
+    state.set_board_target(0);
+    state.add_gallery_block(0);
+    let gallery = state.board_sections[0].blocks.len() - 1;
+    state.focus_board_block(0, gallery);
+    for id in ["asset_1", "asset_2", "asset_3", "asset_4"] {
+        state.add_idea_image_block("idea_1", id);
+        assert_eq!(
+            state.board_target_block,
+            Some(gallery),
+            "the gallery stays the target, so the picker can show its count"
+        );
+    }
+    assert_eq!(state.board_sections[0].blocks[gallery].asset_ids.len(), 4);
+
+    // A fifth picture is dropped; the target stays so the full message shows.
+    state.add_idea_image_block("idea_1", "asset_5");
+    assert_eq!(state.board_sections[0].blocks[gallery].asset_ids.len(), 4);
+    assert_eq!(state.board_target_block, Some(gallery));
+}
+
+#[test]
+fn a_full_gallery_is_announced_in_the_picker() {
+    let mut state = board_state();
+    state.board_sections[0].blocks.push(BlockDraft {
+        kind: "gallery".to_owned(),
+        asset_ids: vec!["asset_1".to_owned(); 4],
+        ..BlockDraft::default()
+    });
+    state.inbox = Load::Ready(vec![Idea {
+        image_asset_ids: vec!["asset_1".to_owned(), "asset_2".to_owned()],
+        ..covered_idea("idea_1", "Strand", "asset_1")
+    }]);
+    let gallery = state.board_sections[0].blocks.len() - 1;
+    state.focus_board_block(0, gallery);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let count = element_text_tree(&rt, "gallery-count");
+    assert!(count.contains("4 von 4"), "the count is shown: {count:?}");
+    assert!(
+        count.contains("voll"),
+        "the full message is shown: {count:?}"
+    );
+
+    // Full means the add controls refuse: the fifth picture never lands.
+    let blocks = rt.state.board_sections[0].blocks.len();
+    press(&mut rt, "idea-image-idea_1");
+    assert_eq!(rt.state.board_sections[0].blocks.len(), blocks);
+    assert_eq!(
+        rt.state.board_sections[0].blocks[gallery].asset_ids.len(),
+        4
+    );
+}
+
+#[test]
 fn the_material_picker_targets_the_opened_block() {
     let mut rt = runtime(board_state());
     rt.frame(0.0);
@@ -2292,6 +2391,256 @@ fn the_picker_offers_to_clear_an_active_filter() {
     assert!(rt.find("picker-reset-filter").is_some());
     press(&mut rt, "picker-reset-filter");
     assert!(!rt.state.filter.is_active());
+}
+
+#[test]
+fn board_blocks_reorder_insert_text_and_switch_display() {
+    let mut state = board_state();
+    // The section starts as [text "Hallo", image "Bild"].
+    state.move_block_to(0, 0, 1);
+    assert_eq!(state.board_sections[0].blocks[0].kind, "image");
+    assert_eq!(state.board_sections[0].blocks[1].kind, "text");
+
+    // A text inserted at index 1 sits between the image and the old text.
+    state.insert_text_block_at(0, 1);
+    let blocks = &state.board_sections[0].blocks;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].kind, "text");
+
+    // The display switch sets single image, gallery and text.
+    state.set_block_display(0, 0, "single");
+    assert_eq!(state.board_sections[0].blocks[0].display, "single");
+    state.set_block_display(0, 0, "gallery");
+    assert_eq!(state.board_sections[0].blocks[0].display, "gallery");
+    state.set_block_display(0, 0, "text");
+    assert_eq!(state.board_sections[0].blocks[0].display, "text");
+    state.set_block_display(0, 0, "");
+    assert_eq!(state.board_sections[0].blocks[0].display, "");
+
+    // The order and the display reach the PUT body as they stand.
+    let content = state.board_content();
+    let kinds: Vec<&str> = content.sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["image", "text", "text"]);
+}
+
+#[test]
+fn the_open_link_import_follows_its_block() {
+    let mut state = board_state();
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(0);
+    let link = state.board_sections[0].blocks.len() - 1;
+    state.board_sections[0].blocks[link].text =
+        TextEdit::new("https://example.test/seite".to_owned());
+    state.start_board_link_import(0, link);
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+    assert_eq!(state.board_link_block, Some((0, link)));
+
+    // Moving the link block up carries the open import with it.
+    state.move_block(0, link, -1);
+    assert_eq!(state.board_link_block, Some((0, link - 1)));
+
+    // A text inserted before it shifts it down, without closing the import.
+    state.insert_text_block_at(0, 0);
+    assert_eq!(state.board_link_block, Some((0, link)));
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+
+    // A block moved from above to below it shifts it up again.
+    state.move_block_to(0, 0, state.board_sections[0].blocks.len() - 1);
+    assert_eq!(state.board_link_block, Some((0, link - 1)));
+
+    // Removing the link block closes its import.
+    let at = state.board_link_block.expect("open import").1;
+    state.remove_block(0, at);
+    assert_eq!(state.board_link_block, None);
+    assert_eq!(state.link_phase, LinkPhase::Idle);
+}
+
+#[test]
+fn a_dropped_picture_becomes_an_image_block() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    let mut picture = asset("asset_9");
+    picture.original_name = "wiese.jpg".to_owned();
+    assert!(state.apply_dropped_board_image(4, 0, picture));
+    let block = state.board_sections[0].blocks.last().expect("new block");
+    assert_eq!(block.kind, "image");
+    assert_eq!(block.asset_id, "asset_9");
+    assert_eq!(block.text.text, "wiese.jpg");
+    assert!(!state.board_saved);
+
+    // An answer for a board the user left meanwhile changes nothing.
+    let before = state.board_sections[0].blocks.len();
+    assert!(!state.apply_dropped_board_image(3, 0, asset("asset_10")));
+    assert_eq!(state.board_sections[0].blocks.len(), before);
+}
+
+#[test]
+fn a_drop_during_save_is_refused_with_a_status() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    state.board_busy = true;
+    let before = state.board_sections[0].blocks.len();
+    assert!(!state.apply_dropped_board_image(4, 0, asset("asset_9")));
+    assert_eq!(state.board_sections[0].blocks.len(), before);
+    assert!(
+        state
+            .board_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Wird gespeichert"),
+        "the refusal says why: {:?}",
+        state.board_error
+    );
+
+    // After the save answer the same drop lands.
+    state.board_busy = false;
+    assert!(state.apply_dropped_board_image(4, 0, asset("asset_9")));
+    assert_eq!(state.board_sections[0].blocks.len(), before + 1);
+}
+
+#[test]
+fn a_dropped_non_image_is_refused_with_a_status() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    let mut file = asset("asset_pdf");
+    file.kind = "document".to_owned();
+    assert!(state.apply_dropped_board_image(4, 0, file));
+    assert!(
+        state
+            .board_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Nur Bilddateien"),
+        "a non-image drop explains itself: {:?}",
+        state.board_error
+    );
+}
+
+#[test]
+fn board_block_keyboard_and_drag_move_the_same_order() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut state = board_state();
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    let before = state.board_sections[0].blocks[0].text.text.clone();
+    assert!(state.handle_block_key(
+        0,
+        0,
+        &KeyEvent {
+            key: Key::Down,
+            mods: alt
+        }
+    ));
+    assert_eq!(state.board_sections[0].blocks[1].text.text, before);
+    assert!(state.handle_block_key(
+        0,
+        1,
+        &KeyEvent {
+            key: Key::Up,
+            mods: alt
+        }
+    ));
+    assert_eq!(state.board_sections[0].blocks[0].text.text, before);
+
+    // Drag: grab the first block, move two rows down, drop.
+    state.begin_block_drag(0, 0);
+    state.move_block_drag(80.0, 40.0);
+    assert_eq!(state.board_drag_target, Some(1));
+    state.end_block_drag(false);
+    assert_eq!(state.board_sections[0].blocks[1].text.text, before);
+    assert_eq!(state.board_drag, None);
+    assert_eq!(state.board_drag_target, None);
+
+    // A cancelled gesture puts nothing back and keeps the order.
+    let order: Vec<String> = state.board_sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.text.clone())
+        .collect();
+    state.begin_block_drag(0, 0);
+    state.move_block_drag(80.0, 40.0);
+    state.end_block_drag(true);
+    let after: Vec<String> = state.board_sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.text.clone())
+        .collect();
+    assert_eq!(after, order);
+}
+
+#[test]
+fn link_candidates_become_board_blocks() {
+    let mut state = board_state();
+    // A board without its own idea borrows the idea of its first block.
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(1);
+    let link = state.board_sections[1].blocks.len() - 1;
+    state.board_sections[1].blocks[link].text =
+        TextEdit::new("https://example.test/seite".to_owned());
+    state.start_board_link_import(1, link);
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+
+    let seq = state.link_seq;
+    assert!(state.apply_link_status(
+        seq,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/1.jpg"),
+                candidate("lcan_2", "https://example.test/2.jpg"),
+            ],
+        }),
+    ));
+    assert_eq!(state.link_selected.len(), 1);
+    state.select_all_link_candidates(true);
+    state.link_as_gallery = true;
+    state.import_link_candidates();
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Ok(vec![asset("asset_2"), asset("asset_3")])));
+
+    // One gallery block follows the link block, in candidate order.
+    let blocks = &state.board_sections[1].blocks;
+    assert_eq!(blocks[link + 1].kind, "gallery");
+    assert_eq!(
+        blocks[link + 1].asset_ids,
+        vec!["asset_2".to_owned(), "asset_3".to_owned()]
+    );
+    assert_eq!(blocks[link + 1].display, "gallery");
+    assert!(state.link_candidates.is_empty());
+}
+
+#[test]
+fn a_link_without_images_creates_no_block() {
+    let mut state = board_state();
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(1);
+    let link = state.board_sections[1].blocks.len() - 1;
+    state.start_board_link_import(1, link);
+    let before = state.board_sections[1].blocks.len();
+    let seq = state.link_seq;
+    assert!(state.apply_link_status(
+        seq,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: Vec::new(),
+        }),
+    ));
+    assert_eq!(state.board_sections[1].blocks.len(), before);
+    assert!(
+        state
+            .link_notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Keine Bilder")
+    );
 }
 
 #[test]

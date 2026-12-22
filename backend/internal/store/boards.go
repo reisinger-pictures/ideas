@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -27,13 +29,42 @@ type Section struct {
 }
 
 type Block struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	AssetID  string `json:"asset_id,omitempty"`
-	IdeaID   string `json:"idea_id,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Position int    `json:"position"`
-	Pinned   bool   `json:"pinned"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	AssetID string `json:"asset_id,omitempty"`
+	// AssetIDs holds the pictures of a gallery block, in display order.
+	AssetIDs []string `json:"asset_ids,omitempty"`
+	IdeaID   string   `json:"idea_id,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	Position int      `json:"position"`
+	Pinned   bool     `json:"pinned"`
+	// Display is how the block is shown: "" (auto), "single", "gallery" or "text".
+	Display string `json:"display,omitempty"`
+}
+
+// encodeAssetIDs stores a gallery's asset ids as one JSON column value.
+func encodeAssetIDs(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// decodeAssetIDs reads the gallery column; an unreadable value means no
+// pictures, never a stored row that fails the whole board load.
+func decodeAssetIDs(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	return ids
 }
 
 type Publication struct {
@@ -49,6 +80,11 @@ type Publication struct {
 
 // ErrRedAsset rejects a publication whose stand contains a red marked asset.
 var ErrRedAsset = errors.New("red asset cannot be published")
+
+// ErrBlockAsset rejects a board write whose block references an asset that is
+// missing or not the owner's. The API answers it with a 400, never with the
+// asset's existence.
+var ErrBlockAsset = errors.New("block asset is not the owner's")
 
 func (s *Store) CreateBoard(ctx context.Context, ownerID, ideaID, title, template string) (Board, error) {
 	id := NewID("board_")
@@ -108,7 +144,7 @@ func (s *Store) Board(ctx context.Context, ownerID, id string) (Board, error) {
 
 func (s *Store) blocks(ctx context.Context, sectionID string) ([]Block, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, kind, COALESCE(asset_id, ''), COALESCE(idea_id, ''), text, position, pinned
+		SELECT id, kind, COALESCE(asset_id, ''), COALESCE(idea_id, ''), text, position, pinned, display, asset_ids
 		FROM blocks WHERE section_id = ? ORDER BY position`, sectionID)
 	if err != nil {
 		return nil, err
@@ -117,9 +153,11 @@ func (s *Store) blocks(ctx context.Context, sectionID string) ([]Block, error) {
 	out := []Block{}
 	for rows.Next() {
 		var b Block
-		if err := rows.Scan(&b.ID, &b.Kind, &b.AssetID, &b.IdeaID, &b.Text, &b.Position, &b.Pinned); err != nil {
+		var assetIDs string
+		if err := rows.Scan(&b.ID, &b.Kind, &b.AssetID, &b.IdeaID, &b.Text, &b.Position, &b.Pinned, &b.Display, &assetIDs); err != nil {
 			return nil, err
 		}
+		b.AssetIDs = decodeAssetIDs(assetIDs)
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -186,12 +224,32 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 			return err
 		}
 		for bi, b := range sec.Blocks {
+			// Defense in depth behind the API: the display has no database
+			// constraint, and a gallery over the limit would break the guest
+			// layout. Direct SQL callers still bypass this.
+			switch b.Display {
+			case "", "single", "gallery", "text":
+			default:
+				return fmt.Errorf("block display %q is not supported", b.Display)
+			}
+			if len(b.AssetIDs) > 4 {
+				return fmt.Errorf("a gallery holds at most 4 images, got %d", len(b.AssetIDs))
+			}
+			// Every referenced asset must be the owner's: a foreign or
+			// unknown id is a bad block write (400), never a hint that the
+			// asset exists under someone else.
+			assetIDs := append([]string{}, b.AssetIDs...)
+			if b.AssetID != "" {
+				assetIDs = append(assetIDs, b.AssetID)
+			}
+			for _, assetID := range assetIDs {
+				var owner string
+				if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM assets WHERE id = ?`, assetID).Scan(&owner); err != nil || owner != ownerID {
+					return ErrBlockAsset
+				}
+			}
 			var assetID any
 			if b.AssetID != "" {
-				var owner string
-				if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM assets WHERE id = ?`, b.AssetID).Scan(&owner); err != nil || owner != ownerID {
-					return ErrNotFound
-				}
 				assetID = b.AssetID
 			}
 			var ideaID any
@@ -203,9 +261,9 @@ func (s *Store) ReplaceBoardContent(ctx context.Context, ownerID, boardID string
 				ideaID = b.IdeaID
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO blocks (id, section_id, position, kind, asset_id, idea_id, text, pinned)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				NewID("blk_"), sectionID, bi, b.Kind, assetID, ideaID, b.Text, b.Pinned); err != nil {
+				INSERT INTO blocks (id, section_id, position, kind, asset_id, idea_id, text, pinned, display, asset_ids)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				NewID("blk_"), sectionID, bi, b.Kind, assetID, ideaID, b.Text, b.Pinned, b.Display, encodeAssetIDs(b.AssetIDs)); err != nil {
 				return err
 			}
 		}

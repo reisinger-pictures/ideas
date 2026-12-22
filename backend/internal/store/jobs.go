@@ -390,11 +390,12 @@ func (s *Store) fencedJob(ctx context.Context, query string, args ...any) error 
 }
 
 // FailJob retries with exponential backoff until max_attempts, then marks the
-// job failed with the last error kept for the user. The message is redacted
+// job failed with the last error kept for the user. A permanent error skips
+// the remaining attempts. The message is redacted
 // here as well as in the worker: last_error is owner-visible, so no caller may
 // store a URL with credentials. The update is fenced: a stale attempt cannot
 // overwrite the state of a newer one.
-func (s *Store) FailJob(ctx context.Context, id string, attempts int, message string) error {
+func (s *Store) FailJob(ctx context.Context, id string, attempts int, message string, permanent bool) error {
 	var max int
 	err := s.DB.QueryRowContext(ctx, `SELECT max_attempts FROM jobs WHERE id = ?`, id).Scan(&max)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -409,7 +410,7 @@ func (s *Store) FailJob(ctx context.Context, id string, attempts int, message st
 	if len(message) > 2000 {
 		message = message[:2000]
 	}
-	if attempts >= max {
+	if permanent || attempts >= max {
 		return s.fencedJob(ctx, `
 			UPDATE jobs SET status = 'failed', lease_until = NULL, last_error = ?, updated_at = ?
 			WHERE id = ? AND attempts = ? AND status = 'running'`,

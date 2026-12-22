@@ -482,7 +482,12 @@ func Handler(f *Fetcher, st *store.Store, im *media.Importer) jobs.Handler {
 		}
 		res, err := f.Fetch(ctx, p.URL)
 		if err != nil {
-			// Only the last attempt leaves a visible error; earlier ones retry.
+			// A refused target cannot improve on retry: it shows at once and
+			// ends the job. Other errors only show on the last attempt.
+			if errors.Is(err, ErrBlocked) {
+				_ = st.SetSourceStatus(ctx, sourceID, "error", FetchMessage(err))
+				return fmt.Errorf("%w: %w", jobs.ErrPermanent, err)
+			}
 			if j.Attempts >= j.MaxAttempts {
 				_ = st.SetSourceStatus(ctx, sourceID, "error", FetchMessage(err))
 			}

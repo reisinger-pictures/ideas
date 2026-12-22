@@ -10,6 +10,11 @@ import (
 // handler because the provider behind it failed repeatedly.
 var ErrCircuitOpen = errors.New("provider circuit open")
 
+// ErrPermanent marks a handler error that a retry cannot fix (a refused
+// target, an invalid payload): the attempt fails the job at once instead of
+// using its remaining attempts.
+var ErrPermanent = errors.New("permanent failure")
+
 // BreakerConfig controls the per-kind circuit breaker.
 type BreakerConfig struct {
 	// Failures is the number of consecutive failures that opens a circuit.

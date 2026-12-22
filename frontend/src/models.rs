@@ -1006,8 +1006,12 @@ impl Section {
 pub struct Block {
     pub kind: String,
     pub asset_id: String,
+    /// The pictures of a gallery block, in display order.
+    pub asset_ids: Vec<String>,
     pub idea_id: String,
     pub text: String,
+    /// How the block is shown: empty (auto), `single`, `gallery` or `text`.
+    pub display: String,
     pub pinned: bool,
 }
 
@@ -1016,8 +1020,10 @@ impl FromJson for Block {
         Ok(Self {
             kind: string_field(value, "kind"),
             asset_id: string_field(value, "asset_id"),
+            asset_ids: string_array(value, "asset_ids"),
             idea_id: string_field(value, "idea_id"),
             text: string_field(value, "text"),
+            display: string_field(value, "display"),
             pinned: bool_field(value, "pinned"),
         })
     }
@@ -1029,12 +1035,40 @@ impl Block {
         object([
             entry("kind", Value::String(self.kind.clone())),
             entry("asset_id", Value::String(self.asset_id.clone())),
+            entry(
+                "asset_ids",
+                Value::Array(
+                    self.asset_ids
+                        .iter()
+                        .map(|id| Value::String(id.clone()))
+                        .collect(),
+                ),
+            ),
             entry("idea_id", Value::String(self.idea_id.clone())),
             entry("text", Value::String(self.text.clone())),
+            entry("display", Value::String(self.display.clone())),
             entry("pinned", Value::Bool(self.pinned)),
         ])
     }
+
+    /// The German name of the block kind.
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "text" => "Textblock",
+            "link" => "Linkblock",
+            "gallery" => "Galerieblock",
+            _ if self.display == "gallery" => "Galerieblock",
+            _ => "Bildblock",
+        }
+    }
 }
+
+/// The display choices of a picture block: value and German label.
+pub const BLOCK_DISPLAYS: [(&str, &str); 3] = [
+    ("single", "Groß"),
+    ("gallery", "Galerie"),
+    ("text", "Nur Text"),
+];
 
 /// A moodboard.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1175,7 +1209,7 @@ fn moodboard_block(idea: &Idea) -> Block {
             asset_id: idea.cover_asset_id.clone(),
             idea_id: idea.id.clone(),
             text: idea.title.clone(),
-            pinned: false,
+            ..Block::default()
         };
     }
     let mut text = idea.title.clone();
@@ -2451,6 +2485,7 @@ mod tests {
                         idea_id: "idea_1".to_owned(),
                         text: "Bild".to_owned(),
                         pinned: true,
+                        ..Block::default()
                     },
                 ],
             }],

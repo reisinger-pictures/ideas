@@ -442,6 +442,73 @@ export function pickFile(accept) {
   });
 }
 
+// A drop never queues more than a gallery can hold.
+const MAX_DROPPED_FILES = 4;
+
+// Files dropped on the app, waiting for Rust (`takeDroppedFiles`).
+const droppedFiles = [];
+let droppedNotice = '';
+let fileDropsInstalled = false;
+let wakeApp = null;
+
+/// Takes file drops for the app instead of letting the browser open them.
+/// A focused text field keeps Rune's own drop-as-paste behaviour. `wake`
+/// runs a frame so Rust drains the queue.
+export function installFileDrops(wake) {
+  wakeApp = typeof wake === 'function' ? wake : null;
+  if (fileDropsInstalled) return;
+  fileDropsInstalled = true;
+  const editing = () => {
+    const active = document.activeElement;
+    return !!active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT');
+  };
+  window.addEventListener(
+    'dragover',
+    (event) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      if (!editing()) event.dataTransfer.dropEffect = 'copy';
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    'drop',
+    (event) => {
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      // A focused field takes a text drop as a paste (Rune's canvas listener),
+      // but a dropped file always belongs to the app: a field cannot use it.
+      event.preventDefault();
+      for (const file of files) {
+        if (file.type && !file.type.startsWith('image/')) {
+          droppedNotice = 'Nur Bilddateien können eingefügt werden.';
+          continue;
+        }
+        if (droppedFiles.length >= MAX_DROPPED_FILES) {
+          droppedNotice =
+            'Höchstens 4 Dateien auf einmal – die übrigen wurden nicht übernommen.';
+          break;
+        }
+        droppedFiles.push(file);
+      }
+      if (wakeApp) wakeApp();
+    },
+    { capture: true },
+  );
+}
+
+/// Hands the files dropped since the last call to Rust and clears the queue.
+export function takeDroppedFiles() {
+  return droppedFiles.splice(0, droppedFiles.length);
+}
+
+/// The last refused drop's German message for Rust, cleared on read.
+export function takeDropNotice() {
+  const notice = droppedNotice;
+  droppedNotice = '';
+  return notice;
+}
+
 /// A UUID for the idempotent create request.
 export function randomUuid() {
   if (globalThis.crypto && typeof crypto.randomUUID === 'function') {
