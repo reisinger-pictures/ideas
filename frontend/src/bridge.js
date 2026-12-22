@@ -198,19 +198,35 @@ export function loadDraft(owner) {
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed.title !== 'string' || typeof parsed.url !== 'string') return null;
-      return { title: parsed.title, url: parsed.url, savedAt: Number(parsed.savedAt) || 0 };
+      return {
+        title: parsed.title,
+        url: parsed.url,
+        savedAt: Number(parsed.savedAt) || 0,
+        // Drafts from older shells carry neither field: they stay autosaves.
+        pending: parsed.pending === true,
+        clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
+      };
     } catch (error) {
       return null;
     }
   });
 }
 
-export function saveDraft(owner, title, url, savedAt) {
+export function saveDraft(owner, title, url, savedAt, pending, clientId) {
   try {
-    localStorage.setItem(draftKey(owner), JSON.stringify({ title, url, savedAt }));
+    localStorage.setItem(
+      draftKey(owner),
+      JSON.stringify({ title, url, savedAt, pending: pending === true, clientId: clientId || '' }),
+    );
   } catch (error) {
     // Storage may be full or blocked; the in-memory draft still works.
   }
+}
+
+/// Whether the browser currently reports a connection. The app trusts this at
+/// boot, before the first network change event arrives.
+export function isOnline() {
+  return navigator.onLine !== false;
 }
 
 export function clearDraft(owner) {

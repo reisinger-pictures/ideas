@@ -155,6 +155,14 @@ Der Negativfall wurde temporär nachgewiesen: eine Datei mit einem `TODO`-Marker
 `ratchet check` mit `FAIL todo-markers 1 > 0` und Exit 1 scheitern; nach Entfernen war der Lauf
 wieder grün (9/9 Gates). Pauschale Ausnahmen gibt es nicht.
 
+**E14 · MCP ist lesend und eigentümergebunden.**
+Der MCP-Zugang (`POST /mcp`) nutzt dieselbe Sitzung wie die App, bietet nur die zwei
+Lesewerkzeuge `ideas_list` und `ideas_get` und gibt ausschließlich eine feste Feldliste zurück:
+keine Medien, keine Personenvermerke, keine Kommentare, keine Freigaben, keine Quellen. Jede
+Abfrage filtert auf das angemeldete Konto; eine fremde Idee antwortet wie eine fehlende, ohne
+Inhalt. Schreibwerkzeuge gibt es nicht. *Status: im Baum (`backend/internal/mcp`), Details in
+[mcp.md](mcp.md).*
+
 ## Datenmodell
 
 Alle IDs sind zufällige, präfixierte Text-IDs; Zeitstempel sind RFC-3339-Strings in UTC. Private
@@ -172,6 +180,7 @@ Tabellen hängen über `owner_id` an `users`.
 | `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
 | `person_links` | privater Vermerk zu einer Person; gewährt nie Zugriff | `owner_id` |
 | `idea_grants` | explizites Leserecht für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `prep_items` | Shootingvorbereitung einer Idee: Requisiten, Einkauf (Menge, Preis), Outfits, Farben, Locations, Licht, Kamera | über `idea_id`; Preise nur in eigentümergebundenen Abfragen |
 | `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-/Textblöcken | `owner_id` |
 | `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
 | `publication_assets` | bereinigte Ableitungen im Freigabestand | über `publication_id` |
@@ -193,7 +202,8 @@ legt die Kandidaten eines Linkimports ab (Bytes in der Zeile, damit ein verworfe
 nichts auf der Platte hinterlässt) und ergänzt Status und Fehlerhinweis an `sources`.
 `0013_invitations.sql` ersetzt die nie beschriebene `selections`-Tabelle durch eine Fassung je
 eingeladenem Empfänger und legt `share_recipients` an: zwei Gäste desselben Stands überschreiben
-einander nie.
+einander nie. `0019_shooting_prep.sql` legt die Vorbereitungslisten einer Idee an; die Preis-Spalte
+wird nur von eigentümergebundenen Abfragen gelesen, geteilte Stände wählen sie nie aus.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -212,14 +222,18 @@ registrierten Pfade:
 | Linkimport | Link abrufen, Status, Bildkandidaten ansehen, auswählen, verwerfen | Eigentümer |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
+| Regie | Regieplan aus mehreren Ideen mit Reihenfolge, Beschreibungen, Fragen und Checkliste (`POST /api/directing-plans`) | angemeldetes Konto, eigentümer- oder freigabebegrenzt |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
 | Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
+| Shootingvorbereitung | Listen lesen und ändern (`/api/ideas/{id}/prep`), Einkaufsliste als PDF (`/api/ideas/{id}/prep/shopping.pdf`) | Eigentümer ändert und druckt; Leser liest ohne Kosten |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | Persönliche Einladung | Einladungen anlegen (`/api/publications/{id}/invitations`), Rückmeldungen lesen (`/api/publications/{id}/feedback`) | Eigentümer; Gast über seinen Einladungs-Token |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
 | Persönliche Gastseite | Stand mit eigener Auswahl (`/i/{token}`), Bildvarianten, Favoriten/Notizen speichern | Einladungs-Token (optional Passwort) |
 | Share Target | POST multipart von Android (`/share`) | Web-Shell puffert lokal, konto-gebunden und dedupliziert; ohne aktiven Service Worker ein kurzlebiger Server-Stash (`/share/resume/`) mit Eigentümer-Kennung |
+| MCP | JSON-RPC über HTTP (`POST /mcp`): Ideen auflisten und lesen, nur erlaubte Textfelder | angemeldetes Konto, eigentümergebunden, ohne Schreibwerkzeuge |
+| Schnellerfassung | `/capture` (deutsches Formular) für Browser-Erweiterung und Desktop-Share-Helfer | angemeldetes Konto, CSRF im Formular |
 | Betrieb | `/healthz` | intern (Compose-Healthcheck) |
 
 ## Stand im Baum
@@ -237,12 +251,17 @@ Vorhanden:
 - `backend/internal/api` – HTTP-Router (`cmd/server`), eigentümergebundene Endpunkte für Ideen,
   Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/` und `/i/`, PDF und
   Share-Target-Fallback.
-- `backend/internal/publication`, `pdf`, `ai`, `transcribe`, `linkimport`, `jobs` – unveränderliche
-  Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, lokale Transkription, SSRF-sicherer
-  Linkimport und der Lease-basierte Job-Runner.
+- `backend/internal/publication`, `pdf`, `ai`, `directing`, `transcribe`, `linkimport`, `jobs` –
+  unveränderliche Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, Regiepläne aus
+  mehreren Ideen, lokale Transkription, SSRF-sicherer Linkimport und der Lease-basierte
+  Job-Runner.
+- `backend/internal/mcp` – lesender MCP-Vertrag (JSON-RPC über HTTP) mit zwei Werkzeugen und
+  expliziter Feldliste; erreichbar über `POST /mcp`.
+- `extension/`, `scripts/ideas-share.mjs` – Manifest-V3-Browser-Erweiterung ohne Host-Rechte und
+  Desktop-Share-Helfer; beide öffnen nur die konto-gebundene Erfassungsseite `/capture`.
 - `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen und
-  Linkimport-Auswahl, Moodboards, Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und
-  Anbindung an die API.
+  Linkimport-Auswahl, Moodboards, Regieplan aus der Auswahl, Freigeben/Widerrufen, PDF) mit
+  nativen Headless-Tests und Anbindung an die API.
 - `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger

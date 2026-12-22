@@ -137,6 +137,8 @@ type ideaDetail struct {
 	AIResults      []map[string]any             `json:"ai_results,omitempty"`
 	Grants         []map[string]string          `json:"grants,omitempty"`
 	PersonLinks    []store.PersonLink           `json:"person_links,omitempty"`
+	// Prep is the shooting preparation. A reader's items carry no price.
+	Prep []store.PrepItem `json:"prep,omitempty"`
 }
 
 // setCover names the first shareable image of the idea, so the detail page
@@ -190,6 +192,12 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 		}
 		detail.Assets = assets
 		setCover(&detail.Idea, sharedImageIDs(assets))
+		// A shared stand lists the preparation but never its costs: PrepItems
+		// does not even select the price column.
+		if detail.Prep, err = s.store.PrepItems(r.Context(), id); err != nil {
+			s.internal(w, r, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, detail)
 		return
 	}
@@ -201,6 +209,10 @@ func (s *Server) getIdea(w http.ResponseWriter, r *http.Request) {
 	}
 	detail.Assets = assets
 	setCover(&detail.Idea, imageIDs(assets))
+	if detail.Prep, err = s.store.OwnerPrepItems(r.Context(), user.ID, id); err != nil {
+		s.internal(w, r, err)
+		return
+	}
 	if detail.Sources, err = s.store.Sources(r.Context(), id); err != nil {
 		s.internal(w, r, err)
 		return

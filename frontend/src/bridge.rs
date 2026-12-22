@@ -137,7 +137,14 @@ pub fn load_draft(state: &mut State) {
 /// Writes one draft to the browser store.
 pub fn save_draft(account: &str, draft: &OfflineDraft) {
     #[cfg(target_arch = "wasm32")]
-    js::save_draft(account, &draft.title, &draft.url, draft.saved_at);
+    js::save_draft(
+        account,
+        &draft.title,
+        &draft.url,
+        draft.saved_at,
+        draft.pending,
+        &draft.client_id,
+    );
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (account, draft);
 }
@@ -148,6 +155,19 @@ pub fn clear_draft(account: &str) {
     js::clear_draft(account);
     #[cfg(not(target_arch = "wasm32"))]
     let _ = account;
+}
+
+/// The connection status the browser reports at boot, before the first
+/// network change event arrives. Native tests assume a connection.
+pub fn is_online() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::is_online()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        true
+    }
 }
 
 /// The current time in milliseconds; zero in native tests, which pass their
@@ -340,9 +360,18 @@ mod js {
         #[wasm_bindgen(js_name = loadDraft)]
         pub fn load_draft(owner: &str) -> js_sys::Promise;
         #[wasm_bindgen(js_name = saveDraft)]
-        pub fn save_draft(owner: &str, title: &str, url: &str, saved_at: f64);
+        pub fn save_draft(
+            owner: &str,
+            title: &str,
+            url: &str,
+            saved_at: f64,
+            pending: bool,
+            client_id: &str,
+        );
         #[wasm_bindgen(js_name = clearDraft)]
         pub fn clear_draft(owner: &str);
+        #[wasm_bindgen(js_name = isOnline)]
+        pub fn is_online() -> bool;
         #[wasm_bindgen(js_name = nowMs)]
         pub fn now_ms() -> f64;
         #[wasm_bindgen(js_name = pickFile)]
@@ -424,12 +453,20 @@ mod imp {
             .ok()
             .and_then(|value| value.as_f64())
             .unwrap_or(0.0);
-        Some(super::OfflineDraft::new(
-            owner,
-            &string_field(&value, "title"),
-            &string_field(&value, "url"),
-            saved_at,
-        ))
+        let pending = js_sys::Reflect::get(&value, &JsValue::from_str("pending"))
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let client_id = string_field(&value, "clientId");
+        Some(
+            super::OfflineDraft::new(
+                owner,
+                &string_field(&value, "title"),
+                &string_field(&value, "url"),
+                saved_at,
+            )
+            .submitted(if pending { &client_id } else { "" }),
+        )
     }
 
     /// One queued share including its `File` objects.

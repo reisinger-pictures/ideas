@@ -56,6 +56,11 @@ type ListFilter struct {
 	Archived bool
 	Limit    int
 	Offset   int
+	// TextOnly restricts Query to title, body and tags instead of the full
+	// search index, which also holds comments, transcripts and AI results.
+	// The MCP surface sets it so search cannot become an oracle for fields
+	// it must not expose.
+	TextOnly bool
 }
 
 // CreateIdea stores a capture idempotently: the same client id from the same
@@ -205,8 +210,16 @@ func (s *Store) ListIdeas(ctx context.Context, f ListFilter) ([]Idea, error) {
 		args = append(args, f.Tag)
 	}
 	if f.Query != "" {
-		where = append(where, `i.id IN (SELECT idea_id FROM idea_search WHERE idea_search MATCH ?)`)
-		args = append(args, ftsQuery(f.Query))
+		if f.TextOnly {
+			like := "%" + f.Query + "%"
+			where = append(where, `(i.title LIKE ? OR i.body LIKE ? OR EXISTS (
+				SELECT 1 FROM idea_tags it JOIN tags t ON t.id = it.tag_id
+				WHERE it.idea_id = i.id AND t.name LIKE ?))`)
+			args = append(args, like, like, like)
+		} else {
+			where = append(where, `i.id IN (SELECT idea_id FROM idea_search WHERE idea_search MATCH ?)`)
+			args = append(args, ftsQuery(f.Query))
+		}
 	}
 	q := `SELECT ` + ideaCols + ` FROM ideas i WHERE ` + strings.Join(where, " AND ") +
 		` ORDER BY i.updated_at DESC LIMIT ? OFFSET ?`

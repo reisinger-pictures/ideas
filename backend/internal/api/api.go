@@ -17,6 +17,7 @@ import (
 
 	"github.com/reisinger-pictures/ideas/backend/internal/auth"
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
+	"github.com/reisinger-pictures/ideas/backend/internal/mcp"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
@@ -28,6 +29,7 @@ type Server struct {
 	auth   *auth.Manager
 	media  *media.Importer
 	pub    *publication.Service
+	mcp    *mcp.Handler
 	logger *slog.Logger
 
 	// Password attempts on guest publications, keyed by publication and
@@ -35,16 +37,17 @@ type Server struct {
 	unlockMu       sync.Mutex
 	unlockAttempts map[string]unlockBucket
 
-	publicTmpl *template.Template
-	unlockTmpl *template.Template
-	inviteTmpl *template.Template
+	publicTmpl  *template.Template
+	unlockTmpl  *template.Template
+	inviteTmpl  *template.Template
+	captureTmpl *template.Template
 }
 
 func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importer, pub *publication.Service, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Server{cfg: cfg, store: st, auth: am, media: im, pub: pub, logger: logger}
+	s := &Server{cfg: cfg, store: st, auth: am, media: im, pub: pub, mcp: mcp.New(st), logger: logger}
 	s.cleanupPending()
 	var err error
 	s.publicTmpl, err = template.New("public").Parse(publicPageHTML)
@@ -58,6 +61,10 @@ func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importe
 	s.inviteTmpl, err = template.New("invite").Parse(invitePageHTML)
 	if err != nil {
 		logger.Error("parse invite template", "err", err)
+	}
+	s.captureTmpl, err = template.New("capture").Parse(capturePageHTML)
+	if err != nil {
+		logger.Error("parse capture template", "err", err)
 	}
 	return s
 }
@@ -92,11 +99,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/assets/{assetID}/transcribe", s.require(s.transcribeAsset))
 	mux.HandleFunc("POST /api/ideas/{id}/ai", s.require(s.requestAI))
 	mux.HandleFunc("GET /api/jobs/{id}", s.require(s.getJob))
+	mux.HandleFunc("POST /api/directing-plans", s.require(s.createDirectingPlan))
 	mux.HandleFunc("POST /api/ideas/{id}/tags", s.require(s.setTags))
 	mux.HandleFunc("POST /api/ideas/{id}/grants", s.require(s.createGrant))
 	mux.HandleFunc("GET /api/ideas/{id}/grants", s.require(s.listGrants))
 	mux.HandleFunc("DELETE /api/ideas/{id}/grants/{userID}", s.require(s.revokeGrant))
 	mux.HandleFunc("POST /api/ideas/{id}/person-links", s.require(s.addPersonLink))
+	mux.HandleFunc("GET /api/ideas/{id}/prep", s.require(s.listPrep))
+	mux.HandleFunc("POST /api/ideas/{id}/prep", s.require(s.createPrep))
+	mux.HandleFunc("PATCH /api/ideas/{id}/prep/{itemID}", s.require(s.updatePrep))
+	mux.HandleFunc("DELETE /api/ideas/{id}/prep/{itemID}", s.require(s.deletePrep))
+	mux.HandleFunc("GET /api/ideas/{id}/prep/shopping.pdf", s.require(s.shoppingPDF))
 	mux.HandleFunc("GET /api/ideas/{id}/link-import", s.require(s.getLinkImport))
 	mux.HandleFunc("POST /api/ideas/{id}/link-import", s.require(s.startLinkImport))
 	mux.HandleFunc("POST /api/ideas/{id}/link-candidates/import", s.require(s.importLinkCandidates))
@@ -124,6 +137,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/publications/{id}/pdf", s.require(s.publicationPDF))
 	mux.HandleFunc("POST /api/publications/{id}/invitations", s.require(s.createInvitation))
 	mux.HandleFunc("GET /api/publications/{id}/feedback", s.require(s.publicationFeedback))
+
+	mux.HandleFunc("POST /mcp", s.require(s.mcpEndpoint))
+	mux.HandleFunc("GET /capture", s.captureForm)
+	mux.HandleFunc("POST /capture", s.captureForm)
 
 	mux.HandleFunc("GET /p/{token}", s.publicPage)
 	mux.HandleFunc("POST /p/{token}/unlock", s.originOnly(s.publicUnlock))
@@ -340,7 +357,7 @@ func (s *Server) staticHandler() http.Handler {
 }
 
 func reserved(p string) bool {
-	for _, prefix := range []string{"/api", "/auth", "/p", "/i", "/healthz", "/share"} {
+	for _, prefix := range []string{"/api", "/auth", "/capture", "/i", "/mcp", "/p", "/healthz", "/share"} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}

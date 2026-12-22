@@ -343,6 +343,41 @@ func TestElementsCarryIntroAndOutro(t *testing.T) {
 	}
 }
 
+func TestShoppingListRendersItemsAndTotal(t *testing.T) {
+	list := ShoppingList{
+		IdeaTitle: "Shooting am Strand",
+		Stand:     "2026-12-21",
+		Items: []ShoppingItem{
+			{Title: "Sonnenblumen", Note: "Zwei Sträuße", Quantity: 2, PriceCents: 1250},
+			{Title: "Film", Quantity: 1, PriceCents: 899},
+			{Title: "Kabelbinder", Quantity: 3, PriceCents: 0},
+		},
+	}
+	var buf bytes.Buffer
+	if err := RenderShoppingList(&buf, list); err != nil {
+		t.Fatalf("render shopping list: %v", err)
+	}
+	out := buf.Bytes()
+	if !bytes.HasPrefix(out, []byte("%PDF-")) {
+		t.Fatalf("output is not a PDF")
+	}
+	text := contentText(out)
+	for _, want := range []string{
+		"Einkaufsliste", "Shooting am Strand", "Stand 2026-12-21",
+		"2 × Sonnenblumen", "Zwei Sträuße", "12,50", "Gesamt", "33,99",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("shopping list text is missing %q", want)
+		}
+	}
+	if got, want := ShoppingTotal(list.Items), int64(3399); got != want {
+		t.Fatalf("total = %d, want %d", got, want)
+	}
+	if got, want := PriceLabel(1250), "12,50 €"; got != want {
+		t.Fatalf("price label = %q, want %q", got, want)
+	}
+}
+
 func TestTemplateColumns(t *testing.T) {
 	cases := map[string]int{"": 1, "hero": 1, "pairs": 2, "quiet": 3, "custom": 1}
 	for template, want := range cases {
