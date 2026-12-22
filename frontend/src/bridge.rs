@@ -110,6 +110,7 @@ pub fn load_pending_shares(state: &mut State) {
 enum PickTarget {
     Capture,
     LinkScreenshot,
+    Collection,
 }
 
 /// Loads the stored offline draft of the current account.
@@ -199,6 +200,11 @@ pub fn pick_link_screenshot(state: &mut State) {
     pick(state, "image/*", PickTarget::LinkScreenshot);
 }
 
+/// Opens the hidden file input for the archive of a new collection.
+pub fn pick_collection_file(state: &mut State) {
+    pick(state, ".zip,application/zip", PickTarget::Collection);
+}
+
 /// Lets files dropped on the app reach it instead of opening in the browser,
 /// and gives the page a way to wake the app when a file arrives.
 pub fn install_file_drops(state: &State) {
@@ -268,6 +274,10 @@ fn pick(state: &mut State, accept: &str, target: PickTarget) {
                         store_link_screenshot(Some(file));
                         handle.update_if(move |s, _| s.set_link_screenshot(Some(info)));
                     }
+                    PickTarget::Collection => {
+                        store_collection_file(Some(file));
+                        handle.update_if(move |s, _| s.set_collection_file(Some(info)));
+                    }
                 }
             }
         });
@@ -288,6 +298,12 @@ pub fn clear_picked_file() {
 pub fn clear_link_screenshot() {
     #[cfg(target_arch = "wasm32")]
     store_link_screenshot(None);
+}
+
+/// Forgets the picked collection archive.
+pub fn clear_collection_file() {
+    #[cfg(target_arch = "wasm32")]
+    store_collection_file(None);
 }
 
 /// Asks for the microphone and starts recording; the answer comes back into state.
@@ -379,6 +395,12 @@ pub fn picked_file_value() -> Option<wasm_bindgen::JsValue> {
 #[cfg(target_arch = "wasm32")]
 pub fn link_screenshot_value() -> Option<wasm_bindgen::JsValue> {
     LINK_SCREENSHOT.with(|slot| slot.borrow().clone())
+}
+
+/// The picked archive `File` of a collection import.
+#[cfg(target_arch = "wasm32")]
+pub fn collection_file_value() -> Option<wasm_bindgen::JsValue> {
+    COLLECTION_FILE.with(|slot| slot.borrow().clone())
 }
 
 /// Waits without blocking the UI thread; used between transcript polls.
@@ -604,6 +626,8 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static LINK_SCREENSHOT: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
         const { std::cell::RefCell::new(None) };
+    static COLLECTION_FILE: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
+        const { std::cell::RefCell::new(None) };
     static RECORDED_AUDIO: std::cell::RefCell<Option<wasm_bindgen::JsValue>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -616,6 +640,11 @@ fn store_picked_file(file: Option<wasm_bindgen::JsValue>) {
 #[cfg(target_arch = "wasm32")]
 fn store_link_screenshot(file: Option<wasm_bindgen::JsValue>) {
     LINK_SCREENSHOT.with(|slot| *slot.borrow_mut() = file);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_collection_file(file: Option<wasm_bindgen::JsValue>) {
+    COLLECTION_FILE.with(|slot| *slot.borrow_mut() = file);
 }
 
 #[cfg(target_arch = "wasm32")]

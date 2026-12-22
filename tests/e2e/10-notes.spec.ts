@@ -56,7 +56,7 @@ test.describe.serial('Notizen je Datei', () => {
 
     // The back action asks before an unsaved file note is dropped.
     await page.getByRole('button', { name: 'Zurück', exact: true }).click();
-    await expect(mirror(page)).toContainText('Ungespeicherte Tags oder Notizen.');
+    await expect(mirror(page)).toContainText('Ungespeicherte Tags, Notizen');
     await page.getByRole('button', { name: 'Weiter bearbeiten', exact: true }).click();
     await expect(rawNote).toHaveValue(note);
 

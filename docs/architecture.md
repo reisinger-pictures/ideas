@@ -1,6 +1,6 @@
 # Architektur
 
-Dieses Dokument beschreibt das Zielbild von Ideas v0.1.0, die tragenden Entscheidungen und den
+Dieses Dokument beschreibt das Zielbild von Ideas v0.2.0, die tragenden Entscheidungen und den
 Stand im Baum. Es ist bewusst ehrlich: was noch nicht implementiert ist, wird als geplant
 gekennzeichnet.
 
@@ -308,7 +308,7 @@ Leserechtsverwaltung in der Oberfläche (#48), die Abnahme mit einem echten Auth
 Share-Target auf einem Android-Gerät, der GPU-Renderpfad, der UI-Review (der Screenshot-Harness
 liegt unter `tests/screenshots`) sowie Messungen zu Speicher und Laufzeit (I16). Backup und
 Restore des Daten-Volumes sind dagegen im Betrieb dokumentiert und im Test nachgewiesen. Der
-Milestone v0.1.0 führt den Detailstand.
+Milestone v0.2.0 führt den Detailstand.
 
 ## Offene Risiken
 

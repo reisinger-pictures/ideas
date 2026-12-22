@@ -349,6 +349,15 @@ func (s *Server) patchIdea(w http.ResponseWriter, r *http.Request) {
 		s.failStore(w, r, err)
 		return
 	}
+	// The answer replaces the cached idea in the app, so it must carry the
+	// cover and image ids like a GET: otherwise they vanish after every save.
+	if owner {
+		if assets, err := s.store.Assets(r.Context(), user.ID, id); err == nil {
+			setCover(&updated, imageIDs(assets))
+		}
+	} else if assets, err := s.store.SharedAssets(r.Context(), id); err == nil {
+		setCover(&updated, sharedImageIDs(assets))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"idea": updated})
 }
 

@@ -51,7 +51,7 @@ form.capture a { color: inherit; }
 <label for="capture-url">Link</label>
 <input id="capture-url" name="url" value="{{.URL}}" inputmode="url" autocomplete="off">
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
-<button type="submit">Idee speichern</button>
+{{if .CSRF}}<button type="submit">Idee speichern</button>{{else}}<p class="meta"><a href="/auth/login">Jetzt anmelden</a></p>{{end}}
 <p class="meta"><a href="/">Zur App</a></p>
 </form>
 </main>
@@ -65,7 +65,23 @@ form.capture a { color: inherit; }
 func (s *Server) captureForm(w http.ResponseWriter, r *http.Request) {
 	sess, ok := auth.From(r.Context())
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		// Expired session: keep the prefilled content and offer sign-in
+		// instead of a bare English "unauthorized".
+		page := capturePage{
+			Title: strings.TrimSpace(r.URL.Query().Get("title")),
+			Text:  r.URL.Query().Get("text"),
+			URL:   strings.TrimSpace(r.URL.Query().Get("url")),
+			Error: "Die Sitzung ist abgelaufen. Bitte anmelden und den Text erneut senden.",
+		}
+		if r.Method == http.MethodPost {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+			if err := r.ParseForm(); err == nil {
+				page.Title = strings.TrimSpace(r.FormValue("title"))
+				page.Text = r.FormValue("text")
+				page.URL = strings.TrimSpace(r.FormValue("url"))
+			}
+		}
+		s.renderCapture(w, http.StatusUnauthorized, page)
 		return
 	}
 	page := capturePage{CSRF: sess.CSRF}
@@ -79,12 +95,14 @@ func (s *Server) captureForm(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, r, http.StatusForbidden, "origin_not_allowed", "origin not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "invalid form", http.StatusBadRequest)
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(sess.CSRF)) != 1 {
-			s.fail(w, r, http.StatusForbidden, "csrf", "csrf token missing or invalid")
+			page.Error = "Die Sitzung ist abgelaufen. Bitte anmelden und den Text erneut senden."
+			s.renderCapture(w, http.StatusForbidden, page)
 			return
 		}
 		page.Title = strings.TrimSpace(r.FormValue("title"))
@@ -118,9 +136,20 @@ func (s *Server) captureForm(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "capture page unavailable", http.StatusInternalServerError)
 		return
 	}
+	s.renderCapture(w, http.StatusOK, page)
+}
+
+// renderCapture writes the quick capture page with its status. An empty CSRF
+// marks an expired session: the page then offers a sign-in link instead of a
+// submit button that cannot succeed.
+func (s *Server) renderCapture(w http.ResponseWriter, status int, page capturePage) {
+	if s.captureTmpl == nil {
+		http.Error(w, "capture page unavailable", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	if err := s.captureTmpl.Execute(w, page); err != nil {
 		s.logger.Error("render capture page", "err", err)
 	}

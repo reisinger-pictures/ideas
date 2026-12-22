@@ -2,19 +2,19 @@
 
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Align, Color, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
-    el, hex, row, text, text_input,
+    Align, Color, Current, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, SurfaceFit, TextEdit,
+    Tx, col, el, hex, row, text, text_input,
 };
 
 use crate::models::{
     Asset, BLOCK_DISPLAYS, BOARD_TEMPLATES, Board, COMMENT_FIELDS, DirectingPlan, Grant, Idea,
     IdeaComment, LinkCandidate, Load, PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route,
-    STATUS_EDIT, STATUS_FILTERS, Session, Source, format_price_cents, percent_encode, prep_groups,
-    split_tags, status_label, template_label,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, VisualAsset, VisualMatch, format_price_cents,
+    percent_encode, prep_groups, split_tags, status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
-    State,
+    State, VisualOutcome,
 };
 
 /// The app's own design tokens: warm paper, sage green, quiet ink. The values
@@ -130,7 +130,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.detail_leave_prompt {
         page = page.child(leave_prompt(
             "detail-leave",
-            "Ungespeicherte Tags oder Notizen.",
+            "Ungespeicherte Tags, Notizen, Kommentare oder Einträge der Vorbereitung.",
             "Alles speichern",
             true,
             (
@@ -208,7 +208,15 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
     if matches!(state.route, Route::Inbox) {
         // The wordmark carries the app's identity, the nav next to it is the
         // compact top bar from the design direction instead of page titles.
-        bar = bar.child(text("Ideen").font(type_::TITLE).color(t.text).grow(1.0));
+        bar = bar.child(
+            text("Ideen")
+                .key("route-heading")
+                .role("heading")
+                .level(1)
+                .font(type_::TITLE)
+                .color(t.text)
+                .grow(1.0),
+        );
         if stacked && let Some(user) = state.user() {
             bar = bar.child(account_button(user, t));
         }
@@ -271,6 +279,9 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
         );
         bar = bar.child(
             text(state.route_title())
+                .key("route-heading")
+                .role("heading")
+                .level(1)
                 .font(type_::TITLE)
                 .color(t.text)
                 .grow(1.0),
@@ -334,6 +345,11 @@ fn account_panel(user: &crate::models::User, t: Theme) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .on_press(|_s: &mut State, tx: &mut Tx| {
+                    // Logout stays a top-level navigation on purpose: the
+                    // backend keeps GET /auth/logout for plain link
+                    // navigation, and a fetch-based POST would need a second
+                    // logout flow in the Rune app for no security gain (a
+                    // cross-site logout can only end the victim's session).
                     let _ = tx.open_url_same_tab("/auth/logout");
                 })
                 .child(text("Abmelden").font(type_::LABEL).color(t.text_secondary)),
@@ -343,7 +359,8 @@ fn account_panel(user: &crate::models::User, t: Theme) -> El {
 /// A quiet top-bar link. The active one is drawn in the accent ink so the
 /// current scope is visible without a second title line.
 fn nav_button(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
-    el().key(key)
+    let mut button = el()
+        .key(key)
         .role("button")
         .label(label.to_owned())
         .focusable(true)
@@ -354,8 +371,19 @@ fn nav_button(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El 
             t.control_track
         } else {
             t.control_off
+        });
+    if active {
+        // The current scope is marked and exposed, not only coloured.
+        button = button.current(Current::Page);
+    }
+    button.child(
+        text(if active {
+            format!("▸ {label}")
+        } else {
+            label.to_owned()
         })
-        .child(text(label.to_owned()).font(type_::LABEL).color(if active {
+        .font(type_::LABEL)
+        .color(if active {
             // Dark green on dark grey is unreadable: the active tab uses the
             // light sage in the dark theme.
             if dark {
@@ -365,7 +393,8 @@ fn nav_button(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El 
             }
         } else {
             t.text_secondary
-        }))
+        }),
+    )
 }
 
 /// Keeps a long account address from pushing the header past the screen edge.
@@ -538,11 +567,16 @@ fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
         } else {
             t.control_track
         })
-        .child(text(label.to_owned()).font(type_::LABEL).color(if active {
-            t.knob
-        } else {
-            t.text_secondary
-        }))
+        .child(
+            // The checkmark carries the selection besides the colour.
+            text(if active {
+                format!("✓ {label}")
+            } else {
+                label.to_owned()
+            })
+            .font(type_::LABEL)
+            .color(if active { t.knob } else { t.text_secondary }),
+        )
 }
 
 fn field(
@@ -746,8 +780,9 @@ fn leave_prompt(
     dark: bool,
 ) -> El {
     let (save, discard, stay) = handlers;
+    let key = key.to_owned();
     col()
-        .key(key)
+        .key(key.clone())
         .w_full()
         .gap(6.0)
         .padding(10.0)
@@ -774,10 +809,14 @@ fn leave_prompt(
                         t,
                         dark,
                     )
+                    .focusable(save_enabled)
+                    .press_on_return()
                     .on_press(save),
                 )
                 .child(
                     action(&format!("{key}-discard"), "Verwerfen", true, false, t, dark)
+                        .focusable(true)
+                        .press_on_return()
                         .on_press(discard),
                 )
                 .child(
@@ -789,9 +828,23 @@ fn leave_prompt(
                         t,
                         dark,
                     )
+                    // The safe choice takes the focus when the question
+                    // appears, so a stray Enter edits instead of discarding.
+                    .focusable(true)
+                    .press_on_return()
+                    .autofocus()
                     .on_press(stay),
                 ),
         )
+        // Escape means "keep editing", like the stay button.
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape {
+                return false;
+            }
+            stay(s);
+            focus_after(tx, "back");
+            true
+        })
 }
 
 // --- session ---------------------------------------------------------------
@@ -902,9 +955,15 @@ fn login_failed(message: &str, t: Theme, dark: bool) -> El {
 
 fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
     let empty = matches!(&state.inbox, Load::Ready(ideas) if ideas.is_empty());
+    // On a phone every form and the list share one scroll: otherwise the
+    // expanded capture card pushes the ideas (and the last fields) off screen.
+    let mobile = state.layout_screen == crate::models::SCREEN_MOBILE;
     // The own/shared switch lives in the top bar now: no second row of the
     // same chips here.
     let mut page = col().w_full().grow(1.0).shrink().gap(10.0);
+    if mobile {
+        page = page.scroll(ScrollSpec::default()).scroll_edge_fade(12.0);
+    }
     // The shared inbox is a quiet reading list: no capture form, filters or
     // selection that would only apply to the own ideas.
     if !state.shared_inbox {
@@ -931,17 +990,16 @@ fn inbox_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             ));
         }
     }
-    page.child(
-        col()
-            .key("ideas")
-            .w_full()
+    let mut list = col().key("ideas").w_full().gap(10.0);
+    if !mobile {
+        list = list
             .grow(1.0)
             .shrink()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .scroll_edge_fade(12.0)
-            .child(idea_list(state, cx, t, dark)),
-    )
+            .scroll_edge_fade(12.0);
+    }
+    page.child(list.child(idea_list(state, cx, t, dark)))
 }
 
 fn capture_card(state: &State, t: Theme, dark: bool) -> El {
@@ -1222,10 +1280,12 @@ fn archive_filters(state: &State, t: Theme, dark: bool) -> El {
 fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
     // First level: what one reaches for most often. The status set, the
     // archive and reset live behind "Filter" so the list keeps the room.
-    let expanded = state.filter_open
-        || state.filter.status.is_some()
-        || state.filter.archived
-        || state.filter.tag.is_some();
+    // The panel visibility is the user's choice alone; applied filters only
+    // add their count and a reset chip, so the toggle always collapses.
+    let extra_filters = usize::from(state.filter.status.is_some())
+        + usize::from(state.filter.archived)
+        + usize::from(state.filter.tag.is_some());
+    let expanded = state.filter_open;
     let mut first = row().w_full().gap(6.0).flex_wrap();
     first = first.child(
         chip("filter-all", "Alle", state.filter.status.is_none(), t, dark)
@@ -1241,8 +1301,13 @@ fn filter_bar(state: &State, t: Theme, dark: bool) -> El {
         )
         .on_press(|s: &mut State| s.toggle_favorite_filter()),
     );
+    let filter_label = if extra_filters > 0 {
+        format!("Filter ({extra_filters})")
+    } else {
+        "Filter".to_owned()
+    };
     first = first.child(
-        chip("filter-toggle", "Filter", expanded, t, dark)
+        chip("filter-toggle", &filter_label, expanded, t, dark)
             .on_press(|s: &mut State| s.filter_open = !s.filter_open),
     );
     // Two views of the same collection: the photo grid for browsing, the dense
@@ -1516,7 +1581,12 @@ fn plan_status(state: &State) -> String {
 /// from the current ideas, so it never names a deleted idea or blocked image.
 fn plan_view(state: &State, t: Theme, dark: bool) -> El {
     let selected = state.selected_ideas.len();
-    let mut page = col().w_full().grow(1.0).shrink().gap(10.0).child(
+    let mobile = state.layout_screen == crate::models::SCREEN_MOBILE;
+    let mut page = col().w_full().grow(1.0).shrink().gap(10.0);
+    if mobile {
+        page = page.scroll(ScrollSpec::default()).scroll_edge_fade(12.0);
+    }
+    page = page.child(
         col()
             .key("plan-form")
             .w_full()
@@ -1636,50 +1706,50 @@ fn plan_view(state: &State, t: Theme, dark: bool) -> El {
                 .wrap(),
         ),
     );
-    page = page.child(
-        col()
-            .w_full()
+    let mut results = col().w_full();
+    if !mobile {
+        results = results
             .grow(1.0)
             .shrink()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .scroll_edge_fade(12.0)
-            .child(match &state.plan {
-                Load::Idle => centered_card(
-                    "plan-idle",
-                    "Noch kein Regieplan",
-                    Some("Vorgaben eintragen und den Plan aus der Auswahl erstellen."),
-                    t,
-                    dark,
+            .scroll_edge_fade(12.0);
+    }
+    page = page.child(
+        results.child(match &state.plan {
+            Load::Idle => centered_card(
+                "plan-idle",
+                "Noch kein Regieplan",
+                Some("Vorgaben eintragen und den Plan aus der Auswahl erstellen."),
+                t,
+                dark,
+            ),
+            Load::Loading => centered_card(
+                "plan-loading",
+                "Regieplan wird erstellt …",
+                Some("Reihenfolge, Beschreibungen, Fragen und Checkliste werden zusammengestellt."),
+                t,
+                dark,
+            ),
+            Load::Failed(message) => error_card(
+                "plan-error",
+                message,
+                Some(
+                    action(
+                        "plan-retry",
+                        "Erneut versuchen",
+                        selected > 0,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.generate_plan()),
                 ),
-                Load::Loading => centered_card(
-                    "plan-loading",
-                    "Regieplan wird erstellt …",
-                    Some(
-                        "Reihenfolge, Beschreibungen, Fragen und Checkliste werden zusammengestellt.",
-                    ),
-                    t,
-                    dark,
-                ),
-                Load::Failed(message) => error_card(
-                    "plan-error",
-                    message,
-                    Some(
-                        action(
-                            "plan-retry",
-                            "Erneut versuchen",
-                            selected > 0,
-                            false,
-                            t,
-                            dark,
-                        )
-                        .on_press(|s: &mut State| s.generate_plan()),
-                    ),
-                    t,
-                    dark,
-                ),
-                Load::Ready(plan) => plan_card(plan, t, dark),
-            }),
+                t,
+                dark,
+            ),
+            Load::Ready(plan) => plan_card(plan, t, dark),
+        }),
     );
     page
 }
@@ -2228,6 +2298,8 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                     .child(ai_results_section(detail, t, dark))
                     .child(idea_comments_section(state, detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
+                    .child(collections_section(state, detail, t, dark))
+                    .child(visual_research_section(state, detail, t, dark))
                     .child(portal_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark))
                     .child(takeaways_section(detail, t)),
@@ -2257,10 +2329,14 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
         )
     } else {
         // A reader or commenter gets plain text: no field that would suggest
-        // an edit and silently fail on save.
+        // an edit and silently fail on save. It shares the title key, so the
+        // focus target after opening exists for every role.
         title_row.child(
             text(detail.idea.title.clone())
-                .key("detail-title-readonly")
+                .key("detail-title")
+                .role("heading")
+                .level(2)
+                .focusable(true)
                 .font(type_::TITLE)
                 .color(t.text)
                 .wrap()
@@ -2440,23 +2516,48 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
     card = card.child(actions);
     if owner {
         // Deleting an idea is destructive: it sits in its own row, in the
-        // warning colour, away from the ordinary actions.
-        card = card.child(
-            row().w_full().gap(8.0).child(
-                danger_action(
-                    "detail-delete",
-                    if state.delete_armed {
-                        "Wirklich löschen?"
-                    } else {
-                        "Löschen"
-                    },
-                    !state.detail_busy,
-                    t,
-                    dark,
-                )
-                .on_press(|s: &mut State| s.delete_detail()),
-            ),
+        // warning colour, away from the ordinary actions. The confirmation
+        // can be cancelled like the preparation items.
+        let mut delete_row = row().w_full().gap(8.0).child(
+            busy_danger_action(
+                "detail-delete",
+                if state.delete_armed {
+                    "Wirklich löschen?"
+                } else {
+                    "Löschen"
+                },
+                if state.delete_armed {
+                    "Idee wirklich löschen"
+                } else {
+                    "Idee löschen"
+                },
+                !state.detail_busy,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.delete_detail()),
         );
+        if state.delete_armed {
+            delete_row = delete_row.child(
+                action("detail-delete-cancel", "Abbrechen", true, false, t, dark)
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.cancel_delete_detail();
+                        focus_after(tx, "detail-delete");
+                    }),
+            );
+        }
+        let delete_row = delete_row.on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape || !s.delete_armed {
+                return false;
+            }
+            s.cancel_delete_detail();
+            focus_after(tx, "detail-delete");
+            true
+        });
+        card = card.child(delete_row);
     }
     if let Some(error) = &state.detail_error {
         card = card.child(error_line(error, dark));
@@ -4105,7 +4206,15 @@ fn idea_comments_section(
                     true,
                     t,
                 )
-                .on_edit(|s: &mut State| &mut s.idea_comment_draft),
+                .on_edit(|s: &mut State| &mut s.idea_comment_draft)
+                .on_submit(|s: &mut State, _tx: &mut Tx| {
+                    if !s.idea_comment_busy
+                        && !s.idea_comment_draft.text.trim().is_empty()
+                        && s.detail_can_comment()
+                    {
+                        s.add_idea_comment();
+                    }
+                }),
             )
             .child(
                 row()
@@ -4628,7 +4737,12 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 true,
                 t,
             )
-            .on_edit(|s: &mut State| &mut s.grant_email),
+            .on_edit(|s: &mut State| &mut s.grant_email)
+            .on_submit(|s: &mut State, _tx: &mut Tx| {
+                if !s.grant_busy && !s.grant_email.text.trim().is_empty() {
+                    s.add_grant();
+                }
+            }),
         )
         .child(
             row()
@@ -4756,7 +4870,547 @@ fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
     line
 }
 
-/// Progress and last answer of the portal section, announced politely.
+/// Imported archive collections of the idea. Only the owner sees them: they
+/// are private offline bundles of the idea's material.
+fn collections_section(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    t: Theme,
+    dark: bool,
+) -> El {
+    if !detail.is_owner() {
+        return col().gap(0.0);
+    }
+    let count = match &state.collections {
+        Load::Ready(collections) => collections.len(),
+        _ => 0,
+    };
+    let mut section = col()
+        .key("collections")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text(format!("Sammlungen ({count})"))
+                .key("collections-heading")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(
+                "Ein ZIP-Archiv wird als Offline-Sammlung importiert. Jede Datei läuft durch \
+                 dieselbe Prüfung wie ein Upload; rot markierte Bilder bleiben gesperrt."
+                    .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            el().key("collections-status")
+                .role("status")
+                .w_full()
+                .child(
+                    text(collection_status(state))
+                        .key("collections-status-text")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    match &state.collections {
+        Load::Idle => {}
+        Load::Loading => {
+            section = section.child(
+                text("Sammlungen werden geladen …")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        Load::Failed(message) => {
+            section = section.child(error_line(message, dark)).child(
+                action("collections-retry", "Erneut laden", true, false, t, dark)
+                    .on_press(|s: &mut State| s.load_collections()),
+            );
+        }
+        Load::Ready(collections) if collections.is_empty() => {
+            section = section.child(
+                text("Noch keine Sammlungen.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        Load::Ready(collections) => {
+            for collection in collections {
+                section = section.child(collection_row(state, collection, t, dark));
+            }
+        }
+    }
+
+    let mut form = col().w_full().gap(4.0).child(
+        field(
+            &state.collection_name,
+            "collection-name",
+            "Name der Sammlung",
+            "Optional – sonst aus dem Dateinamen",
+            true,
+            t,
+        )
+        .on_edit(|s: &mut State| &mut s.collection_name),
+    );
+    let mut file_row = row().w_full().gap(8.0).center_y().child(
+        action(
+            "collection-pick",
+            "ZIP-Archiv wählen",
+            !state.collection_busy,
+            false,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| crate::bridge::pick_collection_file(s)),
+    );
+    if let Some(file) = &state.collection_file {
+        file_row = file_row
+            .child(
+                text(format!("{} · {}", file.name, file.size_label()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                action(
+                    "collection-file-remove",
+                    "Entfernen",
+                    !state.collection_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.remove_collection_file()),
+            );
+    }
+    form = form.child(file_row).child(
+        action(
+            "collection-import",
+            if state.collection_busy {
+                "Wird importiert …"
+            } else {
+                "Importieren"
+            },
+            state.collection_file.is_some() && !state.collection_busy,
+            true,
+            t,
+            dark,
+        )
+        .on_press(|s: &mut State| s.import_collection()),
+    );
+    if let Some(error) = &state.collection_error {
+        form = form.child(error_line(error, dark));
+    }
+    section.child(form)
+}
+
+fn collection_status(state: &State) -> String {
+    if state.collection_busy {
+        return "Sammlung wird importiert …".to_owned();
+    }
+    if let Some(id) = &state.collection_delete_busy {
+        return match collection_name(state, id) {
+            Some(name) => format!("Sammlung „{name}“ wird gelöscht …"),
+            None => "Sammlung wird gelöscht …".to_owned(),
+        };
+    }
+    if let Some(id) = &state.collection_delete_armed {
+        return match collection_name(state, id) {
+            Some(name) => format!("Erneut drücken löscht „{name}“ dauerhaft. Escape bricht ab."),
+            None => "Erneut drücken löscht die Sammlung dauerhaft. Escape bricht ab.".to_owned(),
+        };
+    }
+    state.collection_notice.clone().unwrap_or_default()
+}
+
+fn collection_name(state: &State, id: &str) -> Option<String> {
+    match &state.collections {
+        Load::Ready(collections) => collections
+            .iter()
+            .find(|collection| collection.id == id)
+            .map(|collection| collection.name.clone()),
+        _ => None,
+    }
+}
+
+fn collection_row(
+    state: &State,
+    collection: &crate::models::Collection,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let id = collection.id.clone();
+    let armed = state.collection_delete_armed.as_deref() == Some(id.as_str());
+    let busy = state.collection_delete_busy.as_deref() == Some(id.as_str());
+    let cancel_id = id.clone();
+    let escape_id = id.clone();
+    let mut line = row()
+        .key(format!("collection-{}", collection.id))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .child(
+                    text(collection.name.clone())
+                        .font(type_::BODY)
+                        .color(t.text),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        collection.count_label(),
+                        collection.size_label()
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        )
+        .child(
+            busy_danger_action(
+                &format!("collection-delete-{id}"),
+                if busy {
+                    "Wird gelöscht …"
+                } else if armed {
+                    "Wirklich löschen?"
+                } else {
+                    "Entfernen"
+                },
+                if armed {
+                    "Sammlung wirklich löschen"
+                } else {
+                    "Sammlung entfernen"
+                },
+                !busy,
+                busy,
+                t,
+                dark,
+            )
+            .label(if armed {
+                format!("Sammlung wirklich löschen: {}", collection.name)
+            } else {
+                format!("Sammlung entfernen: {}", collection.name)
+            })
+            .on_press(move |s: &mut State| s.request_delete_collection(&id)),
+        );
+    if armed {
+        line = line.child(
+            action(
+                &format!("collection-delete-cancel-{cancel_id}"),
+                "Abbrechen",
+                true,
+                false,
+                t,
+                dark,
+            )
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.cancel_collection_delete(&cancel_id);
+                focus_after(tx, format!("collection-delete-{cancel_id}"));
+            }),
+        );
+    }
+    line.on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+        if ev.key != Key::Escape || s.collection_delete_armed.as_deref() != Some(escape_id.as_str())
+        {
+            return false;
+        }
+        s.cancel_collection_delete(&escape_id);
+        focus_after(tx, format!("collection-delete-{escape_id}"));
+        true
+    })
+}
+
+/// Compact visual research over the owner's allowed images: text search,
+/// similar images and duplicate hints. Nothing here deletes or merges.
+fn visual_research_section(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    t: Theme,
+    dark: bool,
+) -> El {
+    if !detail.is_owner() {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .key("visual-research")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Visuelle Recherche")
+                        .key("visual-heading")
+                        .role("heading")
+                        .level(2)
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(
+                    action(
+                        "visual-toggle",
+                        if state.visual_open {
+                            "Schließen"
+                        } else {
+                            "Öffnen"
+                        },
+                        true,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.toggle_visual_research()),
+                ),
+        );
+    if !state.visual_open {
+        return section;
+    }
+    let busy = state.visual.is_loading();
+    section = section
+        .child(
+            text(
+                "Sucht in deinen eigenen Ideen und Bildern. Gesperrte Bilder erscheinen nie; \
+                 Duplikate sind nur Hinweise."
+                    .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    field(
+                        &state.visual_query,
+                        "visual-query",
+                        "Bildsuche",
+                        "z. B. Strand",
+                        true,
+                        t,
+                    )
+                    .grow(1.0)
+                    .on_edit(|s: &mut State| &mut s.visual_query)
+                    .on_submit(|s: &mut State, _tx: &mut Tx| s.search_visual()),
+                )
+                .child(
+                    action("visual-search", "Suchen", !busy, true, t, dark)
+                        .on_press(|s: &mut State| s.search_visual()),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    action(
+                        "visual-duplicates",
+                        "Duplikate prüfen",
+                        !busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.check_duplicates()),
+                )
+                .child(
+                    action("visual-index", "Bildindex", !busy, false, t, dark)
+                        .on_press(|s: &mut State| s.load_visual_index()),
+                ),
+        )
+        .child(
+            el().key("visual-status").role("status").w_full().child(
+                text(visual_status(state))
+                    .key("visual-status-text")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+    match &state.visual {
+        Load::Idle | Load::Loading | Load::Failed(_) => {}
+        Load::Ready(outcome) => section = section.child(visual_results(outcome, t, dark)),
+    }
+    section
+}
+
+fn visual_status(state: &State) -> String {
+    if state.visual.is_loading() {
+        return "Visuelle Recherche läuft …".to_owned();
+    }
+    match &state.visual {
+        Load::Failed(message) => message.clone(),
+        _ => String::new(),
+    }
+}
+
+fn visual_results(outcome: &VisualOutcome, t: Theme, dark: bool) -> El {
+    let mut results = col().w_full().gap(6.0);
+    match outcome {
+        VisualOutcome::Index(entries) => {
+            results = results.child(
+                text(match entries.len() {
+                    0 => "Noch keine Bilder im Index.".to_owned(),
+                    1 => "1 Bild im Index.".to_owned(),
+                    n => format!("{n} Bilder im Index."),
+                })
+                .font(type_::BODY)
+                .color(t.text),
+            );
+            for entry in entries.iter().take(8) {
+                results = results.child(visual_asset_row(entry, t, dark));
+            }
+            if entries.len() > 8 {
+                results = results.child(
+                    text(format!("… und {} weitere.", entries.len() - 8))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+        }
+        VisualOutcome::Matches(matches) => {
+            if matches.is_empty() {
+                results = results.child(
+                    text("Keine Treffer in deinen Ideen.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+            for matched in matches {
+                results = results.child(visual_match_group(matched, t, dark));
+            }
+        }
+        VisualOutcome::Similar(assets) => {
+            results = results.child(
+                text("Ähnliche Bilder")
+                    .role("heading")
+                    .level(3)
+                    .font(type_::BODY)
+                    .color(t.text),
+            );
+            if assets.is_empty() {
+                results = results.child(
+                    text("Kein ähnliches Bild gefunden.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+            for asset in assets {
+                results = results.child(visual_asset_row(asset, t, dark));
+            }
+        }
+        VisualOutcome::Duplicates(groups) => {
+            results = results.child(
+                text(match groups.len() {
+                    0 => "Keine Duplikate gefunden.".to_owned(),
+                    1 => "1 Gruppe identischer Bilder.".to_owned(),
+                    n => format!("{n} Gruppen identischer Bilder."),
+                })
+                .font(type_::BODY)
+                .color(t.text),
+            );
+            for (index, group) in groups.iter().enumerate() {
+                results = results.child(
+                    col()
+                        .key(format!("duplicate-group-{index}"))
+                        .w_full()
+                        .gap(2.0)
+                        .padding(8.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .child(
+                            text(format!("Gruppe {}: {}", index + 1, group.assets.len()))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                );
+                for asset in &group.assets {
+                    results = results.child(visual_asset_row(asset, t, dark));
+                }
+            }
+        }
+    }
+    results
+}
+
+fn visual_match_group(matched: &VisualMatch, t: Theme, dark: bool) -> El {
+    let mut group = col()
+        .key(format!("visual-match-{}", matched.idea_id))
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(if matched.title.trim().is_empty() {
+                "Idee ohne Titel".to_owned()
+            } else {
+                matched.title.clone()
+            })
+            .font(type_::BODY)
+            .color(t.text),
+        );
+    for asset in &matched.assets {
+        group = group.child(visual_asset_row(asset, t, dark));
+    }
+    group
+}
+
+fn visual_asset_row(asset: &VisualAsset, t: Theme, dark: bool) -> El {
+    let id = asset.asset_id.clone();
+    let mut row = row()
+        .key(format!("visual-asset-{}", asset.asset_id))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(asset.label())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .grow(1.0)
+                .shrink(),
+        );
+    if !asset.size_label().is_empty() {
+        row = row.child(
+            text(asset.size_label())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    row.child(
+        action(
+            &format!("visual-similar-{}", asset.asset_id),
+            "Ähnlich",
+            true,
+            false,
+            t,
+            dark,
+        )
+        .on_press(move |s: &mut State| s.similar_visual(&id)),
+    )
+}
+
 fn portal_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
     if let Some(busy) = &state.portal_busy {
         if busy == "shooting" {
@@ -5039,6 +5693,15 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                     .font(type_::LABEL)
                     .color(t.text_secondary),
             );
+        if !handoff.assets.is_empty() {
+            info = info.child(
+                text(handoff_asset_list(detail, handoff))
+                    .key(format!("handoff-assets-{}", handoff.id))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        }
         if let Some(hint) = handoff.blocked_hint() {
             info = info.child(
                 text(hint.to_owned())
@@ -5054,7 +5717,7 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
             .center_y()
             .child(info);
         if handoff.is_prepared() {
-            let accessible = format!("Übergabe an {target_label} für {image_count} starten");
+            let accessible = format!("Übergeben an {target_label} ({image_count})");
             let control = if delivering {
                 busy_surface_action(
                     &format!("handoff-deliver-{}", handoff.id),
@@ -5084,6 +5747,33 @@ fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         section = section.child(error_line(error, dark));
     }
     section
+}
+
+/// The frozen image list of one handoff, by the idea's file names with the
+/// derivative name as fallback. Capped so a large package stays readable.
+fn handoff_asset_list(
+    detail: &crate::models::IdeaDetail,
+    handoff: &crate::models::Handoff,
+) -> String {
+    const SHOWN: usize = 8;
+    let names: Vec<String> = handoff
+        .assets
+        .iter()
+        .take(SHOWN)
+        .map(|handoff_asset| {
+            detail
+                .assets
+                .iter()
+                .find(|asset| asset.id == handoff_asset.asset_id)
+                .map(|asset| asset.display_name().to_owned())
+                .unwrap_or_else(|| handoff_asset.derivative_name.clone())
+        })
+        .collect();
+    let mut out = format!("Bilder: {}", names.join(", "));
+    if handoff.assets.len() > SHOWN {
+        out.push_str(&format!(" … und {} weitere", handoff.assets.len() - SHOWN));
+    }
+    out
 }
 
 fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {
@@ -5124,7 +5814,12 @@ fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) ->
 // --- boards ----------------------------------------------------------------
 
 fn boards_view(state: &State, t: Theme, dark: bool) -> El {
+    let mobile = state.layout_screen == crate::models::SCREEN_MOBILE;
     let mut body = col().w_full().grow(1.0).shrink().gap(10.0);
+    if mobile {
+        // One scroll for the create row, the branding form and the list.
+        body = body.scroll(ScrollSpec::default()).scroll_edge_fade(12.0);
+    }
     // A board can start here, without a detour through an idea.
     body = body.child(
         row().w_full().gap(8.0).center_y().child(
@@ -5188,15 +5883,15 @@ fn boards_view(state: &State, t: Theme, dark: bool) -> El {
             for board in boards {
                 list = list.child(board_card(board, t));
             }
-            body = body.child(
-                col()
-                    .w_full()
+            let mut container = col().w_full().gap(8.0);
+            if !mobile {
+                container = container
                     .grow(1.0)
                     .shrink()
                     .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(list),
-            );
+                    .scroll(ScrollSpec::default());
+            }
+            body = body.child(container.child(list));
         }
     }
     body
@@ -5274,10 +5969,13 @@ fn branding_card(state: &State, t: Theme, dark: bool) -> El {
     // A persistent polite live region: it exists before its text changes, so
     // loading, an empty answer and a saved change are really announced.
     let (status_text, status_busy) = if !state.branding_loaded {
-        if state.branding_error.is_none() {
-            ("Branding wird geladen …".to_owned(), true)
-        } else {
-            (String::new(), false)
+        match &state.branding_error {
+            // The failure is the only thing there is to say: no silence.
+            Some(err) => (
+                format!("Branding konnte nicht geladen werden: {err}"),
+                false,
+            ),
+            None => ("Branding wird geladen …".to_owned(), true),
         }
     } else if state.branding_organisation.is_empty() {
         // An empty answer is a valid loaded state: this account has no
@@ -5306,7 +6004,13 @@ fn branding_card(state: &State, t: Theme, dark: bool) -> El {
     card = card.child(status);
     if state.branding_organisation.is_empty() {
         // Nothing to edit before the answer, and nothing an account without
-        // an organisation could change.
+        // an organisation could change. A failed load still offers a retry.
+        if !state.branding_loaded && state.branding_error.is_some() {
+            card = card.child(
+                action("branding-retry", "Erneut laden", true, false, t, dark)
+                    .on_press(|s: &mut State| s.load_branding()),
+            );
+        }
         return card;
     }
     // The accent is the only field the backend validates, so a rejection is
@@ -5564,7 +6268,7 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                 t,
                 dark,
             )
-            .on_press(|s: &mut State| s.board_more_open = !s.board_more_open),
+            .on_press(|s: &mut State| s.toggle_board_more()),
         );
     if state.board_saved && !dirty {
         actions = actions.child(
@@ -5576,22 +6280,46 @@ fn board_editor(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     }
     card = card.child(actions);
     if state.board_more_open {
-        card = card.child(
-            row().w_full().gap(8.0).child(
-                danger_action(
-                    "board-delete",
-                    if state.board_delete_armed {
-                        "Wirklich löschen?"
-                    } else {
-                        "Moodboard löschen"
-                    },
-                    !state.board_busy,
-                    t,
-                    dark,
-                )
-                .on_press(|s: &mut State| s.delete_board()),
-            ),
+        let mut delete_row = row().w_full().gap(8.0).child(
+            busy_danger_action(
+                "board-delete",
+                if state.board_delete_armed {
+                    "Wirklich löschen?"
+                } else {
+                    "Moodboard löschen"
+                },
+                if state.board_delete_armed {
+                    "Moodboard wirklich löschen"
+                } else {
+                    "Moodboard löschen"
+                },
+                !state.board_busy,
+                false,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.delete_board()),
         );
+        if state.board_delete_armed {
+            delete_row = delete_row.child(
+                action("board-delete-cancel", "Abbrechen", true, false, t, dark)
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.cancel_board_delete();
+                        focus_after(tx, "board-delete");
+                    }),
+            );
+        }
+        let delete_row = delete_row.on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape || !s.board_delete_armed {
+                return false;
+            }
+            s.cancel_board_delete();
+            focus_after(tx, "board-delete");
+            true
+        });
+        card = card.child(delete_row);
     }
     if let Some(error) = &state.board_error {
         card = card.child(error_line(error, dark));
@@ -5646,6 +6374,7 @@ fn section_editor(
             );
             // Sorting and removing only make sense with more than one section.
             if count > 1 {
+                let armed = state.board_section_remove_armed == Some(index);
                 head = head
                     .child(
                         action(
@@ -5672,16 +6401,60 @@ fn section_editor(
                         .on_press(move |s: &mut State| s.move_section(index, 1)),
                     )
                     .child(
-                        danger_action(
+                        busy_danger_action(
                             &format!("section-remove-{index}"),
-                            "Entfernen",
+                            if armed {
+                                "Wirklich entfernen?"
+                            } else {
+                                "Entfernen"
+                            },
+                            if armed {
+                                "Bereich wirklich entfernen"
+                            } else {
+                                "Bereich entfernen"
+                            },
                             true,
+                            false,
                             t,
                             dark,
                         )
-                        .label(format!("Bereich {} entfernen", index + 1))
-                        .on_press(move |s: &mut State| s.remove_section(index)),
+                        .label(if armed {
+                            format!("Bereich {} wirklich entfernen", index + 1)
+                        } else {
+                            format!("Bereich {} entfernen", index + 1)
+                        })
+                        .on_press(move |s: &mut State| s.request_remove_section(index)),
                     );
+                if armed {
+                    head = head
+                        .child(
+                            action(
+                                &format!("section-remove-cancel-{index}"),
+                                "Abbrechen",
+                                true,
+                                false,
+                                t,
+                                dark,
+                            )
+                            .focusable(true)
+                            .press_on_return()
+                            .on_press(
+                                move |s: &mut State, tx: &mut Tx| {
+                                    s.cancel_remove_section(index);
+                                    focus_after(tx, format!("section-remove-{index}"));
+                                },
+                            ),
+                        )
+                        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                            if ev.key != Key::Escape || s.board_section_remove_armed != Some(index)
+                            {
+                                return false;
+                            }
+                            s.cancel_remove_section(index);
+                            focus_after(tx, format!("section-remove-{index}"));
+                            true
+                        });
+                }
             }
             head
         })
@@ -5838,6 +6611,7 @@ fn block_editor(
             },
         );
     }
+    let armed = state.board_block_remove_armed == Some((section, index));
     let mut head = row().w_full().gap(6.0).center_y().child(handle).child(
         text(block.kind_label())
             .font(type_::LABEL)
@@ -5938,16 +6712,34 @@ fn block_editor(
             .on_press(move |s: &mut State| s.toggle_block_pinned(section, index)),
         )
         .child(
-            danger_action(
+            busy_danger_action(
                 &format!("block-remove-{section}-{index}"),
-                "Entfernen",
+                if armed {
+                    "Wirklich entfernen?"
+                } else {
+                    "Entfernen"
+                },
+                if armed {
+                    "Block wirklich entfernen"
+                } else {
+                    "Block entfernen"
+                },
                 !busy,
+                false,
                 t,
                 dark,
             )
-            .label(format!("Block {} entfernen", index + 1))
+            .label(if armed {
+                format!("Block {} wirklich entfernen", index + 1)
+            } else {
+                format!("Block {} entfernen", index + 1)
+            })
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.remove_block(section, index);
+                let was_armed = s.board_block_remove_armed == Some((section, index));
+                s.request_remove_block(section, index);
+                if !was_armed {
+                    return;
+                }
                 let focus = match s.board_sections.get(section) {
                     Some(sec) if !sec.blocks.is_empty() => {
                         format!("block-text-{section}-{}", index.min(sec.blocks.len() - 1))
@@ -5959,6 +6751,24 @@ fn block_editor(
                 tx.focus(focus, false);
             }),
         );
+    if armed {
+        head = head.child(
+            action(
+                &format!("block-remove-cancel-{section}-{index}"),
+                "Abbrechen",
+                true,
+                false,
+                t,
+                dark,
+            )
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.cancel_remove_block(section, index);
+                focus_after(tx, format!("block-remove-{section}-{index}"));
+            }),
+        );
+    }
     let mut card = col()
         .key(format!("block-{section}-{index}"))
         .role("group")
@@ -5969,6 +6779,11 @@ fn block_editor(
         .radius(8.0)
         .fill(if drag_target { t.control_track } else { t.card })
         .on_key(move |s: &mut State, key: &KeyEvent, tx: &mut Tx| {
+            if key.key == Key::Escape && s.board_block_remove_armed == Some((section, index)) {
+                s.cancel_remove_block(section, index);
+                focus_after(tx, format!("block-remove-{section}-{index}"));
+                return true;
+            }
             if !s.handle_block_key(section, index, key) {
                 return false;
             }
@@ -6595,6 +7410,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         let pdf_a5 = pdf_url.clone();
         let pdf_a5_quer = pdf_url.clone();
         let pdf_letter = pdf_url.clone();
+        let pdf_letter_quer = pdf_url.clone();
         card = card
             .child(
                 text(url_text)
@@ -6633,11 +7449,13 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                             tx.copy(url_copy.clone());
                         }),
                     )
-                    .child(action("open-pdf", "PDF", true, false, t, dark).on_press(
-                        move |_s: &mut State, tx: &mut Tx| {
-                            let _ = tx.open_url(&pdf_url);
-                        },
-                    )),
+                    .child(
+                        action("open-pdf", "PDF herunterladen", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url(&pdf_url);
+                            },
+                        ),
+                    ),
             )
             // Explicit print variants: the default stays A4 portrait, every
             // other choice is a query on the same frozen stand.
@@ -6685,6 +7503,21 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                                 let _ = tx.open_url(&format!("{pdf_letter}?format=letter"));
                             },
                         ),
+                    )
+                    .child(
+                        action(
+                            "print-letter-quer",
+                            "Druck Letter quer",
+                            true,
+                            false,
+                            t,
+                            dark,
+                        )
+                        .on_press(move |_s: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url(&format!(
+                                "{pdf_letter_quer}?format=letter&orientation=landscape"
+                            ));
+                        }),
                     ),
             )
             .child(
@@ -7054,7 +7887,8 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
                             t,
                         )
                         .grow(1.0)
-                        .on_edit(|s: &mut State| &mut s.invitation_email);
+                        .on_edit(|s: &mut State| &mut s.invitation_email)
+                        .on_submit(|s: &mut State, _tx: &mut Tx| s.invite_guest());
                         if email_invalid {
                             email = email.invalid(true).described_by("invite-error");
                         }
@@ -7062,8 +7896,14 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
                     }),
             )
             .child(
-                action("invite", "Einladen", !state.invitation_busy, false, t, dark)
+                action("invite", "Einladungslink erstellen", !state.invitation_busy, false, t, dark)
                     .on_press(|s: &mut State| s.invite_guest()),
+            )
+            .child(
+                text("Der Link wird nicht per E-Mail verschickt – bitte selbst an die Person weitergeben.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
             ),
     );
     if let Some(error) = &state.invitation_error {
@@ -7165,6 +8005,8 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
                     } else {
                         "noch keine Rückmeldung".to_owned()
                     }
+                } else if entry.favorite_count() == 1 {
+                    "1 Favorit".to_owned()
                 } else {
                     format!("{} Favoriten", entry.favorite_count())
                 };
@@ -7256,9 +8098,15 @@ fn asset_label(state: &State, asset_id: &str, fallback: usize) -> String {
     format!("Bild {fallback}")
 }
 
-/// The date part of a stored timestamp, for display.
-pub(crate) fn date_only(value: &str) -> &str {
-    value.split('T').next().unwrap_or(value)
+/// The date part of a stored timestamp, in German order for display.
+pub(crate) fn date_only(value: &str) -> String {
+    let day = value.split('T').next().unwrap_or(value);
+    match day.split('-').collect::<Vec<_>>().as_slice() {
+        [year, month, date] if !year.is_empty() && !month.is_empty() && !date.is_empty() => {
+            format!("{date}.{month}.{year}")
+        }
+        _ => day.to_owned(),
+    }
 }
 
 // --- share banner ----------------------------------------------------------

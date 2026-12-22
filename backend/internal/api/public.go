@@ -104,9 +104,6 @@ type blockView struct {
 	// NoteInvalid marks the note field of a rejected save, so the page can
 	// point it at the German error message.
 	NoteInvalid bool
-	// Saved marks the picture whose selection was just stored; its status
-	// line takes the focus.
-	Saved bool
 	// Number is the 1-based position of the picture on the page. It names a
 	// picture without a caption, so labels stay distinct instead of every
 	// one reading "Bild".
@@ -227,7 +224,7 @@ func appendGallery(sv *sectionView, pictures []publication.Block, mediaURL func(
 		case k == 0 && shared != "":
 			caption = picture.Text
 		case shared != "":
-			alt = shared
+			alt = fmt.Sprintf("Galeriebild %d von %d: %s", k+1, total, shared)
 		case total > 1:
 			alt = fmt.Sprintf("Galeriebild %d von %d", k+1, total)
 		default:
