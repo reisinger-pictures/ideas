@@ -29,6 +29,10 @@ type directingPlanRequest struct {
 	Constraints []string `json:"constraints"`
 	Exclusions  []string `json:"exclusions"`
 	Instruction string   `json:"instruction"`
+	// AI asks for a model draft. It is opt-in: the plan itself is always
+	// derived locally, and idea text only leaves the server when the user
+	// asked for it.
+	AI bool `json:"ai"`
 }
 
 // createDirectingPlan composes a directing plan from a selection. Ideas are
@@ -123,7 +127,7 @@ func (s *Server) createDirectingPlan(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	if s.cfg.AI.Enabled() {
+	if req.AI && s.cfg.AI.Enabled() {
 		if allOwned {
 			plan = s.withPlanDraft(r.Context(), build, plan)
 		} else {

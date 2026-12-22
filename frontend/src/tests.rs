@@ -2503,7 +2503,7 @@ fn board_publish_shows_links_and_revoke_hides_them() {
     press(&mut rt, "publication-more");
     press(&mut rt, "revoke");
     assert!(rt.state.board_busy);
-    assert!(rt.state.apply_revoked(1, Ok(())));
+    assert!(rt.state.apply_revoked(1, "pub_1", Ok(())));
     assert!(rt.state.publication.is_none());
     assert!(rt.state.publication_revoked);
 }

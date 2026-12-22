@@ -176,6 +176,7 @@ func TestDirectingPlanDoesNotSendSharedIdeasToAI(t *testing.T) {
 
 	resp := a.jsonRequest(bob, http.MethodPost, "/api/directing-plans", map[string]any{
 		"idea_ids": []string{id},
+		"ai":       true,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("plan status = %d: %s", resp.StatusCode, body(t, resp))
@@ -251,6 +252,7 @@ func TestDirectingPlanUsesModelDraft(t *testing.T) {
 
 	resp := a.jsonRequest(alice, http.MethodPost, "/api/directing-plans", map[string]any{
 		"idea_ids": []string{first, second},
+		"ai":       true,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("plan status = %d: %s", resp.StatusCode, body(t, resp))
@@ -286,6 +288,7 @@ func TestDirectingPlanDiscardsInvalidModelDraft(t *testing.T) {
 
 	resp := a.jsonRequest(alice, http.MethodPost, "/api/directing-plans", map[string]any{
 		"idea_ids": []string{idea},
+		"ai":       true,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("plan status = %d: %s", resp.StatusCode, body(t, resp))
@@ -300,6 +303,37 @@ func TestDirectingPlanDiscardsInvalidModelDraft(t *testing.T) {
 	steps := stepsOf(t, plan)
 	if steps[0].(map[string]any)["idea_id"] != idea {
 		t.Fatalf("fallback plan lost the selection: %+v", steps)
+	}
+}
+
+// Without the explicit opt-in the configured provider is never asked: idea
+// text must not leave the server on a plain plan request.
+func TestDirectingPlanStaysRuleBasedWithoutOptIn(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected", http.StatusTeapot)
+	}))
+	defer srv.Close()
+	a := newTestAppWith(t, func(c *config.Config) {
+		c.AI.BaseURL = srv.URL
+		c.AI.Model = "test-model"
+	})
+	alice := a.login("alice@example.test")
+	idea := a.createIdea(alice, "Strand")["id"].(string)
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/directing-plans", map[string]any{
+		"idea_ids": []string{idea},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("plan status = %d: %s", resp.StatusCode, body(t, resp))
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("provider called %d times without opt-in", calls.Load())
+	}
+	plan := planOf(t, decode(t, resp))
+	if plan["ai"] != false {
+		t.Fatalf("ai = %v, want a rule-based plan", plan["ai"])
 	}
 }
 

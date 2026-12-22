@@ -1924,6 +1924,8 @@ pub struct PlanRequest {
     pub constraints: Vec<String>,
     pub exclusions: Vec<String>,
     pub instruction: String,
+    /// Asks for a model draft; the plan itself is always rule-based.
+    pub ai: bool,
 }
 
 impl PlanRequest {
@@ -1933,6 +1935,7 @@ impl PlanRequest {
             entry("constraints", strings_value(&self.constraints)),
             entry("exclusions", strings_value(&self.exclusions)),
             entry("instruction", Value::String(self.instruction.clone())),
+            entry("ai", Value::Bool(self.ai)),
         ])
     }
 }
@@ -2275,11 +2278,13 @@ mod tests {
             constraints: vec!["Goldene Stunde".to_owned()],
             exclusions: vec!["keine Drohne".to_owned()],
             instruction: "Ruhig".to_owned(),
+            ai: true,
         };
         let json = to_json(&request.to_value()).expect("json");
         assert!(json.contains(r#""idea_ids":["idea_1","idea_2"]"#));
         assert!(json.contains(r#""constraints":["Goldene Stunde"]"#));
         assert!(json.contains(r#""instruction":"Ruhig""#));
+        assert!(json.contains(r#""ai":true"#));
     }
 
     #[test]

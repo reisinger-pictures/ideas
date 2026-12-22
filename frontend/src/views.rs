@@ -1152,7 +1152,9 @@ fn capture_card(state: &State, t: Theme, dark: bool) -> El {
 
 /// The stored offline draft: restore or delete it.
 fn draft_offer(state: &State, t: Theme, dark: bool) -> El {
-    let label = if !state.share_online {
+    let label = if !state.draft_stored {
+        "Der Browser blockiert den Speicher – der Entwurf bleibt nur bis zum Schließen erhalten."
+    } else if !state.share_online {
         "Offline-Entwurf gespeichert – er wird bei Verbindung wieder angeboten."
     } else if state.draft_restored {
         "Entwurf wiederhergestellt – noch nicht gespeichert."
@@ -1578,6 +1580,32 @@ fn plan_view(state: &State, t: Theme, dark: bool) -> El {
                 )
                 .on_edit(|s: &mut State| &mut s.plan_instruction),
             )
+            .child(
+                el().key("plan-ai")
+                    .role("checkbox")
+                    .label("KI-Vorschlag verwenden")
+                    .checked(state.plan_ai)
+                    .focusable(true)
+                    .press_on_return()
+                    .w_full()
+                    .padding(8.0)
+                    .radius(10.0)
+                    .fill(if state.plan_ai { t.control_track } else { t.card })
+                    .on_press(|s: &mut State| s.toggle_plan_ai())
+                    .child(
+                        text(if state.plan_ai {
+                            "✓ KI-Vorschlag verwenden"
+                        } else {
+                            "KI-Vorschlag verwenden"
+                        })
+                        .font(type_::LABEL)
+                        .color(t.text),
+                    ),
+            )
+            .child(caption(
+                "Mit KI werden Titel, Beschreibung und Tags der ausgewählten Ideen an den eingerichteten KI-Anbieter gesendet. Ohne KI entsteht der Plan rein regelbasiert.",
+                t,
+            ))
             .child(
                 busy_action(
                     "plan-create",
@@ -6583,7 +6611,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         action("open-url", "Gästeansicht", true, false, t, dark).on_press(
                             move |_s: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url_same_tab(&url_open);
+                                let _ = tx.open_url(&url_open);
                             },
                         ),
                     )
@@ -6607,7 +6635,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     )
                     .child(action("open-pdf", "PDF", true, false, t, dark).on_press(
                         move |_s: &mut State, tx: &mut Tx| {
-                            let _ = tx.open_url_same_tab(&pdf_url);
+                            let _ = tx.open_url(&pdf_url);
                         },
                     )),
             )
@@ -6622,14 +6650,14 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         action("print-a4", "Druck A4", true, false, t, dark).on_press(
                             move |_s: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url_same_tab(&pdf_a4);
+                                let _ = tx.open_url(&pdf_a4);
                             },
                         ),
                     )
                     .child(
                         action("print-a4-quer", "Druck A4 quer", true, false, t, dark).on_press(
                             move |_s: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url_same_tab(&format!(
+                                let _ = tx.open_url(&format!(
                                     "{pdf_a4_quer}?format=a4&orientation=landscape"
                                 ));
                             },
@@ -6638,14 +6666,14 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         action("print-a5", "Druck A5", true, false, t, dark).on_press(
                             move |_s: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url_same_tab(&format!("{pdf_a5}?format=a5"));
+                                let _ = tx.open_url(&format!("{pdf_a5}?format=a5"));
                             },
                         ),
                     )
                     .child(
                         action("print-a5-quer", "Druck A5 quer", true, false, t, dark).on_press(
                             move |_s: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url_same_tab(&format!(
+                                let _ = tx.open_url(&format!(
                                     "{pdf_a5_quer}?format=a5&orientation=landscape"
                                 ));
                             },
@@ -6654,8 +6682,7 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                     .child(
                         action("print-letter", "Druck Letter", true, false, t, dark).on_press(
                             move |_s: &mut State, tx: &mut Tx| {
-                                let _ =
-                                    tx.open_url_same_tab(&format!("{pdf_letter}?format=letter"));
+                                let _ = tx.open_url(&format!("{pdf_letter}?format=letter"));
                             },
                         ),
                     ),
@@ -6723,6 +6750,34 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                 );
             }
         }
+    }
+
+    // A failed load is said out loud: silence would read as "no active links".
+    if let Load::Failed(message) = &state.publications {
+        card = card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(format!(
+                        "Aktive Links konnten nicht geladen werden: {message}"
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+                )
+                .child(
+                    action(
+                        "reload-publications",
+                        "Erneut laden",
+                        !state.board_busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.load_publications()),
+                ),
+        );
     }
 
     // Personal invitations belong to one stand: the newest active link (or
@@ -7135,10 +7190,20 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
                     );
                 for (index, selection) in entry.decisions().enumerate() {
                     let label = asset_label(state, &selection.asset_id, index + 1);
-                    let line = if selection.note.trim().is_empty() {
-                        format!("{label}: Favorit")
+                    // Favourite and note are independent answers: a note must
+                    // never hide the favourite flag.
+                    let mut parts: Vec<String> = Vec::new();
+                    if selection.favorite {
+                        parts.push("Favorit".to_owned());
+                    }
+                    let note = selection.note.trim();
+                    if !note.is_empty() {
+                        parts.push(note.to_owned());
+                    }
+                    let line = if parts.is_empty() {
+                        label
                     } else {
-                        format!("{label}: {}", selection.note.trim())
+                        format!("{label}: {}", parts.join(" · "))
                     };
                     decided =
                         decided.child(text(line).font(type_::LABEL).color(t.text_secondary).wrap());
@@ -7154,20 +7219,41 @@ fn invitation_panel(state: &State, t: Theme, dark: bool) -> El {
 /// feedback only carries asset ids; the owner reads them as picture names.
 /// Without a caption the running number keeps the labels distinct instead of
 /// every line reading "Bild".
-fn asset_label(state: &State, asset_id: &str, number: usize) -> String {
+fn asset_label(state: &State, asset_id: &str, fallback: usize) -> String {
     if let Load::Ready(board) = &state.board {
+        // Number in the published order, not in the guest's answer list: the
+        // owner must find the picture the guest actually meant.
+        let mut number = 0;
         for section in &board.sections {
             for block in &section.blocks {
-                if block.asset_id == asset_id {
-                    let caption = block.text.trim();
-                    if !caption.is_empty() {
-                        return caption.to_owned();
+                let gallery = block.asset_ids.len() > 1;
+                let ids: Vec<&str> = if block.asset_ids.is_empty() {
+                    (!block.asset_id.is_empty())
+                        .then_some(block.asset_id.as_str())
+                        .into_iter()
+                        .collect()
+                } else {
+                    block.asset_ids.iter().map(String::as_str).collect()
+                };
+                for id in ids {
+                    number += 1;
+                    if id == asset_id {
+                        let caption = block.text.trim();
+                        return if caption.is_empty() {
+                            format!("Bild {number}")
+                        } else if gallery {
+                            // A gallery shares one caption; the number keeps
+                            // its members apart.
+                            format!("{caption} ({number})")
+                        } else {
+                            caption.to_owned()
+                        };
                     }
                 }
             }
         }
     }
-    format!("Bild {number}")
+    format!("Bild {fallback}")
 }
 
 /// The date part of a stored timestamp, for display.
