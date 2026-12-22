@@ -8,9 +8,9 @@ use rune::{
 
 use crate::models::{
     Asset, BLOCK_DISPLAYS, BOARD_TEMPLATES, Board, COMMENT_FIELDS, DirectingPlan, Grant, Idea,
-    LinkCandidate, Load, PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route, STATUS_EDIT,
-    STATUS_FILTERS, Session, Source, format_price_cents, percent_encode, prep_groups, split_tags,
-    status_label, template_label,
+    IdeaComment, LinkCandidate, Load, PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route,
+    STATUS_EDIT, STATUS_FILTERS, Session, Source, format_price_cents, percent_encode, prep_groups,
+    split_tags, status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -468,7 +468,16 @@ fn error_card(key: &str, message: &str, retry: Option<El>, t: Theme, dark: bool)
     card
 }
 
-fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: bool) -> El {
+/// The surface, text and accessible name shared by the action variants.
+fn action_surface(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    enabled: bool,
+    primary: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
     let fill = if !enabled {
         t.control_off
     } else if primary {
@@ -485,13 +494,35 @@ fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: 
     };
     el().key(key)
         .role("button")
-        .label(label)
-        .disabled(!enabled)
+        .label(accessible)
         .px(14.0)
         .py(10.0)
         .radius(10.0)
         .fill(fill)
         .child(text(label.to_owned()).font(type_::LABEL).color(ink))
+}
+
+fn action(key: &str, label: &str, enabled: bool, primary: bool, t: Theme, dark: bool) -> El {
+    action_surface(key, label, label, enabled, primary, t, dark).disabled(!enabled)
+}
+
+/// A control that stays in the focus order while its own request runs:
+/// `aria_disabled` tells assistive tech instead of dropping keyboard focus,
+/// and the press handler ignores extra presses.
+fn busy_surface_action(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    busy: bool,
+    primary: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    action_surface(key, label, accessible, !busy, primary, t, dark)
+        .aria_disabled(busy)
+        .busy(busy)
+        .focusable(true)
+        .press_on_return()
 }
 
 fn chip(key: &str, label: &str, active: bool, t: Theme, dark: bool) -> El {
@@ -2133,7 +2164,9 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
                 content
                     .child(prep_section(state, detail, t, dark))
                     .child(ai_results_section(detail, t, dark))
+                    .child(idea_comments_section(state, detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
+                    .child(portal_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark))
                     .child(takeaways_section(detail, t)),
             );
@@ -2144,9 +2177,10 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
 
 fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
     let owner = detail.is_owner();
+    let can_edit = detail.can_edit();
     let dirty = state.detail_dirty();
     let mut title_row = row().w_full().gap(8.0).center_y();
-    title_row = if owner {
+    title_row = if can_edit {
         title_row.child(
             headline_field(
                 &state.detail_title,
@@ -2160,8 +2194,8 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             .on_input_change(|s: &mut State, _tx: &mut Tx| s.note_detail_edit()),
         )
     } else {
-        // A granted reader gets plain text: no field that would suggest an
-        // edit and silently fail on save.
+        // A reader or commenter gets plain text: no field that would suggest
+        // an edit and silently fail on save.
         title_row.child(
             text(detail.idea.title.clone())
                 .key("detail-title-readonly")
@@ -2172,7 +2206,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .shrink(),
         )
     };
-    if owner {
+    if can_edit {
         title_row = title_row.child(
             chip(
                 "favorite",
@@ -2192,7 +2226,7 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
             }),
         );
     }
-    let note = if owner {
+    let note = if can_edit {
         field(
             &state.detail_body,
             "detail-body",
@@ -2231,12 +2265,12 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                 .child(caption("Notiz", t))
                 .child(note),
         );
-    if owner {
+    if can_edit {
         // The save state belongs next to what it describes, not at the end.
         card = card.child(save_indicator(state, t, dark));
     }
 
-    if owner {
+    if can_edit {
         // Only the current status shows; the full set opens on demand.
         let mut status_row = row().w_full().gap(6.0).flex_wrap();
         for (value, label) in STATUS_EDIT {
@@ -2284,23 +2318,25 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
     }
 
     let mut actions = row().w_full().gap(8.0).flex_wrap().center_y();
+    if can_edit {
+        actions = actions.child(
+            action(
+                "detail-save",
+                if state.detail_busy {
+                    "Speichert …"
+                } else {
+                    "Speichern"
+                },
+                dirty && !state.detail_busy,
+                true,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.save_detail()),
+        );
+    }
     if owner {
         actions = actions
-            .child(
-                action(
-                    "detail-save",
-                    if state.detail_busy {
-                        "Speichert …"
-                    } else {
-                        "Speichern"
-                    },
-                    dirty && !state.detail_busy,
-                    true,
-                    t,
-                    dark,
-                )
-                .on_press(|s: &mut State| s.save_detail()),
-            )
             .child(
                 action(
                     "detail-archive",
@@ -2330,9 +2366,10 @@ fn detail_editor(state: &State, detail: &crate::models::IdeaDetail, t: Theme, da
                     focus_after(tx, "board-title");
                 }),
             );
-    } else {
+    }
+    if !can_edit {
         actions = actions.child(
-            text("Geteilte Idee – nur lesbar")
+            text(detail.role_label().to_owned())
                 .key("reader-note")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
@@ -3905,8 +3942,155 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
     block
 }
 
-/// The polite status line of the preparation: armed, running, saved, deleted
-/// or cancelled. Only its text changes, so a reader keeps the region.
+fn idea_comments_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if state.idea_comment_busy {
+        return "Wird gesendet …".to_owned();
+    }
+    let Some(notice) = &state.idea_comment_notice else {
+        return String::new();
+    };
+    match detail.idea_comments.len() {
+        1 => format!("{notice} 1 Kommentar."),
+        n => format!("{notice} {n} Kommentare."),
+    }
+}
+
+/// The collaboration discussion. Every account with access reads it; only a
+/// comment-capable grant (or the owner) gets the composer.
+fn idea_comments_section(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let can_comment = detail.can_comment();
+    if detail.idea_comments.is_empty() && !can_comment {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .key("idea-comments")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text(format!("Kommentare ({})", detail.idea_comments.len()))
+                .key("idea-comments-heading")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Sichtbar für alle Konten mit Zugriff auf diese Idee.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        // Persistent: only its text changes, so a reader announces sending,
+        // the saved comment and the new count without losing the region.
+        .child(
+            el().key("idea-comments-status")
+                .role("status")
+                .w_full()
+                .child(
+                    text(idea_comments_status(state, detail))
+                        .key("idea-comments-status-text")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    if detail.idea_comments.is_empty() {
+        section = section.child(
+            text("Noch keine Kommentare.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for comment in &detail.idea_comments {
+        section = section.child(idea_comment_row(comment, t));
+    }
+    if can_comment {
+        let can_send = !state.idea_comment_busy && !state.idea_comment_draft.text.trim().is_empty();
+        let send = if state.idea_comment_busy {
+            busy_surface_action(
+                "idea-comment-send",
+                "Kommentar senden",
+                "Kommentar senden",
+                true,
+                true,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                "idea-comment-send",
+                "Kommentar senden",
+                can_send,
+                true,
+                t,
+                dark,
+            )
+        };
+        let mut add = col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                field(
+                    &state.idea_comment_draft,
+                    "idea-comment-input",
+                    "Kommentar",
+                    "Was möchtest du ergänzen?",
+                    true,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.idea_comment_draft),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(if state.idea_comment_busy {
+                            "Wird gesendet …"
+                        } else {
+                            ""
+                        })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                    )
+                    .child(send.on_press(|s: &mut State| s.add_idea_comment())),
+            );
+        if let Some(error) = &state.idea_comment_error {
+            add = add.child(error_line(error, dark));
+        }
+        section = section.child(add);
+    }
+    section
+}
+
+fn idea_comment_row(comment: &IdeaComment, t: Theme) -> El {
+    col()
+        .key(format!("idea-comment-{}", comment.id))
+        .w_full()
+        .gap(2.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            text(comment.author_email.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            text(comment.body.clone())
+                .font(type_::BODY)
+                .color(t.text)
+                .wrap(),
+        )
+}
+
 fn prep_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
     if let Some(id) = &state.prep_delete_busy {
         return match detail.prep.iter().find(|item| &item.id == id) {
@@ -4346,14 +4530,18 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
         .gap(6.0)
         .py(6.0)
         .child(
-            text(format!("Lesefreigaben ({active})"))
+            text(format!("Freigaben ({active})"))
                 .font(type_::TITLE)
                 .color(t.text),
         )
         .child(
-            text("Freigegebene Konten dürfen diese Idee lesen.".to_owned())
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            text(
+                "Freigegebene Konten dürfen diese Idee lesen, kommentieren oder bearbeiten. \
+                 Eine erneute Freigabe per E-Mail ändert die Rechte."
+                    .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary),
         );
     if detail.grants.is_empty() {
         section = section.child(
@@ -4379,6 +4567,52 @@ fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, d
                 t,
             )
             .on_edit(|s: &mut State| &mut s.grant_email),
+        )
+        .child(
+            row()
+                .key("grant-capabilities")
+                .role("group")
+                .label("Rechte")
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    text("Rechte")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        // The group already carries this name for assistive tech.
+                        .a11y_hidden(),
+                )
+                .child(
+                    chip(
+                        "grant-capability-read",
+                        "Lesen",
+                        state.grant_capability == "read",
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.set_grant_capability("read")),
+                )
+                .child(
+                    chip(
+                        "grant-capability-comment",
+                        "Kommentieren",
+                        state.grant_capability == "comment",
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.set_grant_capability("comment")),
+                )
+                .child(
+                    chip(
+                        "grant-capability-edit",
+                        "Bearbeiten",
+                        state.grant_capability == "edit",
+                        t,
+                        dark,
+                    )
+                    .on_press(|s: &mut State| s.set_grant_capability("edit")),
+                ),
         )
         .child(
             row()
@@ -4430,14 +4664,11 @@ fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
                 .shrink()
                 .child(text(grant.label()).font(type_::BODY).color(t.text))
                 .child(
-                    text(
-                        if grant.is_active() {
-                            "Lesezugriff"
-                        } else {
-                            "Zurückgezogen"
-                        }
-                        .to_owned(),
-                    )
+                    text(if grant.is_active() {
+                        format!("Zugriff: {}", grant.capability_label())
+                    } else {
+                        "Zurückgezogen".to_owned()
+                    })
                     .font(type_::LABEL)
                     .color(t.text_secondary),
                 ),
@@ -4461,6 +4692,336 @@ fn grant_row(state: &State, grant: &Grant, t: Theme, dark: bool) -> El {
         );
     }
     line
+}
+
+/// Progress and last answer of the portal section, announced politely.
+fn portal_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if let Some(busy) = &state.portal_busy {
+        if busy == "shooting" {
+            return "Shooting wird verknüpft …".to_owned();
+        }
+        if let Some(id) = busy.strip_prefix("shooting-remove:") {
+            return match detail.shootings.iter().find(|s| s.id == id) {
+                Some(shooting) => format!("Shooting „{}“ wird entfernt …", shooting.label()),
+                None => "Shooting wird entfernt …".to_owned(),
+            };
+        }
+        if let Some(id) = busy.strip_prefix("finished:") {
+            return match detail.assets.iter().find(|asset| asset.id == id) {
+                Some(asset) => format!("„{}“ wird als fertig markiert …", asset.display_name()),
+                None => "Fertige Bilder werden aktualisiert …".to_owned(),
+            };
+        }
+        if let Some(target) = busy.strip_prefix("handoff:") {
+            return format!(
+                "Übergabe an {} wird vorbereitet …",
+                crate::models::handoff_target_label(target)
+            );
+        }
+        if let Some(id) = busy.strip_prefix("deliver:") {
+            return match detail.handoffs.iter().find(|h| h.id == id) {
+                Some(handoff) => format!(
+                    "Übergabe an {} läuft …",
+                    crate::models::handoff_target_label(&handoff.target)
+                ),
+                None => "Übergabe läuft …".to_owned(),
+            };
+        }
+    }
+    state.portal_notice.clone().unwrap_or_default()
+}
+
+/// Private shooting context and the audited handoff of the idea. Only the
+/// owner ever sees this section.
+fn portal_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    if !detail.is_owner() {
+        return col().gap(0.0);
+    }
+    let busy = state.portal_busy.as_deref();
+    let mut section = col()
+        .key("portal")
+        .w_full()
+        .gap(8.0)
+        .py(6.0)
+        .child(
+            text("Shootings und Übergabe")
+                .key("portal-heading")
+                .role("heading")
+                .level(2)
+                .focusable(true)
+                // A focus target after a removed control, not an extra Tab stop.
+                .tab_index(-1)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Shootings und fertige Bilder sind privat und nur für dich sichtbar. Eine Übergabe prüft Berechtigung und Freigabe erneut.".to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        // Persistent: only its text changes, so a reader announces progress
+        // and the last answer without losing the region.
+        .child(
+            el().key("portal-status").role("status").w_full().child(
+                text(portal_status(state, detail))
+                    .key("portal-status-text")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+
+    if detail.shootings.is_empty() {
+        section = section.child(
+            text("Noch kein Shooting verknüpft.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for shooting in &detail.shootings {
+        let id = shooting.id.clone();
+        let removing = busy == Some(format!("shooting-remove:{}", shooting.id).as_str());
+        let name = shooting.label();
+        let accessible = format!("Shooting entfernen: {name}");
+        let control = if removing {
+            busy_danger_action(
+                &format!("shooting-remove-{}", shooting.id),
+                "Wird entfernt …",
+                &accessible,
+                false,
+                true,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                &format!("shooting-remove-{}", shooting.id),
+                "Entfernen",
+                busy.is_none(),
+                false,
+                t,
+                dark,
+            )
+            .label(accessible)
+        };
+        section = section.child(
+            row()
+                .key(format!("shooting-{}", shooting.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(name).font(type_::BODY).color(t.text).grow(1.0))
+                .child(control.on_press(move |s: &mut State| s.remove_shooting(&id))),
+        );
+    }
+    let adding = busy == Some("shooting");
+    let add = if adding {
+        busy_surface_action(
+            "shooting-add",
+            "Wird verknüpft …",
+            "Shooting verknüpfen",
+            true,
+            true,
+            t,
+            dark,
+        )
+    } else {
+        action(
+            "shooting-add",
+            "Verknüpfen",
+            busy.is_none() && !state.shooting_title.text.trim().is_empty(),
+            true,
+            t,
+            dark,
+        )
+    };
+    section = section.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                field(
+                    &state.shooting_title,
+                    "shooting-title",
+                    "Shooting",
+                    "z. B. Strand am Morgen",
+                    true,
+                    t,
+                )
+                .grow(1.0)
+                .on_edit(|s: &mut State| &mut s.shooting_title),
+            )
+            .child(add.on_press(|s: &mut State| s.add_shooting())),
+    );
+
+    section = section.child(
+        text(format!(
+            "Fertige Bilder ({})",
+            detail.finished_asset_ids.len()
+        ))
+        .key("finished-heading")
+        .role("heading")
+        .level(3)
+        .font(type_::BODY)
+        .color(t.text),
+    );
+    for asset in detail.assets.iter().filter(|asset| asset.kind == "image") {
+        let id = asset.id.clone();
+        let finished = detail.finished_asset_ids.contains(&asset.id);
+        let toggling = busy == Some(format!("finished:{}", asset.id).as_str());
+        let name = asset.display_name().to_owned();
+        let accessible = if finished {
+            format!("Fertig-Markierung für „{name}“ aufheben")
+        } else {
+            format!("„{name}“ als fertig markieren")
+        };
+        // The visible name stays stable while the request runs; aria-busy and
+        // the status region report it instead of a bare "…".
+        let control = if toggling {
+            busy_surface_action(
+                &format!("finished-{}", asset.id),
+                if finished { "Fertig ✓" } else { "Als fertig" },
+                &accessible,
+                true,
+                finished,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                &format!("finished-{}", asset.id),
+                if finished { "Fertig ✓" } else { "Als fertig" },
+                busy.is_none(),
+                finished,
+                t,
+                dark,
+            )
+            .label(accessible)
+        };
+        section = section.child(
+            row()
+                .key(format!("finished-row-{}", asset.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(name)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(control.on_press(move |s: &mut State| s.set_finished_asset(&id, !finished))),
+        );
+    }
+
+    section = section.child(
+        text("Übergabe")
+            .key("handoff-heading")
+            .role("heading")
+            .level(3)
+            .font(type_::BODY)
+            .color(t.text),
+    );
+    let mut targets = row().key("handoff-targets").w_full().gap(8.0).flex_wrap();
+    for target in crate::models::HANDOFF_TARGETS {
+        let preparing = busy == Some(format!("handoff:{target}").as_str());
+        let target_label = crate::models::handoff_target_label(target);
+        let accessible = format!("Übergabe vorbereiten: {target_label}");
+        let control = if preparing {
+            busy_surface_action(
+                &format!("handoff-{target}"),
+                "Wird vorbereitet …",
+                &accessible,
+                true,
+                false,
+                t,
+                dark,
+            )
+        } else {
+            action(
+                &format!("handoff-{target}"),
+                target_label,
+                busy.is_none(),
+                false,
+                t,
+                dark,
+            )
+            .label(accessible)
+        };
+        targets = targets.child(control.on_press(move |s: &mut State| s.prepare_handoff(target)));
+    }
+    section = section.child(targets);
+
+    for handoff in &detail.handoffs {
+        let id = handoff.id.clone();
+        let delivering = busy == Some(format!("deliver:{}", handoff.id).as_str());
+        let target_label = crate::models::handoff_target_label(&handoff.target);
+        let image_count = match handoff.assets.len() {
+            1 => "1 Bild".to_owned(),
+            n => format!("{n} Bilder"),
+        };
+        let mut info = col()
+            .gap(2.0)
+            .grow(1.0)
+            .shrink()
+            .child(
+                text(format!("{} · {}", target_label, handoff.status_label()))
+                    .font(type_::BODY)
+                    .color(t.text),
+            )
+            .child(
+                text(image_count.as_str())
+                    .key(format!("handoff-count-{}", handoff.id))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        if let Some(hint) = handoff.blocked_hint() {
+            info = info.child(
+                text(hint.to_owned())
+                    .font(type_::LABEL)
+                    .color(accent(2, dark))
+                    .wrap(),
+            );
+        }
+        let mut line = row()
+            .key(format!("handoff-{}", handoff.id))
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(info);
+        if handoff.is_prepared() {
+            let accessible = format!("Übergabe an {target_label} für {image_count} starten");
+            let control = if delivering {
+                busy_surface_action(
+                    &format!("handoff-deliver-{}", handoff.id),
+                    "Wird übergeben …",
+                    &accessible,
+                    true,
+                    true,
+                    t,
+                    dark,
+                )
+            } else {
+                action(
+                    &format!("handoff-deliver-{}", handoff.id),
+                    "Übergeben",
+                    busy.is_none(),
+                    true,
+                    t,
+                    dark,
+                )
+                .label(accessible)
+            };
+            line = line.child(control.on_press(move |s: &mut State| s.deliver_handoff(&id)));
+        }
+        section = section.child(line);
+    }
+    if let Some(error) = &state.portal_error {
+        section = section.child(error_line(error, dark));
+    }
+    section
 }
 
 fn sources_section(detail: &crate::models::IdeaDetail, t: Theme, _dark: bool) -> El {

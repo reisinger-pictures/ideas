@@ -56,6 +56,14 @@ impl ApiError {
                 "not_found" => {
                     "Der Eintrag wurde nicht gefunden oder ist nicht mehr verfügbar.".to_owned()
                 }
+                "asset_blocked" => {
+                    "Ein Bild ist gesperrt oder wurde entfernt. Die Übergabe wurde abgelehnt."
+                        .to_owned()
+                }
+                "invalid_target" => "Dieses Übergabeziel gibt es nicht.".to_owned(),
+                "no_material" => "Diese Idee hat noch kein Bild für die Übergabe.".to_owned(),
+                "not_image" => "Nur Bilder können übergeben werden.".to_owned(),
+                "not_prepared" => "Diese Übergabe ist nicht mehr vorbereitet.".to_owned(),
                 "too_large" => "Die Datei ist zu groß.".to_owned(),
                 "unsupported" => "Dieser Dateityp wird nicht unterstützt.".to_owned(),
                 _ if message.is_empty() => "Die Anfrage wurde abgelehnt.".to_owned(),
@@ -213,11 +221,47 @@ mod web {
     use crate::bridge;
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, DirectingPlan,
-        FromJson, Grant, INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job,
-        LayoutSettings, LinkStatus, Me, MoodboardPlan, PendingShare, PlanRequest, PrepItem,
-        Published, TRANSCRIPT_KIND, entry, object, to_json,
+        FromJson, Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail,
+        InvitationFeedback, Invited, Job, LayoutSettings, LinkStatus, Me, MoodboardPlan,
+        PendingShare, PlanRequest, PrepItem, Published, Shooting, TRANSCRIPT_KIND, entry, object,
+        to_json,
     };
+    use rune::Tx;
     use rune::rune_json::Value;
+
+    #[derive(Default)]
+    struct ShootingEnvelope {
+        shooting: Shooting,
+    }
+
+    impl FromJson for ShootingEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                shooting: value
+                    .get("shooting")
+                    .map(Shooting::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct HandoffEnvelope {
+        handoff: Handoff,
+    }
+
+    impl FromJson for HandoffEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                handoff: value
+                    .get("handoff")
+                    .map(Handoff::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
 
     #[derive(Default)]
     struct IdeasEnvelope {
@@ -383,6 +427,23 @@ mod web {
                 job: value
                     .get("job")
                     .map(Job::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CommentEnvelope {
+        comment: IdeaComment,
+    }
+
+    impl FromJson for CommentEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                comment: value
+                    .get("comment")
+                    .map(IdeaComment::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -878,6 +939,30 @@ mod web {
         });
     }
 
+    /// Stores one collaboration comment; the server decides whether the
+    /// grant allows it.
+    pub fn add_idea_comment(state: &mut State, idea_id: &str, body: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.idea_comment_seq;
+        let path = format!("/api/ideas/{idea_id}/comments");
+        let Ok(body) = to_json(&object([entry("body", Value::String(body.to_owned()))])) else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<IdeaComment, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<CommentEnvelope>(&raw).map(|answer| answer.comment),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_idea_comment(seq, result));
+        });
+    }
+
     pub fn approve_yellow(state: &mut State, asset_id: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
@@ -929,7 +1014,7 @@ mod web {
         });
     }
 
-    pub fn create_grant(state: &mut State, idea_id: &str, email: &str) {
+    pub fn create_grant(state: &mut State, idea_id: &str, email: &str, capability: &str) {
         let Some(handle) = state.handle.clone() else {
             return;
         };
@@ -937,7 +1022,10 @@ mod web {
             return;
         };
         let seq = state.grant_seq;
-        let body = object([entry("email", Value::String(email.to_owned()))]);
+        let body = object([
+            entry("email", Value::String(email.to_owned())),
+            entry("capability", Value::String(capability.to_owned())),
+        ]);
         let Ok(body) = to_json(&body) else {
             return;
         };
@@ -968,6 +1056,150 @@ mod web {
                 .await
                 .map(|_| ());
             handle.update_if(move |s, _| s.apply_grant_revoked(seq, &answer_id, result));
+        });
+    }
+
+    /// Moves focus to the control that replaced the pressed portal one, as
+    /// the views do: only a keyboard-driven action draws the ring, and an
+    /// offscreen target is revealed first.
+    fn focus_portal(state: &mut State, tx: &mut Tx) {
+        if let Some(key) = state.take_portal_focus() {
+            let ring = tx.focus_visible();
+            tx.scroll_into_view(key.as_str());
+            tx.focus_when_shown(key, ring);
+        }
+    }
+
+    pub fn create_idea_shooting(state: &mut State, idea_id: &str, title: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.portal_seq;
+        let body = object([entry("title", Value::String(title.to_owned()))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/ideas/{idea_id}/shootings");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Shooting, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<ShootingEnvelope>(&raw).map(|answer| answer.shooting),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_shooting_added(seq, result));
+        });
+    }
+
+    pub fn unlink_shooting(state: &mut State, idea_id: &str, shooting_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.portal_seq;
+        let shooting_id = shooting_id.to_owned();
+        let answer_id = shooting_id.clone();
+        let path = format!("/api/ideas/{idea_id}/shootings/{shooting_id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, tx| {
+                let applied = s.apply_shooting_removed(seq, &answer_id, result);
+                if applied {
+                    focus_portal(s, tx);
+                }
+                applied
+            });
+        });
+    }
+
+    pub fn set_finished_asset(state: &mut State, idea_id: &str, asset_id: &str, finished: bool) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.portal_seq;
+        let asset_id = asset_id.to_owned();
+        let answer_id = asset_id.clone();
+        let (method, path) = if finished {
+            ("POST", format!("/api/ideas/{idea_id}/finished-assets"))
+        } else {
+            (
+                "DELETE",
+                format!("/api/ideas/{idea_id}/finished-assets/{asset_id}"),
+            )
+        };
+        let body = if finished {
+            match to_json(&object([entry("asset_id", Value::String(asset_id))])) {
+                Ok(body) => Some(body),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send(method, &path, Some(&csrf), body, None)
+                .await
+                .map(|_| ());
+            handle
+                .update_if(move |s, _| s.apply_finished_changed(seq, &answer_id, finished, result));
+        });
+    }
+
+    pub fn prepare_handoff(state: &mut State, idea_id: &str, target: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.portal_seq;
+        let body = object([entry("target", Value::String(target.to_owned()))]);
+        let Ok(body) = to_json(&body) else {
+            return;
+        };
+        let path = format!("/api/ideas/{idea_id}/handoffs");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Handoff, ApiError> =
+                match send("POST", &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<HandoffEnvelope>(&raw).map(|answer| answer.handoff),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_handoff_prepared(seq, result));
+        });
+    }
+
+    pub fn deliver_handoff(state: &mut State, handoff_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.portal_seq;
+        let handoff_id = handoff_id.to_owned();
+        let answer_id = handoff_id.clone();
+        let path = format!("/api/handoffs/{handoff_id}/deliver");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Handoff, ApiError> =
+                match send("POST", &path, Some(&csrf), None, None).await {
+                    Ok(raw) => parse::<HandoffEnvelope>(&raw).map(|answer| answer.handoff),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, tx| {
+                let applied = s.apply_handoff_delivered(seq, &answer_id, result);
+                if applied {
+                    focus_portal(s, tx);
+                }
+                applied
+            });
         });
     }
 
@@ -1674,14 +1906,15 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, approve_yellow, create_board, create_directing_plan, create_grant,
-    create_invitation, create_moodboard, delete_asset, delete_board, delete_dictation_asset,
-    delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
-    import_link_candidates, load_board, load_boards, load_feedback, load_idea, load_ideas,
-    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
-    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_layout, save_prep, save_tags, set_idea_favorite, start_dictation,
-    start_link_import, upload_dropped_board_images, upload_link_screenshot,
+    accept_share, add_idea_comment, approve_yellow, create_board, create_directing_plan,
+    create_grant, create_idea_shooting, create_invitation, create_moodboard, delete_asset,
+    delete_board, delete_dictation_asset, delete_idea, delete_prep, deliver_handoff,
+    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
+    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, poll_link_status_now, prepare_handoff, publish_board, request_ai,
+    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_layout, save_prep, save_tags, set_finished_asset, set_idea_favorite, start_dictation,
+    start_link_import, unlink_shooting, upload_dropped_board_images, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1705,9 +1938,15 @@ mod native {
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn delete_asset(_: &mut State, _: &str) {}
     pub fn save_comment(_: &mut State, _: &str, _: &str, _: AssetComment) {}
+    pub fn add_idea_comment(_: &mut State, _: &str, _: &str) {}
     pub fn approve_yellow(_: &mut State, _: &str) {}
-    pub fn create_grant(_: &mut State, _: &str, _: &str) {}
+    pub fn create_grant(_: &mut State, _: &str, _: &str, _: &str) {}
     pub fn revoke_grant(_: &mut State, _: &str, _: &str) {}
+    pub fn create_idea_shooting(_: &mut State, _: &str, _: &str) {}
+    pub fn unlink_shooting(_: &mut State, _: &str, _: &str) {}
+    pub fn set_finished_asset(_: &mut State, _: &str, _: &str, _: bool) {}
+    pub fn prepare_handoff(_: &mut State, _: &str, _: &str) {}
+    pub fn deliver_handoff(_: &mut State, _: &str) {}
     pub fn load_boards(_: &mut State, _: u64) {}
     pub fn load_board(_: &mut State, _: &str, _: u64) {}
     pub fn load_publications(_: &mut State, _: &str, _: u64) {}
@@ -1735,14 +1974,15 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, approve_yellow, create_board, create_directing_plan, create_grant,
-    create_invitation, create_moodboard, delete_asset, delete_board, delete_dictation_asset,
-    delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
-    import_link_candidates, load_board, load_boards, load_feedback, load_idea, load_ideas,
-    load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now, publish_board,
-    request_ai, revoke_grant, revoke_publication, save_board, save_capture, save_comment,
-    save_idea, save_layout, save_prep, save_tags, set_idea_favorite, start_dictation,
-    start_link_import, upload_link_screenshot,
+    accept_share, add_idea_comment, approve_yellow, create_board, create_directing_plan,
+    create_grant, create_idea_shooting, create_invitation, create_moodboard, delete_asset,
+    delete_board, delete_dictation_asset, delete_idea, delete_prep, deliver_handoff,
+    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
+    load_boards, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, poll_link_status_now, prepare_handoff, publish_board, request_ai,
+    revoke_grant, revoke_publication, save_board, save_capture, save_comment, save_idea,
+    save_layout, save_prep, save_tags, set_finished_asset, set_idea_favorite, start_dictation,
+    start_link_import, unlink_shooting, upload_link_screenshot,
 };
 
 #[cfg(test)]
@@ -1792,6 +2032,23 @@ mod tests {
             not_yellow.message(),
             "Nur ein gelb markiertes Bild braucht eine Freigabe."
         );
+    }
+
+    #[test]
+    fn portal_codes_get_german_texts() {
+        let blocked = ApiError::Client {
+            code: "asset_blocked".to_owned(),
+            message: "a red marked image cannot be handed over".to_owned(),
+        };
+        assert_eq!(
+            blocked.message(),
+            "Ein Bild ist gesperrt oder wurde entfernt. Die Übergabe wurde abgelehnt."
+        );
+        let target = ApiError::Client {
+            code: "invalid_target".to_owned(),
+            message: "unknown handoff target".to_owned(),
+        };
+        assert_eq!(target.message(), "Dieses Übergabeziel gibt es nicht.");
     }
 
     #[test]

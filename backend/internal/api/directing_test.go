@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
+	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
 
 // planOf decodes the plan of a 200 answer.
@@ -137,7 +138,7 @@ func TestDirectingPlanScopesIdeas(t *testing.T) {
 		t.Fatalf("unknown idea = %d, want 404", resp.StatusCode)
 	}
 
-	if err := a.store.Grant(context.Background(), alice.id, id, bob.id); err != nil {
+	if err := a.store.Grant(context.Background(), alice.id, id, bob.id, store.CapabilityRead); err != nil {
 		t.Fatalf("grant: %v", err)
 	}
 	resp := a.jsonRequest(bob, http.MethodPost, path, payload)
@@ -169,7 +170,7 @@ func TestDirectingPlanDoesNotSendSharedIdeasToAI(t *testing.T) {
 	alice := a.login("alice@example.test")
 	bob := a.login("bob@example.test")
 	id := a.createIdea(alice, "Nur geliehen")["id"].(string)
-	if err := a.store.Grant(context.Background(), alice.id, id, bob.id); err != nil {
+	if err := a.store.Grant(context.Background(), alice.id, id, bob.id, store.CapabilityRead); err != nil {
 		t.Fatalf("grant: %v", err)
 	}
 

@@ -150,34 +150,10 @@ func (s *Server) importLinkCandidates(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		asset := store.Asset{
-			ID:           store.NewID("asset_"),
-			OwnerID:      user.ID,
-			IdeaID:       ideaID,
-			Kind:         mres.Kind,
-			OriginalName: mres.OriginalName,
-			StoredName:   mres.StoredName,
-			Mime:         mres.Mime,
-			Bytes:        mres.Bytes,
-			Width:        mres.Width,
-			Height:       mres.Height,
-			Sha256:       mres.SHA256,
-			Red:          mres.Red,
-			Yellow:       mres.Yellow,
-			CreatedAt:    store.Now(),
-		}
-		stored, created, err := s.store.CreateAsset(r.Context(), asset)
+		stored, _, err := s.storeImportedAsset(r.Context(), user.ID, ideaID, mres)
 		if err != nil {
-			if refs, refErr := s.store.AssetRefs(r.Context(), asset.StoredName); refErr == nil && refs == 0 {
-				s.media.Remove(asset.StoredName)
-			}
 			s.internal(w, r, err)
 			return
-		}
-		if !created {
-			if refs, refErr := s.store.AssetRefs(r.Context(), asset.StoredName); refErr == nil && refs == 0 {
-				s.media.Remove(asset.StoredName)
-			}
 		}
 		imported = append(imported, stored)
 	}

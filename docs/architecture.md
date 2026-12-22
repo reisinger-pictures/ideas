@@ -65,7 +65,7 @@ zu sichern und zu debuggen. *Status: Dienst mit getrennten Paketen im Baum.*
 WAL erlaubt Lesen während des Schreibens, FTS5 liefert die Volltextsuche, Fremdschlüssel halten
 die Besitz- und Löschbeziehungen konsistent. Migrationen sind eingebettet und laufen
 transaktional und nur vorwärts (es gibt keine Down-Migrationen). *Status: im Baum
-(`store.Open`, `migrations/0001_init.sql` bis `migrations/0013_invitations.sql`).*
+(`store.Open`, `migrations/0001_init.sql` bis `migrations/0020_collection_asset_origin.sql`).*
 
 **E4 · Originale liegen außerhalb des Webroots.**
 Der Webserver liefert nur ausdrücklich erzeugte, bereinigte Ableitungen aus. Die einzige
@@ -97,11 +97,16 @@ Datensätze; nach dem Neustart läuft die Arbeit weiter. *Status: im Baum (`jobs
 
 **E8 · Zugriff beginnt immer beim Eigentümer.**
 Jedes private Objekt trägt `owner_id`; jede Abfrage filtert darauf und prüft auch bei erratenen
-IDs. Interne Leserechte sind explizite, personengebundene Zeilen in `idea_grants`, keine
-Eigentumsübertragung. Ein privater Personenvermerk (`person_links`) erzeugt nie Zugriff.
-*Status: durchgesetzt in den Endpunkten (`store.GetIdeaReadable`, eigentümergebundene
-Abfragen); Leser sehen eine schreibgeschützte Ansicht ohne Freigaben, Personenvermerke,
-Kommentare und Quellen. Die Verwaltungsoberfläche für Leserechte ist noch offen (#48).*
+IDs. Interne Freigaben sind explizite, personengebundene Zeilen in `idea_grants`, keine
+Eigentumsübertragung. Jede Zeile trägt eine Fähigkeit (`capability`): `read` < `comment` <
+`edit`; der Eigentümer hat immer `edit`. `edit` umfasst Inhalt und Status, nicht die
+Eigentümer-Flags `favorite` und `archived`. Ein privater Personenvermerk (`person_links`) erzeugt
+nie Zugriff.
+*Status: serverseitig durchgesetzt (`store.RequireIdeaCapability` in Detail, Bearbeiten,
+Bildnotizen und Zusammenarbeits-Kommentaren; eigentümergebundene Abfragen für alles Weitere).
+Leser sehen eine schreibgeschützte Ansicht ohne Freigaben, Personenvermerke, private
+Bildnotizen und Quellen; Kommentare der Zusammenarbeit sehen alle Konten mit Zugriff.
+Rechte-Matrix: `TestCollaborationCapabilityMatrix`, `TestCollaborationPermissionMatrix`.*
 
 **E9 · OIDC mit expliziter Allowlist.**
 Authorization Code mit PKCE, State und Nonce, validiertem Issuer und Audience; serverseitige
@@ -163,6 +168,15 @@ Abfrage filtert auf das angemeldete Konto; eine fremde Idee antwortet wie eine f
 Inhalt. Schreibwerkzeuge gibt es nicht. *Status: im Baum (`backend/internal/mcp`), Details in
 [mcp.md](mcp.md).*
 
+**E15 · Portal-Verknüpfungen sind privat, Übergaben werden erneut geprüft.**
+Shootings, als fertig markierte Bilder und Übergaben hängen am Eigentümer; Leser einer
+geteilten Idee erhalten sie nie. Eine Übergabe an Auswahl, Website oder Instagram-Planer wird
+beim Vorbereiten und beim Ausführen erneut auf Eigentum, Rot und nicht freigegebenes Gelb
+geprüft; ein nachträglich gesperrtes oder gelöschtes Bild lehnt sie ab. Es gibt keinen
+automatischen Upload: das Ziel erhält nur das geprüfte Paket. *Status: im Baum
+(`backend/internal/portal`, `store/portal.go`); die Zielsysteme sind in dieser Fassung nicht
+angebunden.*
+
 ## Datenmodell
 
 Alle IDs sind zufällige, präfixierte Text-IDs; Zeitstempel sind RFC-3339-Strings in UTC. Private
@@ -179,7 +193,8 @@ Tabellen hängen über `owner_id` an `users`.
 | `link_candidates` | abgerufene Bildkandidaten eines Links bis zur Auswahl, mit Original und bereinigter Vorschau | `owner_id`, `idea_id`, `source_id` |
 | `tags`, `idea_tags` | frei vergebbare Schlagwörter | `owner_id` |
 | `person_links` | privater Vermerk zu einer Person; gewährt nie Zugriff | `owner_id` |
-| `idea_grants` | explizites Leserecht für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `idea_grants` | explizite Fähigkeit (`read`/`comment`/`edit`) für ein benanntes Konto, widerrufbar | `grantee_user_id` |
+| `idea_comments` | Zusammenarbeits-Kommentare einer Idee mit Autor und Zeitpunkt | über `idea_id` |
 | `prep_items` | Shootingvorbereitung einer Idee: Requisiten, Einkauf (Menge, Preis), Outfits, Farben, Locations, Licht, Kamera | über `idea_id`; Preise nur in eigentümergebundenen Abfragen |
 | `boards`, `sections`, `blocks` | Moodboards mit Kapiteln und Bild-, Galerie-, Link- und Textblöcken (Darstellung und bis zu vier Galeriebilder je Block) | `owner_id` |
 | `publications` | unveränderlicher Freigabestand inkl. Passwort-Hash, Ablauf, Widerruf | `owner_id` |
@@ -187,6 +202,11 @@ Tabellen hängen über `owner_id` an `users`.
 | `share_links` | Links; gespeichert wird nur der Token-Hash | über `publication_id` |
 | `share_recipients` | persönliche Einladungen; gespeichert wird nur der Token-Hash und die Bezeichnung des Gasts | `publication_id` |
 | `selections` | Favoriten und Notizen je eingeladenem Empfänger | `recipient_id` (gehört zu genau einer Veröffentlichung) |
+| `shootings`, `idea_shootings` | privater Shooting-Kontext einer Idee; die Verknüpfung gewährt niemandem Zugriff | `owner_id` |
+| `idea_finished_assets` | als fertig markierte Bilder einer Idee | über `idea_id`, `asset_id` |
+| `handoffs`, `handoff_assets` | geprüfte Übergabe an Auswahl/Website/Instagram mit Audit-Spur; die Materialzeile behält die Asset-ID ohne Fremdschlüssel | `owner_id` |
+| `collections`, `collection_assets` | explizite Offline-Sammlung eines Archiv-Imports; die Mitgliedschaft merkt sich, ob das Bild aus diesem Import stammt | `owner_id`, `idea_id` |
+| `visual_index` | wahrnehmungsbasierter Fingerabdruck teilbarer Bilder für Ähnlichkeit und Duplikate | `owner_id`, `idea_id`, `asset_id` |
 | `jobs` | persistente Hintergrundarbeit mit Lease, Versuchen, Fehler | `owner_id` |
 | `ai_results` | KI-Ausgabe, gebunden an Ideen-Revision und Art | über `idea_id` |
 | `sessions` | serverseitige Sitzungen mit CSRF-Token und Ablauf | `user_id` |
@@ -202,8 +222,16 @@ legt die Kandidaten eines Linkimports ab (Bytes in der Zeile, damit ein verworfe
 nichts auf der Platte hinterlässt) und ergänzt Status und Fehlerhinweis an `sources`.
 `0013_invitations.sql` ersetzt die nie beschriebene `selections`-Tabelle durch eine Fassung je
 eingeladenem Empfänger und legt `share_recipients` an: zwei Gäste desselben Stands überschreiben
-einander nie. `0019_shooting_prep.sql` legt die Vorbereitungslisten einer Idee an; die Preis-Spalte
-wird nur von eigentümergebundenen Abfragen gelesen, geteilte Stände wählen sie nie aus.
+einander nie.
+`0016_portal_handoffs.sql` legt Shootings, fertige Bilder und Übergaben an; `handoff_assets`
+behält die Asset-ID bewusst ohne Fremdschlüssel, damit ein gelöschtes Bild die Übergabe weiter
+blockiert statt sie zu verstecken. `0017_collections.sql` legt die Offline-Sammlungen an;
+`0018_visual_index.sql` legt den wahrnehmungsbasierten Bildindex an; er enthält nur teilbare
+Bilder und wird bei jeder Mark-Änderung mitgepflegt. `0019_shooting_prep.sql` legt die
+Vorbereitungslisten einer Idee an; die Preis-Spalte wird nur von eigentümergebundenen Abfragen
+gelesen, geteilte Stände wählen sie nie aus. `0020_collection_asset_origin.sql` merkt je
+Sammlungs-Mitglied, ob der Import das Bild selbst angelegt hat, damit das Löschen einer Sammlung
+keine geteilten oder vorher hochgeladenen Dateien entfernt.
 
 Backup und Restore des Daten-Volumes sind in [betrieb.md](betrieb.md) beschrieben und durch
 `TestBackupRestoreIntoEmptyDirectory` (Wiederherstellung in ein leeres Verzeichnis mit
@@ -219,15 +247,18 @@ registrierten Pfade:
 | Anmeldung | Login-Start, `/auth/callback`, Logout, Test-Login | Browser; Test-Login nur Loopback im Testmodus |
 | Ideen | Anlegen, Lesen, Ändern, Löschen, Status, Archiv, Tags, Favoriten, Suche | angemeldetes Konto, eigentümergebunden |
 | Medien | Upload, bereinigte Vorschau (`/media/`), Bildnotizen, Gelb-Freigabe | Eigentümer; Leser nur freigegebene Felder |
+| Sammlungen | Archiv importieren, Sammlungen auflisten und löschen (`/api/ideas/{id}/collections`, `/api/collections/{id}`) | Eigentümer |
+| Visuelle Recherche | Bildindex, Textsuche mit Bildtreffern, ähnliche Bilder, Duplikatvorschläge (`/api/visual-index`, `/api/visual-search`, `/api/duplicates`) | Eigentümer; der Index enthält nur teilbare Bilder |
 | Linkimport | Link abrufen, Status, Bildkandidaten ansehen, auswählen, verwerfen | Eigentümer |
 | Diktat/Jobs | Audio-Upload, Transkription anfordern, Job-Status | Eigentümer |
 | KI | Vorschläge und Varianten anfordern (`POST /api/ideas/{id}/ai`), Job-Status (`GET /api/jobs/{id}`), Ergebnis im Detail übernehmen | Eigentümer, nur zulässige Assets |
 | Regie | Regieplan aus mehreren Ideen mit Reihenfolge, Beschreibungen, Fragen und Checkliste (`POST /api/directing-plans`) | angemeldetes Konto, eigentümer- oder freigabebegrenzt |
 | Boards | Boards, Kapitel, Blöcke, Vorlagen, Neugestaltung | Eigentümer |
-| Interne Freigabe | Leserechte vergeben, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`) | Eigentümer vergibt; Leser liest |
+| Interne Freigabe | Rechte vergeben/ändern, auflisten und widerrufen (`/api/ideas/{id}/grants`); freigegebene Ideen lesen (`GET /api/ideas/shared`); Zusammenarbeits-Kommentare (`/api/ideas/{id}/comments`) | Eigentümer vergibt; Leser liest; Kommentieren/Bearbeiten nur mit passender Fähigkeit |
 | Shootingvorbereitung | Listen lesen und ändern (`/api/ideas/{id}/prep`), Einkaufsliste als PDF (`/api/ideas/{id}/prep/shopping.pdf`) | Eigentümer ändert und druckt; Leser liest ohne Kosten |
 | Veröffentlichung | Eigentümer-Vorschau (HTML/PDF), veröffentlichen, Link widerrufen, Ablauf, Passwort | Eigentümer |
 | Persönliche Einladung | Einladungen anlegen (`/api/publications/{id}/invitations`), Rückmeldungen lesen (`/api/publications/{id}/feedback`) | Eigentümer; Gast über seinen Einladungs-Token |
+| Portal | Shootings anlegen/verknüpfen, fertige Bilder markieren, Übergabe vorbereiten und ausführen (`/api/ideas/{id}/handoffs`, `/api/handoffs/{id}/deliver`) | Eigentümer; Leser sehen nichts davon |
 | PDF | Download aus dem freigegebenen Stand | Eigentümer oder gültiger Link |
 | Öffentlich | Gastseite (`/p/`), Bildvarianten, PDF | Link-Token (optional Passwort) |
 | Persönliche Gastseite | Stand mit eigener Auswahl (`/i/{token}`), Bildvarianten, Favoriten/Notizen speichern | Einladungs-Token (optional Passwort) |
@@ -242,8 +273,8 @@ Vorhanden:
 
 - `backend/internal/config` – vollständige Umgebungskonfiguration inkl. Startvalidierung.
 - `backend/internal/store` – SQLite-Verbindung (WAL, Fremdschlüssel), Migrationen
-  (`0001_init.sql` bis `0013_invitations.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
-  Sessions, Benutzer, Linkkandidaten und Extras.
+  (`0001_init.sql` bis `0020_collection_asset_origin.sql`) und Abfragen für Ideen, Assets, Boards, Jobs,
+  Sessions, Benutzer, Linkkandidaten, Portal-Übergaben und Extras.
 - `backend/internal/auth` – OIDC-Code-Flow mit PKCE, State und Nonce, Allowlist, serverseitige
   Sessions, CSRF-Prüfung, Loopback-Test-Login.
 - `backend/internal/media` – Inhaltsprüfung, Größen-/Pixelgrenzen, EXIF-Orientierung, bereinigte
@@ -251,17 +282,17 @@ Vorhanden:
 - `backend/internal/api` – HTTP-Router (`cmd/server`), eigentümergebundene Endpunkte für Ideen,
   Assets, Boards, Freigaben, KI und Diktat, Gastseiten unter `/p/` und `/i/`, PDF und
   Share-Target-Fallback.
-- `backend/internal/publication`, `pdf`, `ai`, `directing`, `transcribe`, `linkimport`, `jobs` –
-  unveränderliche Veröffentlichungen, PDF-Erzeugung, optionaler KI-Adapter, Regiepläne aus
-  mehreren Ideen, lokale Transkription, SSRF-sicherer Linkimport und der Lease-basierte
-  Job-Runner.
+- `backend/internal/publication`, `portal`, `pdf`, `ai`, `directing`, `transcribe`, `linkimport`,
+  `jobs` – unveränderliche Veröffentlichungen, die erneut geprüfte Übergabe an Folgeprozesse,
+  PDF-Erzeugung, optionaler KI-Adapter, Regiepläne aus mehreren Ideen, lokale Transkription,
+  SSRF-sicherer Linkimport und der Lease-basierte Job-Runner.
 - `backend/internal/mcp` – lesender MCP-Vertrag (JSON-RPC über HTTP) mit zwei Werkzeugen und
   expliziter Feldliste; erreichbar über `POST /mcp`.
 - `extension/`, `scripts/ideas-share.mjs` – Manifest-V3-Browser-Erweiterung ohne Host-Rechte und
   Desktop-Share-Helfer; beide öffnen nur die konto-gebundene Erfassungsseite `/capture`.
-- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen und
-  Linkimport-Auswahl, Moodboards, Regieplan aus der Auswahl, Freigeben/Widerrufen, PDF) mit
-  nativen Headless-Tests und Anbindung an die API.
+- `frontend/` – Rune-PWA (Inbox, Ideenerfassung, Detail mit Kommentaren, Bildnotizen,
+  Linkimport-Auswahl und Portal-Übergabe, Moodboards, Regieplan aus der Auswahl,
+  Freigeben/Widerrufen, PDF) mit nativen Headless-Tests und Anbindung an die API.
 - `web/` – Web-Shell mit deutschem Manifest, Share Target, Service Worker (nur öffentliche
   App-Shell im Cache) und Offline-Seite.
 - `compose.yaml`, `Dockerfile`, `.env.example` – App- und Testprofil, Healthcheck, mehrstufiger
