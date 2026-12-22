@@ -11,18 +11,18 @@ use rune::{ElementInfo, Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEd
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, DirectingPlan, Grant,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Branding, DirectingPlan, Grant,
     GuestSelection, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, Invitation,
-    InvitationFeedback, Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me, PendingShare,
-    PlanQuestion, PlanStep, PrepItem, Publication, Published, Route, Section, Session, Shooting,
-    Source, User, split_tags,
+    InvitationFeedback, Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me,
+    OrganisationBranding, PendingShare, PlanQuestion, PlanStep, PrepItem, Publication, Published,
+    Route, Section, Session, Shooting, Source, User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
     AiPhase, BlockDraft, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState,
     State,
 };
-use crate::views::{date_only, section_count_label, short_account, view};
+use crate::views::{accent_valid, date_only, section_count_label, short_account, view};
 
 const SIZE: (f32, f32) = (390.0, 760.0);
 
@@ -573,6 +573,206 @@ fn another_account_never_sees_the_previous_layout() {
     assert!(state.layouts.is_empty());
     assert!(!state.compact_list);
     assert_eq!(state.tile, 0);
+}
+
+fn branding() -> OrganisationBranding {
+    OrganisationBranding {
+        organisation: "Studio Nord".to_owned(),
+        branding: Branding {
+            name: "Studio Nord".to_owned(),
+            tagline: "Fotografie mit Weitblick".to_owned(),
+            accent: "#AABBCC".to_owned(),
+        },
+    }
+}
+
+#[test]
+fn branding_loads_and_saves_per_organisation() {
+    let mut state = ready_state();
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    assert_eq!(state.branding_organisation, "Studio Nord");
+    assert_eq!(state.branding_name.text, "Studio Nord");
+    assert_eq!(state.branding_accent.text, "#AABBCC");
+    assert!(!state.branding_dirty());
+
+    state.branding_name = TextEdit::new("Nord neu");
+    assert!(state.branding_dirty());
+    state.save_branding();
+    assert!(state.branding_busy);
+    let seq = state.branding_seq;
+    let mut answer = branding();
+    answer.branding.name = "Nord neu".to_owned();
+    assert!(state.apply_branding_saved(seq, Ok(answer)));
+    assert!(!state.branding_busy);
+    assert!(state.branding_saved);
+    assert_eq!(state.branding.name, "Nord neu");
+    assert!(!state.branding_dirty());
+}
+
+#[test]
+fn branding_without_organisation_keeps_defaults() {
+    let mut state = ready_state();
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(OrganisationBranding::default())));
+    assert!(state.branding_organisation.is_empty());
+    assert!(state.branding.is_empty());
+    assert!(!state.branding_dirty());
+    let seq = state.branding_seq;
+    state.save_branding();
+    assert_eq!(state.branding_seq, seq, "no save without an organisation");
+}
+
+#[test]
+fn a_stale_branding_answer_changes_nothing() {
+    let mut state = ready_state();
+    state.branding_seq = 2;
+    assert!(!state.apply_branding(1, Ok(branding())));
+    assert!(state.branding_organisation.is_empty());
+    assert!(state.branding_name.text.is_empty());
+
+    assert!(state.apply_branding(2, Err(ApiError::Network)));
+    assert!(!state.branding_busy);
+    assert!(state.branding_error.is_some());
+}
+
+#[test]
+fn an_expired_session_while_loading_branding_logs_out() {
+    let mut state = ready_state();
+    state.branding_seq = 1;
+    assert!(!state.apply_branding(1, Err(ApiError::Unauthorized)));
+    assert_eq!(state.session, Session::LoggedOut);
+}
+
+#[test]
+fn the_branding_card_saves_an_organisation_change() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    state.branding_tagline = TextEdit::new("Neu");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "branding-save");
+    assert!(rt.state.branding_busy);
+}
+
+#[test]
+fn branding_status_loads_before_it_reports_an_empty_organisation() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Before the GET resolves the card must not claim that no organisation
+    // exists.
+    let status = element(&rt, "branding-status");
+    assert_eq!(status.role, "status");
+    assert!(status.busy);
+    assert_eq!(
+        element(&rt, "branding-status-text").text.as_deref(),
+        Some("Branding wird geladen …")
+    );
+    assert!(rt.find("branding-name").is_none());
+
+    // An empty answer is a valid loaded state, and only then shows the note.
+    assert!(
+        rt.state
+            .apply_branding(1, Ok(OrganisationBranding::default()))
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    let status = element(&rt, "branding-status");
+    assert!(!status.busy);
+    assert_eq!(
+        element(&rt, "branding-status-text").text.as_deref(),
+        Some("Keine Organisation zugeordnet – Gastseiten und PDF bleiben neutral.")
+    );
+}
+
+#[test]
+fn the_branding_save_button_stays_focusable_while_it_saves() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    state.branding_tagline = TextEdit::new("Neu");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    press(&mut rt, "branding-save");
+    assert!(rt.state.branding_busy);
+    rt.frame(0.0);
+
+    let save = element(&rt, "branding-save");
+    assert_eq!(save.role, "button");
+    assert!(save.focusable, "the save button must keep focus while busy");
+    assert!(save.busy);
+    assert!(save.disabled, "aria-disabled reports the pending state");
+
+    // A second press starts no new request while the first one runs.
+    let seq = rt.state.branding_seq;
+    press(&mut rt, "branding-save");
+    assert_eq!(rt.state.branding_seq, seq);
+    assert!(rt.state.branding_busy);
+}
+
+#[test]
+fn the_branding_card_title_is_a_heading() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let heading = element(&rt, "branding-heading");
+    assert_eq!(heading.role, "heading");
+    assert_eq!(heading.level, Some(2));
+}
+
+#[test]
+fn an_accent_is_hex_or_empty() {
+    assert!(accent_valid(""));
+    assert!(accent_valid("#AABBCC"));
+    assert!(accent_valid("#aabbcc"));
+    assert!(!accent_valid("#12345"));
+    assert!(!accent_valid("AABBCC"));
+    assert!(!accent_valid("#GGGGGG"));
+}
+
+#[test]
+fn a_branding_error_is_an_alert_tied_to_its_field() {
+    let mut state = ready_state();
+    state.route = Route::Boards;
+    state.boards = Load::Ready(Vec::new());
+    state.branding_seq = 1;
+    assert!(state.apply_branding(1, Ok(branding())));
+    state.branding_accent = TextEdit::new("#12345");
+    state.branding_error = Some("Die Akzentfarbe muss ein Hexwert wie #AABBCC sein.".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(element(&rt, "branding-error").role, "alert");
+    assert!(element(&rt, "branding-accent").label.is_some());
+}
+
+#[test]
+fn branding_api_errors_read_german() {
+    let invalid_accent = ApiError::Client {
+        code: "invalid_accent".to_owned(),
+        message: "accent must be #RRGGBB".to_owned(),
+    };
+    assert!(invalid_accent.message().contains("Akzentfarbe"));
+    let no_organisation = ApiError::Client {
+        code: "no_organisation".to_owned(),
+        message: "this account has no organisation".to_owned(),
+    };
+    assert!(no_organisation.message().contains("Organisation"));
 }
 
 #[test]
@@ -2309,6 +2509,29 @@ fn board_publish_shows_links_and_revoke_hides_them() {
 }
 
 #[test]
+fn the_print_buttons_name_their_action() {
+    let mut state = board_state();
+    state.publication = Some(Published {
+        publication: Publication {
+            id: "pub_1".to_owned(),
+            board_id: "board_1".to_owned(),
+            ..Publication::default()
+        },
+        token: "tok".to_owned(),
+        url: "https://example.test/p/tok".to_owned(),
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // "A4"/"A5" alone would not say what the buttons do.
+    assert_eq!(element_label(&rt, "print-a4"), "Druck A4");
+    assert_eq!(element_label(&rt, "print-a4-quer"), "Druck A4 quer");
+    assert_eq!(element_label(&rt, "print-a5"), "Druck A5");
+    assert_eq!(element_label(&rt, "print-a5-quer"), "Druck A5 quer");
+    assert_eq!(element_label(&rt, "print-letter"), "Druck Letter");
+}
+
+#[test]
 fn invitation_feedback_stays_with_each_guest() {
     let mut state = board_state();
     state.publication = Some(Published {
@@ -2708,6 +2931,8 @@ fn board_drafts_start_clean_and_track_every_edit() {
     press(&mut rt, "template-pairs");
     assert_eq!(rt.state.board_template, "pairs");
     assert!(rt.state.board_dirty());
+    press(&mut rt, "template-mosaic");
+    assert_eq!(rt.state.board_template, "mosaic");
 }
 
 #[test]

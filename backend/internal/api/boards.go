@@ -281,7 +281,11 @@ func (s *Server) publicationPDF(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	data, err := s.pub.PDF(r.Context(), p, snap)
+	opts, ok := s.printOptions(w, r)
+	if !ok {
+		return
+	}
+	data, err := s.pub.PDFVariant(r.Context(), p, snap, opts)
 	if err != nil {
 		s.internal(w, r, err)
 		return

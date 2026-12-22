@@ -66,9 +66,9 @@ func TestMigrationsCreateSchema(t *testing.T) {
 		"ai_results", "assets", "blocks", "boards", "collection_assets", "collections",
 		"handoff_assets", "handoffs", "idea_assets", "idea_comments", "idea_finished_assets",
 		"idea_grants", "idea_revisions", "idea_search", "idea_shootings", "idea_tags", "ideas",
-		"jobs", "layouts", "link_candidates", "person_links", "prep_items", "publication_assets",
-		"publications", "schema_migrations", "sections", "selections", "sessions",
-		"share_links", "share_recipients", "shootings", "sources", "tags", "users",
+		"jobs", "layouts", "link_candidates", "organisations", "person_links", "prep_items",
+		"publication_assets", "publications", "schema_migrations", "sections", "selections",
+		"sessions", "share_links", "share_recipients", "shootings", "sources", "tags", "users",
 		"visual_index",
 	}
 	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)

@@ -1313,16 +1313,74 @@ pub fn template_label(template: &str) -> &str {
         "" | "hero" => "Leitbild",
         "pairs" => "Bildpaare",
         "quiet" => "Ruhige Serie",
+        "mosaic" => "Mosaik",
         other => other,
     }
 }
 
 /// The template choices of the board editor.
-pub const BOARD_TEMPLATES: [(&str, &str); 3] = [
+pub const BOARD_TEMPLATES: [(&str, &str); 4] = [
     ("hero", "Leitbild"),
     ("pairs", "Bildpaare"),
     ("quiet", "Ruhige Serie"),
+    ("mosaic", "Mosaik"),
 ];
+
+/// The organisation branding that appears on guest pages and PDFs. Empty
+/// fields keep the neutral default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branding {
+    pub name: String,
+    pub tagline: String,
+    pub accent: String,
+}
+
+impl Branding {
+    /// Whether the branding would change nothing.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.tagline.is_empty() && self.accent.is_empty()
+    }
+
+    /// The JSON body of `PUT /api/branding`.
+    pub fn request_value(&self) -> Value {
+        object([
+            entry("name", Value::String(self.name.clone())),
+            entry("tagline", Value::String(self.tagline.clone())),
+            entry("accent", Value::String(self.accent.clone())),
+        ])
+    }
+}
+
+impl FromJson for Branding {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            name: string_field(value, "name"),
+            tagline: string_field(value, "tagline"),
+            accent: string_field(value, "accent"),
+        })
+    }
+}
+
+/// The answer of `GET`/`PUT /api/branding`: the organisation name (empty
+/// without one) and its branding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrganisationBranding {
+    pub organisation: String,
+    pub branding: Branding,
+}
+
+impl FromJson for OrganisationBranding {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            organisation: string_field(value, "organisation"),
+            branding: value
+                .get("branding")
+                .map(Branding::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
 
 /// A generated moodboard, ready for the create and save requests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2737,7 +2795,30 @@ mod tests {
         assert_eq!(template_label("hero"), "Leitbild");
         assert_eq!(template_label("pairs"), "Bildpaare");
         assert_eq!(template_label("quiet"), "Ruhige Serie");
+        assert_eq!(template_label("mosaic"), "Mosaik");
         assert_eq!(template_label("custom"), "custom");
+    }
+
+    #[test]
+    fn branding_round_trips_through_json() {
+        let answer: OrganisationBranding = parse_json(
+            r##"{"organisation":"Studio Nord","branding":{"name":"Studio Nord","tagline":"Fotografie","accent":"#AABBCC"}}"##,
+        )
+        .expect("branding answer");
+        assert_eq!(answer.organisation, "Studio Nord");
+        let branding = answer.branding;
+        assert_eq!(branding.name, "Studio Nord");
+        assert_eq!(branding.tagline, "Fotografie");
+        assert_eq!(branding.accent, "#AABBCC");
+        let json = to_json(&branding.request_value()).expect("serialize branding");
+        assert!(json.contains("\"accent\":\"#AABBCC\""));
+        assert!(Branding::default().is_empty());
+
+        // An account without an organisation gets a usable empty answer.
+        let none: OrganisationBranding =
+            parse_json(r#"{"organisation":"","branding":{}}"#).expect("empty");
+        assert_eq!(none.organisation, "");
+        assert!(none.branding.is_empty());
     }
 
     #[test]

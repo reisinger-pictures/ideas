@@ -48,7 +48,11 @@ func (s *Server) previewBoardPDF(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	data, err := s.pub.PreviewPDF(built)
+	opts, ok := s.printOptions(w, r)
+	if !ok {
+		return
+	}
+	data, err := s.pub.PreviewPDFVariant(built, opts)
 	if err != nil {
 		s.internal(w, r, err)
 		return

@@ -59,10 +59,19 @@ type pageView struct {
 	Title string
 	// Template is the normalized layout name; the page styles it.
 	Template string
-	Intro    string
-	Outro    string
-	PDFURL   string
-	Sections []sectionView
+	// Brand, Tagline and Accent come from the organisation mark frozen in the
+	// snapshot; empty fields render nothing.
+	Brand   string
+	Tagline string
+	// Accent stays available for non-text decoration. AccentCSS holds the
+	// contrast-checked text colours per colour scheme, so a light accent is
+	// never used as ink where it would be unreadable.
+	Accent    string
+	AccentCSS template.CSS
+	Intro     string
+	Outro     string
+	PDFURL    string
+	Sections  []sectionView
 	// Invite is set on a personal invitation page: the token every selection
 	// form posts back to. The stand page leaves it empty.
 	Invite string
@@ -137,6 +146,14 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 		Intro:    snap.Intro,
 		Outro:    snap.Outro,
 		PDFURL:   pdfURL,
+	}
+	if snap.Branding != nil {
+		view.Brand = snap.Branding.Name
+		view.Tagline = snap.Branding.Tagline
+		if accentPattern.MatchString(snap.Branding.Accent) {
+			view.Accent = snap.Branding.Accent
+			view.AccentCSS = accentCSS(snap.Branding.Accent)
+		}
 	}
 	images := 0
 	for _, sec := range snap.Sections {
@@ -231,7 +248,7 @@ func appendGallery(sv *sectionView, pictures []publication.Block, mediaURL func(
 // layout, so a stored value never becomes an arbitrary CSS class.
 func templateName(template string) string {
 	switch template {
-	case "pairs", "quiet":
+	case "pairs", "quiet", "mosaic":
 		return template
 	default:
 		return "hero"
@@ -405,7 +422,11 @@ func (s *Server) publicPDF(w http.ResponseWriter, r *http.Request) {
 		s.publicNotFound(w, r)
 		return
 	}
-	data, err := s.pub.PDF(r.Context(), p, snap)
+	opts, ok := s.printOptions(w, r)
+	if !ok {
+		return
+	}
+	data, err := s.pub.PDFVariant(r.Context(), p, snap, opts)
 	if err != nil {
 		s.internal(w, r, err)
 		return

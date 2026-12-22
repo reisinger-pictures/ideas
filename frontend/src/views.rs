@@ -698,6 +698,40 @@ fn busy_action(
         .child(text(label.to_owned()).font(type_::LABEL).color(ink))
 }
 
+/// A primary control that stays focusable while its request runs: like
+/// [`busy_danger_action`] it reports `aria-disabled` and `aria-busy` instead of
+/// dropping keyboard focus, and its handler ignores extra presses.
+fn busy_primary_action(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    enabled: bool,
+    busy: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(accessible)
+        .aria_disabled(!enabled)
+        .busy(busy)
+        .focusable(true)
+        .press_on_return()
+        .px(14.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(if enabled {
+            accent(0, dark)
+        } else {
+            t.control_off
+        })
+        .child(text(label.to_owned()).font(type_::LABEL).color(if enabled {
+            t.knob
+        } else {
+            t.text_secondary
+        }))
+}
+
 /// Save, discard and stay handlers of a leaving question.
 type LeaveHandlers = (fn(&mut State), fn(&mut State), fn(&mut State));
 
@@ -5081,6 +5115,7 @@ fn boards_view(state: &State, t: Theme, dark: bool) -> El {
             .on_press(|s: &mut State| s.create_board_from_list()),
         ),
     );
+    body = body.child(branding_card(state, t, dark));
     if let Some(error) = &state.board_error {
         body = body.child(
             text(error.clone())
@@ -5181,6 +5216,156 @@ pub(crate) fn section_count_label(count: usize) -> String {
     }
 }
 
+/// #RRGGBB or empty: the accent values the API accepts.
+pub(crate) fn accent_valid(accent: &str) -> bool {
+    accent.is_empty()
+        || (accent.len() == 7
+            && accent.starts_with('#')
+            && accent[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The organisation branding editor. It is shared by every member of an
+/// organisation and frozen into each publication, so later edits never reach
+/// an old share link.
+fn branding_card(state: &State, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key("branding-card")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(t.card)
+        .child(
+            text("Branding")
+                .key("branding-heading")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        );
+    // A persistent polite live region: it exists before its text changes, so
+    // loading, an empty answer and a saved change are really announced.
+    let (status_text, status_busy) = if !state.branding_loaded {
+        if state.branding_error.is_none() {
+            ("Branding wird geladen …".to_owned(), true)
+        } else {
+            (String::new(), false)
+        }
+    } else if state.branding_organisation.is_empty() {
+        // An empty answer is a valid loaded state: this account has no
+        // organisation, so guest pages and PDFs stay neutral.
+        (
+            "Keine Organisation zugeordnet – Gastseiten und PDF bleiben neutral.".to_owned(),
+            false,
+        )
+    } else if state.branding_saved && !state.branding_dirty() {
+        ("Gespeichert.".to_owned(), false)
+    } else {
+        (String::new(), state.branding_busy)
+    };
+    let status = el()
+        .key("branding-status")
+        .role("status")
+        .w_full()
+        .busy(status_busy)
+        .child(
+            text(status_text)
+                .key("branding-status-text")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    card = card.child(status);
+    if state.branding_organisation.is_empty() {
+        // Nothing to edit before the answer, and nothing an account without
+        // an organisation could change.
+        return card;
+    }
+    // The accent is the only field the backend validates, so a rejection is
+    // tied to it when the entered value is the malformed one.
+    let accent_invalid =
+        state.branding_error.is_some() && !accent_valid(state.branding_accent.text.trim());
+    card = card
+        .child(
+            text(format!("Organisation: {}", state.branding_organisation))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            col().w_full().gap(2.0).child(caption("Name", t)).child(
+                field(
+                    &state.branding_name,
+                    "branding-name",
+                    "Name",
+                    "Studio Nord",
+                    true,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.branding_name),
+            ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Zusatzzeile", t))
+                .child(
+                    field(
+                        &state.branding_tagline,
+                        "branding-tagline",
+                        "Zusatzzeile",
+                        "Fotografie mit Weitblick",
+                        true,
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.branding_tagline),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(caption("Akzentfarbe (#RRGGBB, leer = keine)", t))
+                .child({
+                    let mut accent = field(
+                        &state.branding_accent,
+                        "branding-accent",
+                        "Akzentfarbe",
+                        "#AABBCC",
+                        true,
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.branding_accent);
+                    if accent_invalid {
+                        accent = accent.invalid(true).described_by("branding-error");
+                    }
+                    accent
+                }),
+        );
+    card = card.child(
+        row().w_full().gap(8.0).center_y().child(
+            busy_primary_action(
+                "branding-save",
+                if state.branding_busy {
+                    "Speichert …"
+                } else {
+                    "Branding speichern"
+                },
+                "Branding speichern",
+                !state.branding_busy && state.branding_dirty(),
+                state.branding_busy,
+                t,
+                dark,
+            )
+            .on_press(|s: &mut State| s.save_branding()),
+        ),
+    );
+    if let Some(error) = &state.branding_error {
+        card = card.child(error_line(error, dark).key("branding-error"));
+    }
+    card
+}
+
 fn board_view(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     match &state.board {
         Load::Idle | Load::Loading => col().w_full().grow(1.0).child(centered_card(
@@ -5231,6 +5416,13 @@ fn template_miniature(value: &str, ink: rune::Color) -> El {
             .child(tile(18.0))
             .child(tile(18.0))
             .child(tile(18.0)),
+        "mosaic" => row()
+            .w_full()
+            .gap(2.0)
+            .child(tile(14.0))
+            .child(tile(14.0))
+            .child(tile(14.0))
+            .child(tile(14.0)),
         _ => row().w_full().child(tile(22.0)),
     }
 }
@@ -6370,6 +6562,11 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
         let url_copy = published.url.clone();
         let url_open = published.url.clone();
         let pdf_url = format!("/api/publications/{}/pdf", published.publication.id);
+        let pdf_a4 = pdf_url.clone();
+        let pdf_a4_quer = pdf_url.clone();
+        let pdf_a5 = pdf_url.clone();
+        let pdf_a5_quer = pdf_url.clone();
+        let pdf_letter = pdf_url.clone();
         card = card
             .child(
                 text(url_text)
@@ -6413,6 +6610,55 @@ fn publication_card(state: &State, t: Theme, dark: bool) -> El {
                             let _ = tx.open_url_same_tab(&pdf_url);
                         },
                     )),
+            )
+            // Explicit print variants: the default stays A4 portrait, every
+            // other choice is a query on the same frozen stand.
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        action("print-a4", "Druck A4", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab(&pdf_a4);
+                            },
+                        ),
+                    )
+                    .child(
+                        action("print-a4-quer", "Druck A4 quer", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab(&format!(
+                                    "{pdf_a4_quer}?format=a4&orientation=landscape"
+                                ));
+                            },
+                        ),
+                    )
+                    .child(
+                        action("print-a5", "Druck A5", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab(&format!("{pdf_a5}?format=a5"));
+                            },
+                        ),
+                    )
+                    .child(
+                        action("print-a5-quer", "Druck A5 quer", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_same_tab(&format!(
+                                    "{pdf_a5_quer}?format=a5&orientation=landscape"
+                                ));
+                            },
+                        ),
+                    )
+                    .child(
+                        action("print-letter", "Druck Letter", true, false, t, dark).on_press(
+                            move |_s: &mut State, tx: &mut Tx| {
+                                let _ =
+                                    tx.open_url_same_tab(&format!("{pdf_letter}?format=letter"));
+                            },
+                        ),
+                    ),
             )
             .child(
                 action(

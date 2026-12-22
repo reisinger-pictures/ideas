@@ -1,10 +1,15 @@
 package publication
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -177,4 +182,148 @@ func TestPublishRaceRedMark(t *testing.T) {
 			t.Fatalf("raced publish kept %d media directories", len(entries))
 		}
 	})
+}
+
+// writePreviewJPEG puts a real, decodable preview next to the store, so the PDF
+// renderer can measure and draw it.
+func writePreviewJPEG(t *testing.T, st *store.Store, storedName string) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 64, 48))
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 64; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x * 3), G: uint8(y * 4), B: 90, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	path := media.PreviewPath(st.DataDir, storedName)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("preview dir: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write preview: %v", err)
+	}
+}
+
+var pdfCreationDate = regexp.MustCompile(`D:\d{14}`)
+
+// stablePDF drops the creation timestamp fpdf writes on every render, so two
+// renders of the same stand can be compared byte for byte.
+func stablePDF(data []byte) string {
+	return pdfCreationDate.ReplaceAllString(string(data), "D:STATIC")
+}
+
+// TestOlderStandKeepsTemplateAndBranding is the snapshot comparison of F05:
+// after a new template and a new organisation branding exist, the old share
+// link still resolves to the same snapshot and renders the same PDF.
+func TestOlderStandKeepsTemplateAndBranding(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	u, err := st.UpsertUser(ctx, "test", "stand@example.test", "stand@example.test", "Stand")
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	idea, err := st.CreateIdea(ctx, u.ID, "Bild", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	asset := store.Asset{
+		ID: "asset_stand", OwnerID: u.ID, IdeaID: idea.ID, Kind: "image",
+		OriginalName: "stand.jpg", StoredName: "stand.jpg", Mime: "image/jpeg",
+		Sha256: "stand", CreatedAt: store.Now(),
+	}
+	if _, _, err := st.CreateAsset(ctx, asset); err != nil {
+		t.Fatalf("asset: %v", err)
+	}
+	writePreviewJPEG(t, st, asset.StoredName)
+	board, err := st.CreateBoard(ctx, u.ID, "", "Alter Stand", "hero")
+	if err != nil {
+		t.Fatalf("board: %v", err)
+	}
+	if err := st.ReplaceBoardContent(ctx, u.ID, board.ID, nil, nil, []store.Section{{
+		Title: "Kapitel", Kind: "gallery",
+		Blocks: []store.Block{{Kind: "image", AssetID: asset.ID, Text: "Strandbild"}},
+	}}); err != nil {
+		t.Fatalf("board content: %v", err)
+	}
+	org, err := st.CreateOrganisation(ctx, "Studio Alt")
+	if err != nil {
+		t.Fatalf("organisation: %v", err)
+	}
+	if err := st.AssignOrganisation(ctx, u.ID, org.ID); err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	if _, err := st.SaveOrganisationBranding(ctx, u.ID, store.Branding{
+		Name: "Studio Alt", Tagline: "Vorher", Accent: "#112233",
+	}); err != nil {
+		t.Fatalf("save old branding: %v", err)
+	}
+	svc := &Service{Store: st, DataDir: st.DataDir, PublicURL: "http://example.test"}
+	first, err := svc.Publish(ctx, u.ID, board.ID, "", time.Time{}, "", "")
+	if err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	p1, snap1, err := svc.Resolve(ctx, first.Token)
+	if err != nil {
+		t.Fatalf("resolve first: %v", err)
+	}
+	if snap1.Template != "hero" || snap1.Branding == nil || snap1.Branding.Name != "Studio Alt" {
+		t.Fatalf("first snapshot = %+v", snap1)
+	}
+	pdf1, err := svc.PDF(ctx, p1, snap1)
+	if err != nil {
+		t.Fatalf("first pdf: %v", err)
+	}
+
+	// A new template and a new branding appear after the first stand.
+	mosaic := "mosaic"
+	if err := st.ReplaceBoardContent(ctx, u.ID, board.ID, nil, &mosaic, []store.Section{{
+		Title: "Kapitel", Kind: "gallery",
+		Blocks: []store.Block{{Kind: "image", AssetID: asset.ID, Text: "Strandbild"}},
+	}}); err != nil {
+		t.Fatalf("retemplate: %v", err)
+	}
+	if _, err := st.SaveOrganisationBranding(ctx, u.ID, store.Branding{
+		Name: "Studio Neu", Tagline: "Nachher", Accent: "#445566",
+	}); err != nil {
+		t.Fatalf("save new branding: %v", err)
+	}
+	second, err := svc.Publish(ctx, u.ID, board.ID, "", time.Time{}, "", "")
+	if err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+
+	// The old link resolves to exactly the stored snapshot, not a re-render.
+	p1b, snap1b, err := svc.Resolve(ctx, first.Token)
+	if err != nil {
+		t.Fatalf("resolve first again: %v", err)
+	}
+	if p1b.Snapshot != p1.Snapshot {
+		t.Fatalf("old snapshot changed:\n--- before ---\n%s\n--- after ---\n%s", p1.Snapshot, p1b.Snapshot)
+	}
+	if snap1b.Template != "hero" || snap1b.Branding == nil || snap1b.Branding.Name != "Studio Alt" {
+		t.Fatalf("old stand followed the new template or branding: %+v", snap1b)
+	}
+	pdf1b, err := svc.PDF(ctx, p1b, snap1b)
+	if err != nil {
+		t.Fatalf("old pdf again: %v", err)
+	}
+	if got, want := stablePDF(pdf1b), stablePDF(pdf1); got != want {
+		t.Fatalf("old PDF changed after new template and branding")
+	}
+
+	// The new stand carries the new choices, so the comparison is not vacuous.
+	_, snap2, err := svc.Resolve(ctx, second.Token)
+	if err != nil {
+		t.Fatalf("resolve second: %v", err)
+	}
+	if snap2.Template != "mosaic" || snap2.Branding == nil || snap2.Branding.Name != "Studio Neu" {
+		t.Fatalf("new snapshot = %+v", snap2)
+	}
 }
