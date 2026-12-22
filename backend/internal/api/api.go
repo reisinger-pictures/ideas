@@ -19,6 +19,7 @@ import (
 	"github.com/reisinger-pictures/ideas/backend/internal/config"
 	"github.com/reisinger-pictures/ideas/backend/internal/mcp"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
+	"github.com/reisinger-pictures/ideas/backend/internal/portal"
 	"github.com/reisinger-pictures/ideas/backend/internal/publication"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
@@ -29,6 +30,7 @@ type Server struct {
 	auth   *auth.Manager
 	media  *media.Importer
 	pub    *publication.Service
+	portal *portal.Service
 	mcp    *mcp.Handler
 	logger *slog.Logger
 
@@ -43,11 +45,14 @@ type Server struct {
 	captureTmpl *template.Template
 }
 
-func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importer, pub *publication.Service, logger *slog.Logger) *Server {
+func New(cfg config.Config, st *store.Store, am *auth.Manager, im *media.Importer, pub *publication.Service, pt *portal.Service, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Server{cfg: cfg, store: st, auth: am, media: im, pub: pub, mcp: mcp.New(st), logger: logger}
+	s := &Server{
+		cfg: cfg, store: st, auth: am, media: im, pub: pub,
+		portal: pt, mcp: mcp.New(st), logger: logger,
+	}
 	s.cleanupPending()
 	var err error
 	s.publicTmpl, err = template.New("public").Parse(publicPageHTML)
@@ -104,6 +109,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/grants", s.require(s.createGrant))
 	mux.HandleFunc("GET /api/ideas/{id}/grants", s.require(s.listGrants))
 	mux.HandleFunc("DELETE /api/ideas/{id}/grants/{userID}", s.require(s.revokeGrant))
+	mux.HandleFunc("GET /api/ideas/{id}/comments", s.require(s.listIdeaComments))
+	mux.HandleFunc("POST /api/ideas/{id}/comments", s.require(s.addIdeaComment))
 	mux.HandleFunc("POST /api/ideas/{id}/person-links", s.require(s.addPersonLink))
 	mux.HandleFunc("GET /api/ideas/{id}/prep", s.require(s.listPrep))
 	mux.HandleFunc("POST /api/ideas/{id}/prep", s.require(s.createPrep))
@@ -115,11 +122,28 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/ideas/{id}/link-candidates/import", s.require(s.importLinkCandidates))
 	mux.HandleFunc("POST /api/ideas/{id}/link-candidates/dismiss", s.require(s.dismissLinkCandidates))
 	mux.HandleFunc("GET /api/link-candidates/{id}/preview", s.require(s.previewLinkCandidate))
+	mux.HandleFunc("POST /api/ideas/{id}/collections", s.require(s.createCollection))
+	mux.HandleFunc("GET /api/ideas/{id}/collections", s.require(s.listCollections))
+	mux.HandleFunc("DELETE /api/collections/{id}", s.require(s.deleteCollection))
 	mux.HandleFunc("GET /api/assets/{id}/preview", s.require(s.assetPreview))
 	mux.HandleFunc("GET /api/assets/{id}/original", s.require(s.assetOriginal))
 	mux.HandleFunc("POST /api/assets/{id}/yellow-approval", s.require(s.approveYellow))
 	mux.HandleFunc("DELETE /api/assets/{id}", s.require(s.deleteAsset))
+	mux.HandleFunc("GET /api/visual-index", s.require(s.visualIndex))
+	mux.HandleFunc("GET /api/visual-search", s.require(s.visualSearch))
+	mux.HandleFunc("GET /api/duplicates", s.require(s.duplicateSuggestions))
 	mux.HandleFunc("GET /api/tags", s.require(s.listTags))
+
+	mux.HandleFunc("GET /api/shootings", s.require(s.listShootings))
+	mux.HandleFunc("POST /api/shootings", s.require(s.createShooting))
+	mux.HandleFunc("DELETE /api/shootings/{id}", s.require(s.deleteShooting))
+	mux.HandleFunc("POST /api/ideas/{id}/shootings", s.require(s.linkShooting))
+	mux.HandleFunc("DELETE /api/ideas/{id}/shootings/{shootingID}", s.require(s.unlinkShooting))
+	mux.HandleFunc("POST /api/ideas/{id}/finished-assets", s.require(s.linkFinishedAsset))
+	mux.HandleFunc("DELETE /api/ideas/{id}/finished-assets/{assetID}", s.require(s.unlinkFinishedAsset))
+	mux.HandleFunc("POST /api/ideas/{id}/handoffs", s.require(s.createHandoff))
+	mux.HandleFunc("GET /api/ideas/{id}/handoffs", s.require(s.listHandoffs))
+	mux.HandleFunc("POST /api/handoffs/{id}/deliver", s.require(s.deliverHandoff))
 
 	mux.HandleFunc("GET /api/layout", s.require(s.getLayout))
 	mux.HandleFunc("PUT /api/layout", s.require(s.putLayout))

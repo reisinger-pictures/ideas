@@ -333,12 +333,24 @@ pub struct Grant {
     pub email: String,
     /// Only some answers carry a display name; empty otherwise.
     pub display_name: String,
+    /// What the grant allows: "read", "comment" or "edit". An older answer
+    /// without the field is read-only.
+    pub capability: String,
     pub revoked_at: String,
 }
 
 impl Grant {
     pub fn is_active(&self) -> bool {
         self.revoked_at.is_empty()
+    }
+
+    /// The German label of the granted capability.
+    pub fn capability_label(&self) -> &'static str {
+        match self.capability.as_str() {
+            "comment" => "Kommentieren",
+            "edit" => "Bearbeiten",
+            _ => "Lesen",
+        }
     }
 
     /// The name shown in the grant list: display name with email, else email.
@@ -358,7 +370,140 @@ impl FromJson for Grant {
             user_id: string_field(value, "user_id"),
             email: string_field(value, "email"),
             display_name: string_field(value, "display_name"),
+            capability: string_field(value, "capability"),
             revoked_at: string_field(value, "revoked_at"),
+        })
+    }
+}
+
+/// One collaboration comment on an idea (`idea_comments` of the detail).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdeaComment {
+    pub id: String,
+    pub author_email: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+impl FromJson for IdeaComment {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            author_email: string_field(value, "author_email"),
+            body: string_field(value, "body"),
+            created_at: string_field(value, "created_at"),
+        })
+    }
+}
+
+/// The follow-up targets of a handoff, in display order.
+pub const HANDOFF_TARGETS: [&str; 3] = ["selection", "website", "instagram"];
+
+/// German name of one handoff target.
+pub fn handoff_target_label(target: &str) -> &'static str {
+    match target {
+        "selection" => "Auswahl",
+        "website" => "Website",
+        "instagram" => "Instagram-Planer",
+        _ => "Übergabe",
+    }
+}
+
+/// One private shooting linked to an idea. The link grants nobody access.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shooting {
+    pub id: String,
+    pub title: String,
+    pub shot_on: String,
+}
+
+impl Shooting {
+    /// Title with the shooting day when one is known.
+    pub fn label(&self) -> String {
+        if self.shot_on.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} ({})", self.title, self.shot_on)
+        }
+    }
+}
+
+impl FromJson for Shooting {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            title: string_field(value, "title"),
+            shot_on: string_field(value, "shot_on"),
+        })
+    }
+}
+
+/// One frozen image of a handoff.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandoffAsset {
+    pub asset_id: String,
+    pub derivative_name: String,
+}
+
+impl FromJson for HandoffAsset {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            asset_id: string_field(value, "asset_id"),
+            derivative_name: string_field(value, "derivative_name"),
+        })
+    }
+}
+
+/// One handoff of an idea to a follow-up target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Handoff {
+    pub id: String,
+    pub target: String,
+    pub status: String,
+    pub reason: String,
+    pub created_at: String,
+    pub assets: Vec<HandoffAsset>,
+}
+
+impl Handoff {
+    /// The package passed its first check and can still be delivered.
+    pub fn is_prepared(&self) -> bool {
+        self.status == "prepared"
+    }
+
+    /// German state of the handoff.
+    pub fn status_label(&self) -> &'static str {
+        match self.status.as_str() {
+            "prepared" => "Vorbereitet",
+            "delivered" => "Übergeben",
+            "rejected" => "Abgelehnt",
+            _ => "Unbekannt",
+        }
+    }
+
+    /// Why a handoff was rejected, when the material was blocked.
+    pub fn blocked_hint(&self) -> Option<&'static str> {
+        if self.reason == "blocked_asset" {
+            Some("Ein Bild ist inzwischen gesperrt oder wurde entfernt.")
+        } else {
+            None
+        }
+    }
+}
+
+impl FromJson for Handoff {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            target: string_field(value, "target"),
+            status: string_field(value, "status"),
+            reason: string_field(value, "reason"),
+            created_at: string_field(value, "created_at"),
+            assets: value
+                .get("assets")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -862,17 +1007,46 @@ pub struct IdeaDetail {
     pub sources: Vec<Source>,
     pub link_candidates: Vec<LinkCandidate>,
     pub comments: HashMap<String, AssetComment>,
+    /// Collaboration discussion; every account with access receives it.
+    pub idea_comments: Vec<IdeaComment>,
     pub ai_results: Vec<AIResult>,
-    /// Read grants; only the owner receives them.
+    /// Grants; only the owner receives them.
     pub grants: Vec<Grant>,
     /// Shooting preparation. Cost fields are absent on a shared stand.
     pub prep: Vec<PrepItem>,
+    /// Private shooting context; only the owner receives it.
+    pub shootings: Vec<Shooting>,
+    /// Images the owner marked as finished material.
+    pub finished_asset_ids: Vec<String>,
+    /// Prepared and past handoffs of the idea; owner only.
+    pub handoffs: Vec<Handoff>,
 }
 
 impl IdeaDetail {
-    /// Whether the account may edit and delete this idea.
+    /// Whether the account owns the idea: grants, deletion and boards stay
+    /// with it.
     pub fn is_owner(&self) -> bool {
         self.role == "owner"
+    }
+
+    /// Whether the account may edit the idea text: the owner or an edit grant.
+    pub fn can_edit(&self) -> bool {
+        matches!(self.role.as_str(), "owner" | "edit")
+    }
+
+    /// Whether the account may write a collaboration comment.
+    pub fn can_comment(&self) -> bool {
+        matches!(self.role.as_str(), "owner" | "edit" | "comment")
+    }
+
+    /// German label of the current role.
+    pub fn role_label(&self) -> &'static str {
+        match self.role.as_str() {
+            "owner" => "Eigene Idee",
+            "edit" => "Geteilte Idee – Bearbeiten",
+            "comment" => "Geteilte Idee – Kommentieren",
+            _ => "Geteilte Idee – nur lesbar",
+        }
     }
 
     /// Newest revision of the idea; AI results of another revision are stale.
@@ -944,6 +1118,11 @@ impl FromJson for IdeaDetail {
                 .transpose()?
                 .unwrap_or_default(),
             comments,
+            idea_comments: value
+                .get("idea_comments")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
             ai_results: value
                 .get("ai_results")
                 .map(Vec::from_json)
@@ -956,6 +1135,17 @@ impl FromJson for IdeaDetail {
                 .unwrap_or_default(),
             prep: value
                 .get("prep")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            shootings: value
+                .get("shootings")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+            finished_asset_ids: string_array(value, "finished_asset_ids"),
+            handoffs: value
+                .get("handoffs")
                 .map(Vec::from_json)
                 .transpose()?
                 .unwrap_or_default(),
@@ -2229,19 +2419,60 @@ mod tests {
     #[test]
     fn detail_parses_grants_with_their_state() {
         let raw = r#"{"idea":{"id":"idea_1"},"grants":[
-            {"user_id":"user_2","email":"leser@example.test","revoked_at":""},
+            {"user_id":"user_2","email":"leser@example.test","capability":"comment","revoked_at":""},
             {"user_id":"user_3","email":"alt@example.test","revoked_at":"2026-01-01T00:00:00Z"}
         ]}"#;
         let detail: IdeaDetail = parse_json(raw).expect("detail");
         assert_eq!(detail.grants.len(), 2);
         assert!(detail.grants[0].is_active());
         assert_eq!(detail.grants[0].label(), "leser@example.test");
+        assert_eq!(detail.grants[0].capability_label(), "Kommentieren");
+        // An older answer without a capability stays read-only.
+        assert_eq!(detail.grants[1].capability_label(), "Lesen");
         assert!(!detail.grants[1].is_active());
 
         let named: Grant =
             parse_json(r#"{"user_id":"user_4","email":"anna@example.test","display_name":"Anna"}"#)
                 .expect("grant");
         assert_eq!(named.label(), "Anna (anna@example.test)");
+    }
+
+    #[test]
+    fn roles_decide_edit_and_comment_rights() {
+        let detail = |role: &str| -> IdeaDetail {
+            parse_json(&format!(
+                r#"{{"idea":{{"id":"idea_1"}},"role":"{role}","idea_comments":[
+                    {{"id":"c1","author_email":"anna@example.test","body":"Hallo"}}
+                ]}}"#
+            ))
+            .expect("detail")
+        };
+        let owner = detail("owner");
+        assert!(owner.is_owner());
+        assert!(owner.can_edit());
+        assert!(owner.can_comment());
+        assert_eq!(owner.role_label(), "Eigene Idee");
+
+        let editor = detail("edit");
+        assert!(!editor.is_owner());
+        assert!(editor.can_edit());
+        assert!(editor.can_comment());
+        assert_eq!(editor.role_label(), "Geteilte Idee – Bearbeiten");
+
+        let commenter = detail("comment");
+        assert!(!commenter.can_edit());
+        assert!(commenter.can_comment());
+        assert_eq!(commenter.role_label(), "Geteilte Idee – Kommentieren");
+        assert_eq!(commenter.idea_comments.len(), 1);
+        assert_eq!(commenter.idea_comments[0].body, "Hallo");
+
+        // A plain read grant and an unknown role grant nothing beyond reading.
+        for role in ["read", "reader", ""] {
+            let reader = detail(role);
+            assert!(!reader.can_edit(), "{role} must not edit");
+            assert!(!reader.can_comment(), "{role} must not comment");
+            assert_eq!(reader.role_label(), "Geteilte Idee – nur lesbar");
+        }
     }
 
     #[test]
@@ -2588,6 +2819,53 @@ mod tests {
             parse_json(r#"{"organisation":"","branding":{}}"#).expect("empty");
         assert_eq!(none.organisation, "");
         assert!(none.branding.is_empty());
+    }
+
+    #[test]
+    fn detail_parses_the_private_portal_context() {
+        let raw = r#"{
+            "idea":{"id":"idea_1","title":"Sommer"},
+            "role":"owner",
+            "assets":[],
+            "shootings":[{"id":"shoot_1","title":"Strand","shot_on":"2026-06-01"}],
+            "finished_asset_ids":["asset_1"],
+            "handoffs":[{"id":"handoff_1","target":"website","status":"rejected","reason":"blocked_asset","created_at":"2026-06-02T00:00:00Z","assets":[{"asset_id":"asset_1","derivative_name":"a.jpg"}]}]
+        }"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert_eq!(detail.shootings.len(), 1);
+        assert_eq!(detail.shootings[0].label(), "Strand (2026-06-01)");
+        assert_eq!(detail.finished_asset_ids, vec!["asset_1"]);
+        let handoff = &detail.handoffs[0];
+        assert!(!handoff.is_prepared());
+        assert_eq!(handoff.status_label(), "Abgelehnt");
+        assert!(handoff.blocked_hint().is_some());
+        assert_eq!(handoff.assets[0].derivative_name, "a.jpg");
+    }
+
+    #[test]
+    fn reader_detail_has_no_portal_context() {
+        let raw = r#"{"idea":{"id":"idea_1"},"role":"reader","assets":[]}"#;
+        let detail: IdeaDetail = parse_json(raw).expect("detail");
+        assert!(!detail.is_owner());
+        assert!(detail.shootings.is_empty());
+        assert!(detail.finished_asset_ids.is_empty());
+        assert!(detail.handoffs.is_empty());
+    }
+
+    #[test]
+    fn handoff_labels_are_german() {
+        assert_eq!(handoff_target_label("selection"), "Auswahl");
+        assert_eq!(handoff_target_label("website"), "Website");
+        assert_eq!(handoff_target_label("instagram"), "Instagram-Planer");
+        assert_eq!(handoff_target_label("other"), "Übergabe");
+        assert_eq!(HANDOFF_TARGETS.len(), 3);
+        let prepared = Handoff {
+            status: "prepared".to_owned(),
+            ..Handoff::default()
+        };
+        assert!(prepared.is_prepared());
+        assert_eq!(prepared.status_label(), "Vorbereitet");
+        assert_eq!(prepared.blocked_hint(), None);
     }
 
     fn prep(id: &str, kind: &str, title: &str, price: Option<i64>) -> PrepItem {

@@ -113,7 +113,7 @@ func (s *Store) PublicationBlocked(ctx context.Context, publicationID string) (b
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM publication_assets pa
 		LEFT JOIN assets a ON a.id = pa.asset_id
-		WHERE pa.publication_id = ? AND (a.id IS NULL OR `+blockedAssetSQL+`)`, publicationID).Scan(&n)
+		WHERE pa.publication_id = ? AND (a.id IS NULL OR `+blockedAsset("a")+`)`, publicationID).Scan(&n)
 	return n > 0, err
 }
 

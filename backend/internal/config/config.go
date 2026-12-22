@@ -28,11 +28,30 @@ type Config struct {
 	// container addresses. Only the compose test profile sets it.
 	TestAllowPrivate bool
 
-	OIDC       OIDC
-	Allowlist  Allowlist
-	AI         AI
-	Transcribe Transcribe
-	Jobs       Jobs
+	OIDC          OIDC
+	Allowlist     Allowlist
+	AI            AI
+	Transcribe    Transcribe
+	Jobs          Jobs
+	ObjectStorage ObjectStorage
+}
+
+// ObjectStorage is the optional S3-compatible target for media originals.
+// Empty means disabled: the local filesystem under DataDir stays the only
+// storage, so a plain installation needs no object storage at all.
+type ObjectStorage struct {
+	Endpoint  string
+	Bucket    string
+	Region    string
+	Prefix    string
+	AccessKey string
+	SecretKey string
+}
+
+// Enabled reports whether any object-storage setting is present. Validate
+// rejects a partial configuration instead of silently staying local.
+func (o ObjectStorage) Enabled() bool {
+	return o.Endpoint != "" || o.Bucket != "" || o.AccessKey != "" || o.SecretKey != ""
 }
 
 // Jobs controls the background worker.
@@ -123,6 +142,14 @@ func Load() (Config, error) {
 			PerOwner:  envInt("IDEAS_JOB_PER_OWNER", 1),
 			Retention: duration("IDEAS_JOB_RETENTION", 7*24*time.Hour),
 		},
+		ObjectStorage: ObjectStorage{
+			Endpoint:  strings.TrimRight(env("IDEAS_OBJECT_STORAGE_ENDPOINT", ""), "/"),
+			Bucket:    env("IDEAS_OBJECT_STORAGE_BUCKET", ""),
+			Region:    env("IDEAS_OBJECT_STORAGE_REGION", "us-east-1"),
+			Prefix:    env("IDEAS_OBJECT_STORAGE_PREFIX", "ideas"),
+			AccessKey: env("IDEAS_OBJECT_STORAGE_ACCESS_KEY", ""),
+			SecretKey: env("IDEAS_OBJECT_STORAGE_SECRET_KEY", ""),
+		},
 	}
 	if u, err := url.Parse(c.PublicURL); err == nil && u.Scheme == "https" {
 		c.SecureCookies = true
@@ -164,6 +191,27 @@ func (c Config) Validate() error {
 			errs = append(errs, err)
 		}
 	}
+	if c.ObjectStorage.Enabled() {
+		var missing []string
+		for _, field := range []struct{ name, value string }{
+			{"IDEAS_OBJECT_STORAGE_ENDPOINT", c.ObjectStorage.Endpoint},
+			{"IDEAS_OBJECT_STORAGE_BUCKET", c.ObjectStorage.Bucket},
+			{"IDEAS_OBJECT_STORAGE_ACCESS_KEY", c.ObjectStorage.AccessKey},
+			{"IDEAS_OBJECT_STORAGE_SECRET_KEY", c.ObjectStorage.SecretKey},
+		} {
+			if field.value == "" {
+				missing = append(missing, field.name)
+			}
+		}
+		if len(missing) > 0 {
+			errs = append(errs, fmt.Errorf("object storage is partially configured, missing %s (leave every IDEAS_OBJECT_STORAGE_* empty to stay local)", strings.Join(missing, ", ")))
+		}
+		if c.ObjectStorage.Endpoint != "" {
+			if err := validateEndpointURL(c.ObjectStorage.Endpoint, "IDEAS_OBJECT_STORAGE_ENDPOINT", "the access key has its own field", c.TestMode); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
 	// The worker's safe defaults only apply to unset fields; an explicit
 	// out-of-range value must stop the start instead of silently falling back.
 	if c.Jobs.Slots < 1 || c.Jobs.Slots > 16 {
@@ -178,25 +226,30 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-// validateAIBaseURL keeps idea text and the API key off plaintext links: the
-// AI endpoint must be https, except for loopback or private IP addresses (and
+// validateAIBaseURL keeps idea text and the API key off plaintext links.
+func validateAIBaseURL(raw string, testMode bool) error {
+	return validateEndpointURL(raw, "IDEAS_AI_BASE_URL", "credentials belong in IDEAS_AI_API_KEY", testMode)
+}
+
+// validateEndpointURL keeps secrets and content off plaintext links: the
+// endpoint must be https, except for loopback or private IP addresses (and
 // localhost) in the explicit test mode. Host names are deliberately not
 // resolved: a DNS answer could change between the check and the request
-// (TOCTOU). Credentials never belong in the URL; the API key has its own
-// field. The raw URL is never echoed because it could carry a secret.
-func validateAIBaseURL(raw string, testMode bool) error {
+// (TOCTOU). Credentials never belong in the URL. The raw URL is never echoed
+// because it could carry a secret.
+func validateEndpointURL(raw, field, credentialHint string, testMode bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
-		return errors.New("IDEAS_AI_BASE_URL must be an absolute URL")
+		return fmt.Errorf("%s must be an absolute URL", field)
 	}
 	if u.User != nil {
-		return errors.New("IDEAS_AI_BASE_URL must not contain credentials; set IDEAS_AI_API_KEY instead")
+		return fmt.Errorf("%s must not contain credentials; %s", field, credentialHint)
 	}
 	// A query or fragment can carry a token that would end up in logs and in
 	// jobs.last_error through the HTTP client error. There is no use for one in
-	// a base URL: the adapter appends its own path.
+	// an endpoint: the adapter appends its own path.
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return errors.New("IDEAS_AI_BASE_URL must not contain a query or fragment (they would leak into logs); credentials belong in IDEAS_AI_API_KEY")
+		return fmt.Errorf("%s must not contain a query or fragment (they would leak into logs); %s", field, credentialHint)
 	}
 	if strings.EqualFold(u.Scheme, "https") {
 		return nil
@@ -207,7 +260,7 @@ func validateAIBaseURL(raw string, testMode bool) error {
 	if strings.EqualFold(u.Scheme, "http") && testMode && localHost(host) {
 		return nil
 	}
-	return errors.New("IDEAS_AI_BASE_URL must use https (plain http is only allowed for loopback or private IP addresses in test mode)")
+	return fmt.Errorf("%s must use https (plain http is only allowed for loopback or private IP addresses in test mode)", field)
 }
 
 // localHost reports loopback or private IP addresses (and localhost): the only
@@ -271,6 +324,6 @@ func splitList(s string) []string {
 
 // String never prints secrets; it is used in startup logs.
 func (c Config) String() string {
-	return fmt.Sprintf("addr=%s data=%s web=%s public=%s test=%t oidc=%t ai=%t transcribe=%t",
-		c.Addr, c.DataDir, c.WebDir, c.PublicURL, c.TestMode, c.OIDC.Issuer != "", c.AI.Enabled(), c.Transcribe.Command != "")
+	return fmt.Sprintf("addr=%s data=%s web=%s public=%s test=%t oidc=%t ai=%t transcribe=%t object_storage=%t",
+		c.Addr, c.DataDir, c.WebDir, c.PublicURL, c.TestMode, c.OIDC.Issuer != "", c.AI.Enabled(), c.Transcribe.Command != "", c.ObjectStorage.Enabled())
 }

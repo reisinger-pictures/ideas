@@ -114,38 +114,62 @@ func (s *Store) GetIdea(ctx context.Context, ownerID, id string) (Idea, error) {
 // GetIdeaReadable returns an idea the user owns or has an active read grant
 // for. The returned bool reports whether the caller is the owner.
 func (s *Store) GetIdeaReadable(ctx context.Context, userID, id string) (Idea, bool, error) {
+	_, owner, err := s.RequireIdeaCapability(ctx, userID, id, CapabilityRead)
+	if err != nil {
+		return Idea{}, false, err
+	}
 	i, err := scanIdea(s.DB.QueryRowContext(ctx, `SELECT `+ideaCols+` FROM ideas i WHERE i.id = ?`, id))
 	if err != nil {
 		return Idea{}, false, err
 	}
-	if i.OwnerID == userID {
-		i.Tags, err = s.ideaTags(ctx, id)
-		return i, true, err
-	}
-	var n int
-	if err := s.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM idea_grants
-		WHERE idea_id = ? AND grantee_user_id = ? AND revoked_at IS NULL`, id, userID).Scan(&n); err != nil {
-		return Idea{}, false, err
-	}
-	if n == 0 {
-		return Idea{}, false, ErrNotFound
-	}
 	i.Tags, err = s.ideaTags(ctx, id)
-	return i, false, err
+	return i, owner, err
 }
 
-func (s *Store) UpdateIdea(ctx context.Context, ownerID, id, title, body, status string, favorite, archived bool, userID string) (Idea, error) {
+// UpdateIdea stores one revision. The owner and an editor grant may edit; any
+// other caller gets ErrNotFound. userID is the author of the revision. An edit
+// grant never changes the owner's favorite or archived flags.
+func (s *Store) UpdateIdea(ctx context.Context, userID, id, title, body, status string, favorite, archived bool) (Idea, error) {
 	now := Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Idea{}, err
 	}
 	defer tx.Rollback()
+	var ownerID string
+	if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM ideas WHERE id = ?`, id).Scan(&ownerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Idea{}, ErrNotFound
+		}
+		return Idea{}, err
+	}
+	if ownerID != userID {
+		var stored string
+		err := tx.QueryRowContext(ctx, `
+			SELECT capability FROM idea_grants
+			WHERE idea_id = ? AND grantee_user_id = ? AND revoked_at IS NULL`,
+			id, userID).Scan(&stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Idea{}, ErrNotFound
+		}
+		if err != nil {
+			return Idea{}, err
+		}
+		capability, ok := ParseCapability(stored)
+		if !ok || !capability.Allows(CapabilityEdit) {
+			return Idea{}, ErrNotFound
+		}
+		// Lifecycle flags belong to the owner: an edit grant may change
+		// content and status, never favorite or archived.
+		if err := tx.QueryRowContext(ctx,
+			`SELECT favorite, archived FROM ideas WHERE id = ?`, id).Scan(&favorite, &archived); err != nil {
+			return Idea{}, err
+		}
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE ideas SET title = ?, body = ?, status = ?, favorite = ?, archived = ?, updated_at = ?
-		WHERE id = ? AND owner_id = ?`,
-		title, body, status, favorite, archived, now, id, ownerID)
+		WHERE id = ?`,
+		title, body, status, favorite, archived, now, id)
 	if err != nil {
 		return Idea{}, err
 	}
@@ -168,7 +192,8 @@ func (s *Store) UpdateIdea(ctx context.Context, ownerID, id, title, body, status
 	if err := s.ReindexIdea(ctx, id); err != nil {
 		return Idea{}, err
 	}
-	return s.GetIdea(ctx, ownerID, id)
+	updated, _, err := s.GetIdeaReadable(ctx, userID, id)
+	return updated, err
 }
 
 func (s *Store) DeleteIdea(ctx context.Context, ownerID, id string) error {
@@ -316,12 +341,30 @@ func ftsQuery(q string) string {
 }
 
 func (s *Store) ReindexIdea(ctx context.Context, id string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := reindexIdeaTx(ctx, tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// reindexIdeaTx rebuilds the search row of one idea inside an existing
+// transaction. Comments of blocked assets are left out: a red image (or an
+// unapproved yellow one) must not become findable through its note, and the
+// same rule keeps it out of the visual index.
+func reindexIdeaTx(ctx context.Context, tx *sql.Tx, id string) error {
 	var text string
-	err := s.DB.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(i.title, '') || ' ' || COALESCE(i.body, '') || ' ' ||
 		       COALESCE((SELECT group_concat(t.name, ' ') FROM idea_tags it JOIN tags t ON t.id = it.tag_id WHERE it.idea_id = i.id), '') || ' ' ||
 		       COALESCE((SELECT group_concat(ia.raw_comment || ' ' || ia.comment_take || ' ' || ia.comment_change || ' ' || ia.comment_avoid, ' ')
-		                 FROM idea_assets ia WHERE ia.idea_id = i.id), '') || ' ' ||
+		                 FROM idea_assets ia JOIN assets a ON a.id = ia.asset_id
+		                 WHERE ia.idea_id = i.id AND NOT `+blockedAsset("a")+`), '') || ' ' ||
+		       COALESCE((SELECT group_concat(c.body, ' ') FROM idea_comments c WHERE c.idea_id = i.id), '') || ' ' ||
 		       COALESCE((SELECT group_concat(r.content, ' ') FROM ai_results r WHERE r.idea_id = i.id AND r.kind = 'transcript'), '')
 		FROM ideas i WHERE i.id = ?`, id).Scan(&text)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -330,18 +373,11 @@ func (s *Store) ReindexIdea(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM idea_search WHERE idea_id = ?`, id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO idea_search (idea_id, text) VALUES (?, ?)`, id, text); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.ExecContext(ctx, `INSERT INTO idea_search (idea_id, text) VALUES (?, ?)`, id, text)
+	return err
 }
 
 func (s *Store) ideaTags(ctx context.Context, ideaID string) ([]string, error) {
@@ -460,13 +496,19 @@ func (s *Store) AddPersonLink(ctx context.Context, ownerID, ideaID, note string)
 	return nil
 }
 
-// Grant gives a named SSO account read access to one idea.
-func (s *Store) Grant(ctx context.Context, ownerID, ideaID, granteeID string) error {
+// Grant gives a named SSO account the requested capability on one idea. An
+// existing row is revived and its capability replaced, so the owner can change
+// one person's rights without revoking first. Only the owner may grant.
+func (s *Store) Grant(ctx context.Context, ownerID, ideaID, granteeID string, capability Capability) error {
+	if _, ok := ParseCapability(string(capability)); !ok {
+		return ErrInvalidCapability
+	}
 	res, err := s.DB.ExecContext(ctx, `
-		INSERT INTO idea_grants (id, idea_id, grantee_user_id, created_at)
-		SELECT ?, id, ?, ? FROM ideas WHERE id = ? AND owner_id = ?
-		ON CONFLICT (idea_id, grantee_user_id) DO UPDATE SET revoked_at = NULL`,
-		NewID("grant_"), granteeID, Now(), ideaID, ownerID)
+		INSERT INTO idea_grants (id, idea_id, grantee_user_id, capability, created_at)
+		SELECT ?, id, ?, ?, ? FROM ideas WHERE id = ? AND owner_id = ?
+		ON CONFLICT (idea_id, grantee_user_id)
+		DO UPDATE SET revoked_at = NULL, capability = excluded.capability`,
+		NewID("grant_"), granteeID, capability, Now(), ideaID, ownerID)
 	if err != nil {
 		return err
 	}
@@ -496,7 +538,7 @@ func (s *Store) RevokeGrant(ctx context.Context, ownerID, ideaID, granteeID stri
 
 func (s *Store) Grants(ctx context.Context, ownerID, ideaID string) ([]map[string]string, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT g.grantee_user_id, u.email, COALESCE(g.revoked_at, '')
+		SELECT g.grantee_user_id, u.email, g.capability, COALESCE(g.revoked_at, '')
 		FROM idea_grants g
 		JOIN users u ON u.id = g.grantee_user_id
 		JOIN ideas i ON i.id = g.idea_id
@@ -507,11 +549,13 @@ func (s *Store) Grants(ctx context.Context, ownerID, ideaID string) ([]map[strin
 	defer rows.Close()
 	out := []map[string]string{}
 	for rows.Next() {
-		var id, email, revoked string
-		if err := rows.Scan(&id, &email, &revoked); err != nil {
+		var id, email, capability, revoked string
+		if err := rows.Scan(&id, &email, &capability, &revoked); err != nil {
 			return nil, err
 		}
-		out = append(out, map[string]string{"user_id": id, "email": email, "revoked_at": revoked})
+		out = append(out, map[string]string{
+			"user_id": id, "email": email, "capability": capability, "revoked_at": revoked,
+		})
 	}
 	return out, rows.Err()
 }

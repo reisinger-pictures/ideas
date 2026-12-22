@@ -63,11 +63,13 @@ func TestMigrationsCreateSchema(t *testing.T) {
 	// The logical table set is exact; FTS5 keeps its own shadow tables,
 	// which the prefix filter drops.
 	want := []string{
-		"ai_results", "assets", "blocks", "boards", "idea_assets", "idea_grants",
-		"idea_revisions", "idea_search", "idea_tags", "ideas", "jobs", "layouts", "link_candidates",
-		"organisations", "person_links", "prep_items", "publication_assets", "publications",
-		"schema_migrations", "sections", "selections", "sessions", "share_links",
-		"share_recipients", "sources", "tags", "users",
+		"ai_results", "assets", "blocks", "boards", "collection_assets", "collections",
+		"handoff_assets", "handoffs", "idea_assets", "idea_comments", "idea_finished_assets",
+		"idea_grants", "idea_revisions", "idea_search", "idea_shootings", "idea_tags", "ideas",
+		"jobs", "layouts", "link_candidates", "organisations", "person_links", "prep_items",
+		"publication_assets", "publications", "schema_migrations", "sections", "selections",
+		"sessions", "share_links", "share_recipients", "shootings", "sources", "tags", "users",
+		"visual_index",
 	}
 	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
 	if err != nil {
@@ -680,10 +682,10 @@ func TestGrantRevokeRoundTrip(t *testing.T) {
 		t.Fatalf("ungranted read = %v", err)
 	}
 	// Only the owner can hand out or withdraw a grant.
-	if err := st.Grant(ctx, stranger.ID, idea.ID, reader.ID); !errors.Is(err, ErrNotFound) {
+	if err := st.Grant(ctx, stranger.ID, idea.ID, reader.ID, CapabilityRead); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign grant = %v", err)
 	}
-	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID); err != nil {
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID, CapabilityRead); err != nil {
 		t.Fatalf("grant: %v", err)
 	}
 	got, isOwner, err := st.GetIdeaReadable(ctx, reader.ID, idea.ID)
@@ -715,11 +717,110 @@ func TestGrantRevokeRoundTrip(t *testing.T) {
 	}
 
 	// Granting again reuses the row and clears the revocation.
-	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID); err != nil {
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID, CapabilityRead); err != nil {
 		t.Fatalf("regrant: %v", err)
 	}
 	if _, _, err := st.GetIdeaReadable(ctx, reader.ID, idea.ID); err != nil {
 		t.Fatalf("regranted read = %v", err)
+	}
+}
+
+// TestCollaborationCapabilityMatrix is the proof for F06: each capability
+// covers exactly its own level and below, a person link never grants access,
+// and comments follow read access while writing them needs comment access.
+func TestCollaborationCapabilityMatrix(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	owner := testUser(t, st, "owner@example.test")
+	reader := testUser(t, st, "reader@example.test")
+	commenter := testUser(t, st, "commenter@example.test")
+	editor := testUser(t, st, "editor@example.test")
+	stranger := testUser(t, st, "stranger@example.test")
+
+	idea, err := st.CreateIdea(ctx, owner.ID, "Zusammenarbeit", "", "")
+	if err != nil {
+		t.Fatalf("idea: %v", err)
+	}
+	for _, grant := range []struct {
+		user       UserRecord
+		capability Capability
+	}{
+		{reader, CapabilityRead},
+		{commenter, CapabilityComment},
+		{editor, CapabilityEdit},
+	} {
+		if err := st.Grant(ctx, owner.ID, idea.ID, grant.user.ID, grant.capability); err != nil {
+			t.Fatalf("grant %s: %v", grant.user.Email, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name                string
+		user                UserRecord
+		read, comment, edit bool
+	}{
+		{"owner", owner, true, true, true},
+		{"granted reader", reader, true, false, false},
+		{"granted commenter", commenter, true, true, false},
+		{"granted editor", editor, true, true, true},
+		{"unrelated user", stranger, false, false, false},
+	} {
+		for _, need := range []struct {
+			capability Capability
+			want       bool
+		}{
+			{CapabilityRead, tc.read},
+			{CapabilityComment, tc.comment},
+			{CapabilityEdit, tc.edit},
+		} {
+			_, _, err := st.RequireIdeaCapability(ctx, tc.user.ID, idea.ID, need.capability)
+			if need.want && err != nil {
+				t.Fatalf("%s %s = %v, want allowed", tc.name, need.capability, err)
+			}
+			if !need.want && !errors.Is(err, ErrNotFound) {
+				t.Fatalf("%s %s = %v, want ErrNotFound", tc.name, need.capability, err)
+			}
+		}
+	}
+
+	// A person link is a private note: naming the stranger there opens nothing.
+	if err := st.AddPersonLink(ctx, owner.ID, idea.ID, stranger.Email); err != nil {
+		t.Fatalf("person link: %v", err)
+	}
+	if _, _, err := st.IdeaAccess(ctx, stranger.ID, idea.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("person link granted access: %v", err)
+	}
+
+	// A reader may see comments but not write them; a commenter may.
+	if _, err := st.AddIdeaComment(ctx, reader.ID, idea.ID, "nur lesen"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reader comment = %v, want ErrNotFound", err)
+	}
+	if _, err := st.AddIdeaComment(ctx, commenter.ID, idea.ID, "mehr Licht"); err != nil {
+		t.Fatalf("commenter comment: %v", err)
+	}
+	comments, err := st.IdeaComments(ctx, reader.ID, idea.ID)
+	if err != nil || len(comments) != 1 || comments[0].Body != "mehr Licht" || comments[0].AuthorEmail != commenter.Email {
+		t.Fatalf("reader comments = %+v err=%v", comments, err)
+	}
+	if _, err := st.IdeaComments(ctx, stranger.ID, idea.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stranger comments = %v, want ErrNotFound", err)
+	}
+
+	// Granting the same person again replaces the capability of the row.
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID, CapabilityEdit); err != nil {
+		t.Fatalf("raise capability: %v", err)
+	}
+	if _, _, err := st.RequireIdeaCapability(ctx, reader.ID, idea.ID, CapabilityEdit); err != nil {
+		t.Fatalf("raised capability = %v", err)
+	}
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID, CapabilityRead); err != nil {
+		t.Fatalf("lower capability: %v", err)
+	}
+	if _, _, err := st.RequireIdeaCapability(ctx, reader.ID, idea.ID, CapabilityEdit); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("lowered capability = %v, want ErrNotFound", err)
+	}
+	if err := st.Grant(ctx, owner.ID, idea.ID, reader.ID, Capability("admin")); !errors.Is(err, ErrInvalidCapability) {
+		t.Fatalf("unknown capability = %v, want ErrInvalidCapability", err)
 	}
 }
 
@@ -751,10 +852,10 @@ func TestListSharedIdeasFollowsActiveGrants(t *testing.T) {
 		}
 	}
 
-	if err := st.Grant(ctx, owner.ID, first.ID, reader.ID); err != nil {
+	if err := st.Grant(ctx, owner.ID, first.ID, reader.ID, CapabilityRead); err != nil {
 		t.Fatalf("grant first: %v", err)
 	}
-	if err := st.Grant(ctx, other.ID, second.ID, reader.ID); err != nil {
+	if err := st.Grant(ctx, other.ID, second.ID, reader.ID, CapabilityRead); err != nil {
 		t.Fatalf("grant second: %v", err)
 	}
 	ideas, err := st.ListSharedIdeas(ctx, reader.ID)

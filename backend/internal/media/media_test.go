@@ -115,6 +115,22 @@ func TestSavePNG(t *testing.T) {
 	if res.Kind != "image" || res.Width != 12 || res.Height != 9 {
 		t.Fatalf("unexpected result: %+v", res)
 	}
+	if res.Fingerprint == "" {
+		t.Fatalf("an image upload needs a fingerprint: %+v", res)
+	}
+}
+
+// TestSaveAudioHasNoFingerprint pins the boundary: only images carry a
+// perceptual hash, so an audio asset can never enter the visual index.
+func TestSaveAudioHasNoFingerprint(t *testing.T) {
+	im := newImporter(t, 1_000_000)
+	res, err := im.Save(bytes.NewReader([]byte("RIFF\x00\x00\x00\x00WAVEfmt ")), "notiz.wav")
+	if err != nil {
+		t.Fatalf("save audio: %v", err)
+	}
+	if res.Kind != "audio" || res.Fingerprint != "" {
+		t.Fatalf("audio result = %+v, want kind audio and no fingerprint", res)
+	}
 }
 
 func TestRedViaFileName(t *testing.T) {
