@@ -159,8 +159,9 @@ pub enum CaptureOutcome {
     Saved { idea_id: String },
     /// The idea exists, but a file upload failed.
     Partial { idea_id: String, message: String },
-    /// Nothing was stored.
-    Failed(String),
+    /// Nothing was stored. `retryable` is set for a lost connection or a
+    /// server failure, not for a rejected request.
+    Failed { message: String, retryable: bool },
 }
 
 /// How accepting a queued share ended.
@@ -213,10 +214,10 @@ mod web {
     };
     use crate::bridge;
     use crate::models::{
-        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, Branding, FromJson,
-        Grant, INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback, Invited, Job, LayoutSettings,
-        LinkStatus, Me, MoodboardPlan, OrganisationBranding, PendingShare, Published,
-        TRANSCRIPT_KIND, entry, object, to_json,
+        AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, Branding,
+        DirectingPlan, FromJson, Grant, INBOX_PAGE_SIZE, Idea, IdeaDetail, InvitationFeedback,
+        Invited, Job, LayoutSettings, LinkStatus, Me, MoodboardPlan, OrganisationBranding,
+        PendingShare, PlanRequest, PrepItem, Published, TRANSCRIPT_KIND, entry, object, to_json,
     };
     use rune::rune_json::Value;
 
@@ -282,6 +283,23 @@ mod web {
                 idea: value
                     .get("idea")
                     .map(Idea::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct PrepEnvelope {
+        item: PrepItem,
+    }
+
+    impl FromJson for PrepEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                item: value
+                    .get("item")
+                    .map(PrepItem::from_json)
                     .transpose()?
                     .unwrap_or_default(),
             })
@@ -377,7 +395,6 @@ mod web {
     struct LayoutEnvelope {
         layout: LayoutSettings,
     }
-
     impl FromJson for LayoutEnvelope {
         fn from_json(value: &Value) -> Result<Self, String> {
             // A 200 without the layout is not a default layout: treating it as
@@ -387,6 +404,23 @@ mod web {
                 .ok_or_else(|| "missing layout".to_owned())?;
             Ok(Self {
                 layout: LayoutSettings::from_json(layout)?,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct PlanEnvelope {
+        plan: DirectingPlan,
+    }
+
+    impl FromJson for PlanEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                plan: value
+                    .get("plan")
+                    .map(DirectingPlan::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
             })
         }
     }
@@ -450,6 +484,56 @@ mod web {
         parse::<AssetEnvelope>(&raw).map(|answer| answer.asset)
     }
 
+    /// Uploads files dropped on the board editor and appends them as image
+    /// blocks of the target section. Upload errors stay on the board.
+    pub fn upload_dropped_board_images(state: &mut State, files: Vec<JsValue>) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        if state.board_busy {
+            state.board_error =
+                Some("Wird gespeichert – das Bild kann gleich eingefügt werden.".to_owned());
+            return;
+        }
+        let Some(idea_id) = state.board_upload_scope() else {
+            state.board_error = Some(
+                "Dieses Moodboard ist mit keiner Idee verknüpft. Füge zuerst eine Idee als Block hinzu."
+                    .to_owned(),
+            );
+            return;
+        };
+        if state.board_sections.get(state.board_target).is_none() {
+            state.board_error = Some("Lege zuerst einen Bereich an.".to_owned());
+            return;
+        }
+        let seq = state.board_seq;
+        let section = state.board_target;
+        wasm_bindgen_futures::spawn_local(async move {
+            for file in files {
+                match upload_asset(&csrf, &idea_id, file).await {
+                    Ok(asset) => {
+                        handle.update_if(move |s, _| {
+                            s.apply_dropped_board_image(seq, section, asset)
+                        });
+                    }
+                    Err(err) => {
+                        handle.update_if(move |s, _| {
+                            if s.board_seq != seq {
+                                return false;
+                            }
+                            s.board_error = Some(err.message());
+                            true
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     async fn create_idea(csrf: &str, submission: &CaptureSubmission) -> Result<Idea, ApiError> {
         let body = to_json(&submission.to_value()).map_err(|_| ApiError::Parse)?;
         let raw = send("POST", "/api/ideas", Some(csrf), Some(body), None).await?;
@@ -466,7 +550,12 @@ mod web {
             Some(id) => id,
             None => match create_idea(csrf, &submission).await {
                 Ok(idea) => idea.id,
-                Err(err) => return CaptureOutcome::Failed(err.message()),
+                Err(err) => {
+                    return CaptureOutcome::Failed {
+                        retryable: matches!(&err, ApiError::Network | ApiError::Server),
+                        message: err.message(),
+                    };
+                }
             },
         };
         if let Some(file) = file
@@ -711,6 +800,57 @@ mod web {
                 .await
                 .map(|_| ());
             handle.update_if(move |s, _| s.apply_tags_saved(seq, result));
+        });
+    }
+
+    /// Creates or updates one preparation entry: the draft decides which.
+    pub fn save_prep(state: &mut State, idea_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Some(submission) = state.prep_draft() else {
+            return;
+        };
+        let seq = state.prep_seq;
+        let editing = state.prep_editing.clone();
+        let Ok(body) = to_json(&submission.to_value()) else {
+            return;
+        };
+        let path = match &editing {
+            Some(item_id) => format!("/api/ideas/{idea_id}/prep/{item_id}"),
+            None => format!("/api/ideas/{idea_id}/prep"),
+        };
+        let method = if editing.is_some() { "PATCH" } else { "POST" };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<PrepItem, ApiError> =
+                match send(method, &path, Some(&csrf), Some(body), None).await {
+                    Ok(raw) => parse::<PrepEnvelope>(&raw).map(|answer| answer.item),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_prep_saved(seq, result));
+        });
+    }
+
+    /// Deletes one preparation entry and drops it from the open detail.
+    pub fn delete_prep(state: &mut State, idea_id: &str, item_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.prep_seq;
+        let item_id = item_id.to_owned();
+        let answer_id = item_id.clone();
+        let path = format!("/api/ideas/{idea_id}/prep/{item_id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = send("DELETE", &path, Some(&csrf), None, None)
+                .await
+                .map(|_| ());
+            handle.update_if(move |s, _| s.apply_prep_deleted(seq, &answer_id, result));
         });
     }
 
@@ -1048,6 +1188,30 @@ mod web {
         let path = format!("/api/boards/{}", board.id);
         let raw = send("PUT", &path, Some(csrf), Some(body), None).await?;
         Ok(parse::<BoardEnvelope>(&raw)?.board)
+    }
+
+    /// Asks the server for a directing plan of the selected ideas.
+    pub fn create_directing_plan(state: &mut State, request: PlanRequest) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.plan_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = create_directing_plan_task(&csrf, request).await;
+            handle.update_if(move |s, _| s.apply_plan(seq, result));
+        });
+    }
+
+    async fn create_directing_plan_task(
+        csrf: &str,
+        request: PlanRequest,
+    ) -> Result<DirectingPlan, ApiError> {
+        let body = to_json(&request.to_value()).map_err(|_| ApiError::Parse)?;
+        let raw = send("POST", "/api/directing-plans", Some(csrf), Some(body), None).await?;
+        Ok(parse::<PlanEnvelope>(&raw)?.plan)
     }
 
     pub fn publish_board(
@@ -1549,13 +1713,14 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_branding,
-    load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_branding, save_capture, save_comment, save_idea, save_layout, save_tags,
-    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, approve_yellow, create_board, create_directing_plan, create_grant,
+    create_invitation, create_moodboard, delete_asset, delete_board, delete_dictation_asset,
+    delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_branding, load_feedback, load_idea,
+    load_ideas, load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now,
+    publish_board, request_ai, revoke_grant, revoke_publication, save_board, save_branding,
+    save_capture, save_comment, save_idea, save_layout, save_prep, save_tags, set_idea_favorite,
+    start_dictation, start_link_import, upload_dropped_board_images, upload_link_screenshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1563,6 +1728,7 @@ mod native {
     use super::{CaptureSubmission, State};
     use crate::models::{
         AssetComment, BoardContent, Branding, LayoutSettings, MoodboardPlan, PendingShare,
+        PlanRequest,
     };
 
     pub fn load_me(_: &mut State, _: u64) {}
@@ -1575,6 +1741,8 @@ mod native {
     pub fn load_idea(_: &mut State, _: &str, _: u64) {}
     pub fn save_idea(_: &mut State, _: &str) {}
     pub fn save_tags(_: &mut State, _: &str) {}
+    pub fn save_prep(_: &mut State, _: &str) {}
+    pub fn delete_prep(_: &mut State, _: &str, _: &str) {}
     pub fn set_idea_favorite(_: &mut State, _: &str, _: bool) {}
     pub fn delete_idea(_: &mut State, _: &str) {}
     pub fn delete_asset(_: &mut State, _: &str) {}
@@ -1591,6 +1759,7 @@ mod native {
     pub fn save_board(_: &mut State, _: &str, _: BoardContent) {}
     pub fn delete_board(_: &mut State, _: &str) {}
     pub fn create_moodboard(_: &mut State, _: MoodboardPlan) {}
+    pub fn create_directing_plan(_: &mut State, _: PlanRequest) {}
     pub fn publish_board(_: &mut State, _: &str, _: String, _: i32, _: String, _: String) {}
     pub fn revoke_publication(_: &mut State, _: &str) {}
     pub fn save_capture(_: &mut State, _: CaptureSubmission) {}
@@ -1608,13 +1777,14 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, approve_yellow, create_board, create_grant, create_invitation, create_moodboard,
-    delete_asset, delete_board, delete_dictation_asset, delete_idea, dismiss_link_candidates,
-    forget_asset, forget_share, import_link_candidates, load_board, load_boards, load_branding,
-    load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas, load_publications,
-    poll_link_status_now, publish_board, request_ai, revoke_grant, revoke_publication, save_board,
-    save_branding, save_capture, save_comment, save_idea, save_layout, save_tags,
-    set_idea_favorite, start_dictation, start_link_import, upload_link_screenshot,
+    accept_share, approve_yellow, create_board, create_directing_plan, create_grant,
+    create_invitation, create_moodboard, delete_asset, delete_board, delete_dictation_asset,
+    delete_idea, delete_prep, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_branding, load_feedback, load_idea,
+    load_ideas, load_layout, load_me, load_more_ideas, load_publications, poll_link_status_now,
+    publish_board, request_ai, revoke_grant, revoke_publication, save_board, save_branding,
+    save_capture, save_comment, save_idea, save_layout, save_prep, save_tags, set_idea_favorite,
+    start_dictation, start_link_import, upload_link_screenshot,
 };
 
 #[cfg(test)]

@@ -20,6 +20,9 @@ export const routes = {
   ideaAssets: (id: string) => `/api/ideas/${id}/assets`,
   ideaGrants: (id: string) => `/api/ideas/${id}/grants`,
   ideaGrant: (id: string, userId: string) => `/api/ideas/${id}/grants/${userId}`,
+  ideaPrep: (id: string) => `/api/ideas/${id}/prep`,
+  ideaPrepItem: (id: string, itemId: string) => `/api/ideas/${id}/prep/${itemId}`,
+  ideaShoppingPdf: (id: string) => `/api/ideas/${id}/prep/shopping.pdf`,
   assetPreview: (id: string) => `/api/assets/${id}/preview`,
   assetYellowApproval: (id: string) => `/api/assets/${id}/yellow-approval`,
   boards: '/api/boards',
@@ -188,6 +191,21 @@ export async function grantIdea(
   return (await res.json()) as Grant;
 }
 
+/** One preparation entry of an idea; costs are owner-only. */
+export async function createPrepItem(
+  request: APIRequestContext,
+  ideaId: string,
+  data: { kind: string; title: string; note?: string; quantity?: number; price_cents?: number },
+): Promise<Json> {
+  const { csrf } = await me(request);
+  const res = await request.post(routes.ideaPrep(ideaId), {
+    headers: csrfHeader(csrf),
+    data,
+  });
+  expect(res, `POST ${routes.ideaPrep(ideaId)}`).toBeOK();
+  return unwrap((await res.json()) as Json, 'item');
+}
+
 export async function listGrants(
   request: APIRequestContext,
   ideaId: string,
@@ -245,9 +263,16 @@ function mimeTypeOf(filePath: string): string {
   }
 }
 
-export async function createBoard(request: APIRequestContext, title: string): Promise<Json> {
+export async function createBoard(
+  request: APIRequestContext,
+  title: string,
+  ideaId?: string,
+): Promise<Json> {
   const { csrf } = await me(request);
-  const res = await request.post(routes.boards, { headers: csrfHeader(csrf), data: { title } });
+  const res = await request.post(routes.boards, {
+    headers: csrfHeader(csrf),
+    data: ideaId ? { title, idea_id: ideaId } : { title },
+  });
   expect(res, 'POST /api/boards').toBeOK();
   const raw = (await res.json()) as Json;
   // The API wraps the board in an envelope; callers expect the board itself.

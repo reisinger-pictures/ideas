@@ -11,14 +11,16 @@ use rune::{ElementInfo, Env, Key, KeyEvent, Mods, NetworkStatus, Runtime, TextEd
 use crate::api::{ApiError, CaptureOutcome, ShareOutcome};
 use crate::bridge::{MicStart, PickedFile, RecordedAudio};
 use crate::models::{
-    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Branding, Grant,
+    AIResult, ActivePublication, Asset, AssetComment, Block, Board, Branding, DirectingPlan, Grant,
     GuestSelection, INBOX_PAGE_SIZE, Idea, IdeaDetail, Invitation, InvitationFeedback, Invited,
     LayoutSettings, LinkCandidate, LinkStatus, Load, Me, OrganisationBranding, PendingShare,
-    Publication, Published, Route, Section, Session, Source, User, split_tags,
+    PlanQuestion, PlanStep, PrepItem, Publication, Published, Route, Section, Session, Source,
+    User, split_tags,
 };
 use crate::shares::{DRAFT_TTL_MS, OfflineDraft};
 use crate::state::{
-    AiPhase, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState, State,
+    AiPhase, BlockDraft, DictationPhase, DictationTarget, HIGHLIGHT_SECONDS, LinkPhase, SaveState,
+    State,
 };
 use crate::views::{accent_valid, date_only, section_count_label, short_account, view};
 
@@ -182,6 +184,31 @@ fn element(rt: &Runtime<State>, key: &str) -> ElementInfo {
         .unwrap_or_else(|| panic!("missing {key}"))
 }
 
+/// The text the element keyed `key` or any of its descendants shows.
+fn element_text_tree(rt: &Runtime<State>, key: &str) -> String {
+    let elements = rt.elements();
+    let Some(index) = elements
+        .iter()
+        .position(|element| element.key.as_deref() == Some(key))
+    else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    for element in &elements {
+        let mut parent = element.parent;
+        while let Some(p) = parent {
+            if p == index {
+                if let Some(text) = &element.text {
+                    texts.push(text.clone());
+                }
+                break;
+            }
+            parent = elements[p].parent;
+        }
+    }
+    texts.join(" ")
+}
+
 #[test]
 fn logged_out_entry_does_not_offer_the_boards() {
     // The boards list needs a session; before the login the entry stays a
@@ -283,10 +310,13 @@ fn capture_keeps_the_draft_until_the_answer_arrives() {
     assert_eq!(rt.state.draft_title.text, "Sonnenuntergang am See");
 
     let seq = rt.state.capture_seq;
-    assert!(
-        rt.state
-            .apply_capture(seq, CaptureOutcome::Failed("Keine Verbindung.".to_owned()))
-    );
+    assert!(rt.state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Keine Verbindung.".to_owned(),
+            retryable: true,
+        }
+    ));
     assert!(!rt.state.capture_busy);
     assert_eq!(rt.state.draft_title.text, "Sonnenuntergang am See");
 
@@ -829,6 +859,7 @@ fn detail_state() -> State {
         )]),
         ai_results: Vec::new(),
         grants: Vec::new(),
+        prep: Vec::new(),
     };
     assert!(state.apply_idea(1, Ok(detail)));
     state
@@ -2401,6 +2432,22 @@ fn board_drafts_start_clean_and_track_every_edit() {
 }
 
 #[test]
+fn the_picker_target_follows_its_section_through_moves() {
+    let mut state = board_state();
+    state.set_board_target(0);
+    state.move_section(0, 1);
+    assert_eq!(state.board_target, 1, "the target moves with its section");
+    // Moving the other section swaps them back.
+    state.move_section(0, 1);
+    assert_eq!(state.board_target, 0);
+
+    // Removing a section before the target shifts it down.
+    state.set_board_target(1);
+    state.remove_section(0);
+    assert_eq!(state.board_target, 0);
+}
+
+#[test]
 fn board_sections_and_blocks_can_be_reordered_and_edited() {
     let mut state = board_state();
 
@@ -2493,6 +2540,63 @@ fn the_picker_can_choose_another_image_of_an_idea() {
 }
 
 #[test]
+fn a_gallery_keeps_the_picker_until_it_is_full() {
+    let mut state = board_state();
+    state.set_board_target(0);
+    state.add_gallery_block(0);
+    let gallery = state.board_sections[0].blocks.len() - 1;
+    state.focus_board_block(0, gallery);
+    for id in ["asset_1", "asset_2", "asset_3", "asset_4"] {
+        state.add_idea_image_block("idea_1", id);
+        assert_eq!(
+            state.board_target_block,
+            Some(gallery),
+            "the gallery stays the target, so the picker can show its count"
+        );
+    }
+    assert_eq!(state.board_sections[0].blocks[gallery].asset_ids.len(), 4);
+
+    // A fifth picture is dropped; the target stays so the full message shows.
+    state.add_idea_image_block("idea_1", "asset_5");
+    assert_eq!(state.board_sections[0].blocks[gallery].asset_ids.len(), 4);
+    assert_eq!(state.board_target_block, Some(gallery));
+}
+
+#[test]
+fn a_full_gallery_is_announced_in_the_picker() {
+    let mut state = board_state();
+    state.board_sections[0].blocks.push(BlockDraft {
+        kind: "gallery".to_owned(),
+        asset_ids: vec!["asset_1".to_owned(); 4],
+        ..BlockDraft::default()
+    });
+    state.inbox = Load::Ready(vec![Idea {
+        image_asset_ids: vec!["asset_1".to_owned(), "asset_2".to_owned()],
+        ..covered_idea("idea_1", "Strand", "asset_1")
+    }]);
+    let gallery = state.board_sections[0].blocks.len() - 1;
+    state.focus_board_block(0, gallery);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let count = element_text_tree(&rt, "gallery-count");
+    assert!(count.contains("4 von 4"), "the count is shown: {count:?}");
+    assert!(
+        count.contains("voll"),
+        "the full message is shown: {count:?}"
+    );
+
+    // Full means the add controls refuse: the fifth picture never lands.
+    let blocks = rt.state.board_sections[0].blocks.len();
+    press(&mut rt, "idea-image-idea_1");
+    assert_eq!(rt.state.board_sections[0].blocks.len(), blocks);
+    assert_eq!(
+        rt.state.board_sections[0].blocks[gallery].asset_ids.len(),
+        4
+    );
+}
+
+#[test]
 fn the_material_picker_targets_the_opened_block() {
     let mut rt = runtime(board_state());
     rt.frame(0.0);
@@ -2513,6 +2617,256 @@ fn the_picker_offers_to_clear_an_active_filter() {
     assert!(rt.find("picker-reset-filter").is_some());
     press(&mut rt, "picker-reset-filter");
     assert!(!rt.state.filter.is_active());
+}
+
+#[test]
+fn board_blocks_reorder_insert_text_and_switch_display() {
+    let mut state = board_state();
+    // The section starts as [text "Hallo", image "Bild"].
+    state.move_block_to(0, 0, 1);
+    assert_eq!(state.board_sections[0].blocks[0].kind, "image");
+    assert_eq!(state.board_sections[0].blocks[1].kind, "text");
+
+    // A text inserted at index 1 sits between the image and the old text.
+    state.insert_text_block_at(0, 1);
+    let blocks = &state.board_sections[0].blocks;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].kind, "text");
+
+    // The display switch sets single image, gallery and text.
+    state.set_block_display(0, 0, "single");
+    assert_eq!(state.board_sections[0].blocks[0].display, "single");
+    state.set_block_display(0, 0, "gallery");
+    assert_eq!(state.board_sections[0].blocks[0].display, "gallery");
+    state.set_block_display(0, 0, "text");
+    assert_eq!(state.board_sections[0].blocks[0].display, "text");
+    state.set_block_display(0, 0, "");
+    assert_eq!(state.board_sections[0].blocks[0].display, "");
+
+    // The order and the display reach the PUT body as they stand.
+    let content = state.board_content();
+    let kinds: Vec<&str> = content.sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["image", "text", "text"]);
+}
+
+#[test]
+fn the_open_link_import_follows_its_block() {
+    let mut state = board_state();
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(0);
+    let link = state.board_sections[0].blocks.len() - 1;
+    state.board_sections[0].blocks[link].text =
+        TextEdit::new("https://example.test/seite".to_owned());
+    state.start_board_link_import(0, link);
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+    assert_eq!(state.board_link_block, Some((0, link)));
+
+    // Moving the link block up carries the open import with it.
+    state.move_block(0, link, -1);
+    assert_eq!(state.board_link_block, Some((0, link - 1)));
+
+    // A text inserted before it shifts it down, without closing the import.
+    state.insert_text_block_at(0, 0);
+    assert_eq!(state.board_link_block, Some((0, link)));
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+
+    // A block moved from above to below it shifts it up again.
+    state.move_block_to(0, 0, state.board_sections[0].blocks.len() - 1);
+    assert_eq!(state.board_link_block, Some((0, link - 1)));
+
+    // Removing the link block closes its import.
+    let at = state.board_link_block.expect("open import").1;
+    state.remove_block(0, at);
+    assert_eq!(state.board_link_block, None);
+    assert_eq!(state.link_phase, LinkPhase::Idle);
+}
+
+#[test]
+fn a_dropped_picture_becomes_an_image_block() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    let mut picture = asset("asset_9");
+    picture.original_name = "wiese.jpg".to_owned();
+    assert!(state.apply_dropped_board_image(4, 0, picture));
+    let block = state.board_sections[0].blocks.last().expect("new block");
+    assert_eq!(block.kind, "image");
+    assert_eq!(block.asset_id, "asset_9");
+    assert_eq!(block.text.text, "wiese.jpg");
+    assert!(!state.board_saved);
+
+    // An answer for a board the user left meanwhile changes nothing.
+    let before = state.board_sections[0].blocks.len();
+    assert!(!state.apply_dropped_board_image(3, 0, asset("asset_10")));
+    assert_eq!(state.board_sections[0].blocks.len(), before);
+}
+
+#[test]
+fn a_drop_during_save_is_refused_with_a_status() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    state.board_busy = true;
+    let before = state.board_sections[0].blocks.len();
+    assert!(!state.apply_dropped_board_image(4, 0, asset("asset_9")));
+    assert_eq!(state.board_sections[0].blocks.len(), before);
+    assert!(
+        state
+            .board_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Wird gespeichert"),
+        "the refusal says why: {:?}",
+        state.board_error
+    );
+
+    // After the save answer the same drop lands.
+    state.board_busy = false;
+    assert!(state.apply_dropped_board_image(4, 0, asset("asset_9")));
+    assert_eq!(state.board_sections[0].blocks.len(), before + 1);
+}
+
+#[test]
+fn a_dropped_non_image_is_refused_with_a_status() {
+    let mut state = board_state();
+    state.board_seq = 4;
+    let mut file = asset("asset_pdf");
+    file.kind = "document".to_owned();
+    assert!(state.apply_dropped_board_image(4, 0, file));
+    assert!(
+        state
+            .board_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Nur Bilddateien"),
+        "a non-image drop explains itself: {:?}",
+        state.board_error
+    );
+}
+
+#[test]
+fn board_block_keyboard_and_drag_move_the_same_order() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut state = board_state();
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    let before = state.board_sections[0].blocks[0].text.text.clone();
+    assert!(state.handle_block_key(
+        0,
+        0,
+        &KeyEvent {
+            key: Key::Down,
+            mods: alt
+        }
+    ));
+    assert_eq!(state.board_sections[0].blocks[1].text.text, before);
+    assert!(state.handle_block_key(
+        0,
+        1,
+        &KeyEvent {
+            key: Key::Up,
+            mods: alt
+        }
+    ));
+    assert_eq!(state.board_sections[0].blocks[0].text.text, before);
+
+    // Drag: grab the first block, move two rows down, drop.
+    state.begin_block_drag(0, 0);
+    state.move_block_drag(80.0, 40.0);
+    assert_eq!(state.board_drag_target, Some(1));
+    state.end_block_drag(false);
+    assert_eq!(state.board_sections[0].blocks[1].text.text, before);
+    assert_eq!(state.board_drag, None);
+    assert_eq!(state.board_drag_target, None);
+
+    // A cancelled gesture puts nothing back and keeps the order.
+    let order: Vec<String> = state.board_sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.text.clone())
+        .collect();
+    state.begin_block_drag(0, 0);
+    state.move_block_drag(80.0, 40.0);
+    state.end_block_drag(true);
+    let after: Vec<String> = state.board_sections[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.text.clone())
+        .collect();
+    assert_eq!(after, order);
+}
+
+#[test]
+fn link_candidates_become_board_blocks() {
+    let mut state = board_state();
+    // A board without its own idea borrows the idea of its first block.
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(1);
+    let link = state.board_sections[1].blocks.len() - 1;
+    state.board_sections[1].blocks[link].text =
+        TextEdit::new("https://example.test/seite".to_owned());
+    state.start_board_link_import(1, link);
+    assert_eq!(state.link_phase, LinkPhase::Importing);
+
+    let seq = state.link_seq;
+    assert!(state.apply_link_status(
+        seq,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: vec![
+                candidate("lcan_1", "https://example.test/1.jpg"),
+                candidate("lcan_2", "https://example.test/2.jpg"),
+            ],
+        }),
+    ));
+    assert_eq!(state.link_selected.len(), 1);
+    state.select_all_link_candidates(true);
+    state.link_as_gallery = true;
+    state.import_link_candidates();
+    let seq = state.link_seq;
+    assert!(state.apply_link_imported(seq, Ok(vec![asset("asset_2"), asset("asset_3")])));
+
+    // One gallery block follows the link block, in candidate order.
+    let blocks = &state.board_sections[1].blocks;
+    assert_eq!(blocks[link + 1].kind, "gallery");
+    assert_eq!(
+        blocks[link + 1].asset_ids,
+        vec!["asset_2".to_owned(), "asset_3".to_owned()]
+    );
+    assert_eq!(blocks[link + 1].display, "gallery");
+    assert!(state.link_candidates.is_empty());
+}
+
+#[test]
+fn a_link_without_images_creates_no_block() {
+    let mut state = board_state();
+    state.set_board_target(1);
+    state.add_idea_block("idea_1", true);
+    state.add_link_block(1);
+    let link = state.board_sections[1].blocks.len() - 1;
+    state.start_board_link_import(1, link);
+    let before = state.board_sections[1].blocks.len();
+    let seq = state.link_seq;
+    assert!(state.apply_link_status(
+        seq,
+        Ok(LinkStatus {
+            sources: vec![ready_source()],
+            candidates: Vec::new(),
+        }),
+    ));
+    assert_eq!(state.board_sections[1].blocks.len(), before);
+    assert!(
+        state
+            .link_notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Keine Bilder")
+    );
 }
 
 #[test]
@@ -2734,6 +3088,206 @@ fn selection_mode_collects_ideas_for_a_moodboard() {
     assert!(!rt.state.selecting);
     assert!(rt.state.selected_ideas.is_empty());
     assert_eq!(rt.state.route, Route::Board("board_9".to_owned()));
+}
+
+#[test]
+fn directing_plan_uses_the_selection_and_applies_scoped_answers() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand"), idea("idea_2", "Hafen")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_2");
+    state.toggle_idea_selected("idea_1");
+    state
+        .plan_constraints
+        .replace_text(" Goldene Stunde \n\nkeine Drohne ".to_owned());
+    state.plan_exclusions.replace_text("kein Stativ".to_owned());
+    state
+        .plan_instruction
+        .replace_text(" Ruhige Serie ".to_owned());
+
+    let request = state.plan_request().expect("request");
+    assert_eq!(
+        request.idea_ids,
+        vec!["idea_1".to_owned(), "idea_2".to_owned()]
+    );
+    assert_eq!(request.constraints, vec!["Goldene Stunde", "keine Drohne"]);
+    assert_eq!(request.exclusions, vec!["kein Stativ"]);
+    assert_eq!(request.instruction, "Ruhige Serie");
+
+    state.generate_plan();
+    assert!(state.plan_busy);
+    assert_eq!(state.route, Route::Plan);
+    let seq = state.plan_seq;
+    let plan = DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Widerspruch: mit Hut und ohne Hut".to_owned(),
+            kind: "conflict".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        ..DirectingPlan::default()
+    };
+    assert!(!state.apply_plan(seq.saturating_sub(1), Ok(plan.clone())));
+    assert!(state.plan_busy, "a stale answer changes nothing");
+    assert!(state.apply_plan(seq, Ok(plan)));
+    assert!(!state.plan_busy);
+    assert!(matches!(&state.plan, Load::Ready(_)));
+
+    state.close_plan();
+    assert_eq!(state.route, Route::Inbox);
+    assert_eq!(state.selected_ideas.len(), 2, "closing keeps the selection");
+}
+
+#[test]
+fn a_failed_plan_shows_the_message_and_keeps_the_selection() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.generate_plan();
+    let seq = state.plan_seq;
+
+    assert!(state.apply_plan(seq, Err(ApiError::Server)));
+    match &state.plan {
+        Load::Failed(message) => assert_eq!(message, &ApiError::Server.message()),
+        other => panic!("plan = {other:?}"),
+    }
+    assert_eq!(state.selected_ideas.len(), 1);
+    assert_eq!(state.route, Route::Plan);
+}
+
+#[test]
+fn plan_view_offers_the_requirement_inputs_and_starts_the_request() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    state.plan = Load::Ready(DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            description: "Gegenlicht am Meer.".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Welches Objektiv?".to_owned(),
+            kind: "open".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        checklist: vec!["Akkus laden".to_owned()],
+        ..DirectingPlan::default()
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert!(rt.find("plan").is_some());
+    assert!(rt.find("plan-constraints").is_some());
+    assert!(rt.find("plan-exclusions").is_some());
+    assert!(rt.find("plan-instruction").is_some());
+    press(&mut rt, "plan-create");
+    assert!(rt.state.plan_busy);
+    assert_eq!(rt.state.route, Route::Plan);
+}
+
+#[test]
+fn leaving_the_plan_returns_focus_to_the_selection_bar() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // The selection survives, so the focus target of the inbox is the
+    // selection bar, not the "Moodboard zusammenstellen" toggle.
+    assert!(rt.find("select-mode").is_none());
+    rt.click("back");
+    // The selection bar reappears with the next frame; the focus request
+    // resolves once its target is shown.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.route, Route::Inbox);
+    assert!(rt.state.selecting);
+    assert_eq!(focused_key(&rt).as_deref(), Some("plan-open"));
+}
+
+#[test]
+fn opening_the_plan_focuses_its_first_field() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "plan-open");
+    assert_eq!(rt.state.route, Route::Plan);
+    assert_eq!(focused_key(&rt).as_deref(), Some("plan-constraints"));
+}
+
+#[test]
+fn a_running_plan_keeps_its_button_focusable_and_announces_the_result() {
+    let mut state = ready_state();
+    state.inbox = Load::Ready(vec![idea("idea_1", "Strand")]);
+    state.start_selection();
+    state.toggle_idea_selected("idea_1");
+    state.route = Route::Plan;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    press(&mut rt, "plan-create");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.plan_busy);
+    let create = element(&rt, "plan-create");
+    assert!(create.focusable, "the pressed control stays focusable");
+    assert!(create.disabled, "busy is announced, not the disabled state");
+    assert!(create.busy);
+    assert_eq!(
+        element_text(&rt, "plan-status-text"),
+        "Regieplan wird erstellt …"
+    );
+
+    let seq = rt.state.plan_seq;
+    let plan = DirectingPlan {
+        title: "Regieplan".to_owned(),
+        steps: vec![PlanStep {
+            position: 1,
+            idea_id: "idea_1".to_owned(),
+            title: "Strand".to_owned(),
+            ..PlanStep::default()
+        }],
+        questions: vec![PlanQuestion {
+            text: "Welches Objektiv?".to_owned(),
+            kind: "open".to_owned(),
+            ..PlanQuestion::default()
+        }],
+        checklist: vec!["Akkus laden".to_owned()],
+        ..DirectingPlan::default()
+    };
+    assert!(rt.state.apply_plan(seq, Ok(plan)));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // The finished plan announces through the persistent status line and its
+    // sections are real headings.
+    assert_eq!(
+        element_text(&rt, "plan-status-text"),
+        "Regieplan fertig: 1 Schritt, 1 Frage, 1 Punkt auf der Checkliste."
+    );
+    assert_eq!(element(&rt, "plan-heading").level, Some(2));
+    assert_eq!(element(&rt, "plan-questions-heading").level, Some(3));
+    assert_eq!(element(&rt, "plan-checklist-heading").level, Some(3));
 }
 
 #[test]
@@ -3029,6 +3583,192 @@ fn an_unrestored_draft_is_not_overwritten_by_typing() {
     );
 }
 
+#[test]
+fn a_saved_capture_keeps_an_unrelated_stored_draft() {
+    let mut state = signed_in();
+    let draft = OfflineDraft::new("user_1", "Alter Entwurf", "", 1_000.0);
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+
+    // A new capture is typed and saved without restoring the stored draft.
+    state.draft_title = TextEdit::new("Neue Idee");
+    state.save_capture();
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.title.as_str()),
+        Some("Alter Entwurf")
+    );
+}
+
+#[test]
+fn offline_save_keeps_the_submission_pending() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    let draft = state.draft.clone().expect("draft");
+    assert!(draft.is_pending());
+    assert!(!draft.client_id.is_empty());
+    assert_eq!(
+        state.capture_client_id.as_deref(),
+        Some(draft.client_id.as_str())
+    );
+}
+
+#[test]
+fn reconnecting_sends_a_pending_draft_with_its_key() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    let key = state.draft.as_ref().expect("draft").client_id.clone();
+
+    assert!(state.apply_network(true));
+    assert!(state.capture_busy);
+    let sent = state.capture_submitted.clone().expect("submission");
+    assert_eq!(sent.client_id, key);
+    assert_eq!(sent.body, "Offline erfasst");
+
+    // A reconnect during the request does not start a second one.
+    state.apply_network(false);
+    state.apply_network(true);
+    assert!(state.capture_busy);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Saved {
+            idea_id: "idea_9".to_owned(),
+        }
+    ));
+    assert!(state.draft.is_none());
+    // Nothing is left to send on the next reconnect.
+    state.apply_network(false);
+    state.apply_network(true);
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_plain_autosave_is_not_sent_on_reconnect() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Nur getippt");
+    assert!(state.autosave_draft());
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn editing_after_an_offline_save_drops_the_pending_send() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Erster Stand");
+    state.save_capture();
+    assert!(state.draft.as_ref().is_some_and(OfflineDraft::is_pending));
+    let key = state.capture_client_id.clone();
+
+    state.draft_title = TextEdit::new("Zweiter Stand");
+    assert!(state.autosave_draft());
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+    // The next send is a new request, not a retry of the old content.
+    assert!(state.capture_client_id.is_none());
+    assert_ne!(state.capture_client_id, key);
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_retryable_failure_keeps_the_pending_draft() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    state.apply_network(true);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Keine Verbindung.".to_owned(),
+            retryable: true,
+        }
+    ));
+    assert!(state.draft.as_ref().is_some_and(OfflineDraft::is_pending));
+
+    state.apply_network(false);
+    assert!(state.apply_network(true));
+    assert!(state.capture_busy);
+}
+
+#[test]
+fn a_rejected_retry_is_not_sent_again_automatically() {
+    let mut state = signed_in();
+    state.share_online = false;
+    state.draft_title = TextEdit::new("Offline erfasst");
+    state.save_capture();
+    state.apply_network(true);
+    let seq = state.capture_seq;
+    assert!(state.apply_capture(
+        seq,
+        CaptureOutcome::Failed {
+            message: "Die Anfrage wurde abgelehnt.".to_owned(),
+            retryable: false,
+        }
+    ));
+    assert!(
+        state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.is_pending())
+    );
+
+    state.apply_network(false);
+    assert!(state.apply_network(true));
+    assert!(!state.capture_busy);
+}
+
+#[test]
+fn a_loaded_pending_draft_is_sent_once() {
+    let mut state = signed_in();
+    let draft =
+        OfflineDraft::new("user_1", "Aus dem Speicher", "", 1_000.0).submitted("cap-stored");
+    assert!(state.apply_draft(Some(draft), 2_000.0));
+    assert!(state.capture_busy);
+    assert_eq!(
+        state
+            .capture_submitted
+            .as_ref()
+            .map(|submission| submission.client_id.as_str()),
+        Some("cap-stored")
+    );
+}
+
+#[test]
+fn a_foreign_or_expired_pending_draft_is_not_sent() {
+    let mut state = signed_in();
+    let foreign = OfflineDraft::new("user_2", "Fremd", "", 1_000.0).submitted("cap-foreign");
+    assert!(!state.apply_draft(Some(foreign), 2_000.0));
+    assert!(!state.capture_busy);
+
+    let old = OfflineDraft::new("user_1", "Alt", "", 1_000.0).submitted("cap-old");
+    assert!(!state.apply_draft(Some(old), 1_000.0 + DRAFT_TTL_MS + 1.0));
+    assert!(!state.capture_busy);
+}
+
 // --- PWA shell -------------------------------------------------------------
 
 fn web_file(name: &str) -> String {
@@ -3058,6 +3798,7 @@ fn manifest_is_installable_and_registers_the_share_target() {
             .to_owned()
     };
     assert_eq!(string(&manifest, "name"), "Ideas");
+    assert_eq!(string(&manifest, "id"), "/");
     assert_eq!(string(&manifest, "start_url"), "/");
     assert_eq!(string(&manifest, "scope"), "/");
     assert_eq!(string(&manifest, "display"), "standalone");
@@ -3125,12 +3866,15 @@ fn service_worker_caches_only_the_public_shell_and_handles_shares() {
         .nth(1)
         .and_then(|rest| rest.split(';').next())
         .expect("private prefixes");
-    for prefix in ["/api/", "/media/", "/p/", "/i/", "/s/", "/share"] {
+    for prefix in ["/api", "/media", "/p", "/s", "/i", "/share", "/auth"] {
         assert!(
             private.contains(&format!("'{prefix}'")),
             "not private: {prefix}"
         );
     }
+    // A personalized answer is never stored, whatever its extension says.
+    assert!(sw.contains("no-store|private"));
+    assert!(sw.contains("has('Set-Cookie')"));
 
     // The share-target POST is parked before the cache rules and only ever
     // lands in IndexedDB, never in a Cache.
@@ -4135,4 +4879,265 @@ fn closing_a_board_returns_focus_to_its_card() {
     rt.click("back");
     assert_eq!(rt.state.route, Route::Boards);
     assert_eq!(focused_key(&rt).as_deref(), Some("board-board_1"));
+}
+
+fn prep_entry(id: &str, kind: &str, title: &str, price: Option<i64>) -> PrepItem {
+    PrepItem {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        title: title.to_owned(),
+        quantity: 1,
+        price_cents: price,
+        ..PrepItem::default()
+    }
+}
+
+#[test]
+fn prep_draft_reads_kind_quantity_and_price() {
+    let mut state = detail_state();
+    state.prep_kind = "shopping".to_owned();
+    state.prep_title.replace_text("Film");
+    state.prep_quantity.replace_text("3");
+    state.prep_price.replace_text("4,99");
+    let draft = state.prep_draft().expect("draft");
+    assert_eq!(draft.kind, "shopping");
+    assert_eq!(draft.quantity, 3);
+    assert_eq!(draft.price_cents, 499);
+
+    // Costs belong to the shopping list; another list stays free.
+    state.prep_kind = "prop".to_owned();
+    assert_eq!(state.prep_draft().expect("draft").price_cents, 0);
+
+    state.prep_quantity.replace_text("0");
+    assert!(state.prep_draft().is_none());
+    assert_eq!(
+        state.prep_draft_error(),
+        Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.")
+    );
+}
+
+#[test]
+fn prep_list_edits_replace_and_delete_entries() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![
+            prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250)),
+            prep_entry("prep_2", "prop", "Stuhl", None),
+        ];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("prep-group-shopping").is_some());
+    assert!(rt.find("prep-item-prep_1").is_some());
+    assert!(rt.find("prep-editor").is_some());
+    assert!(rt.find("prep-pdf").is_some());
+
+    // Editing loads the stored entry into the draft.
+    rt.state.begin_prep_edit("prep_1");
+    assert_eq!(rt.state.prep_editing.as_deref(), Some("prep_1"));
+    assert_eq!(rt.state.prep_title.text, "Sonnenblumen");
+    assert_eq!(rt.state.prep_price.text, "12,50 €");
+
+    // Saving marks the request; the answer replaces the entry and clears
+    // the draft.
+    rt.state.prep_title.replace_text("Sonnenblumen groß");
+    rt.state.prep_price.replace_text("15,00");
+    rt.state.save_prep();
+    assert!(rt.state.prep_busy);
+    let seq = rt.state.prep_seq;
+    let saved = PrepItem {
+        title: "Sonnenblumen groß".to_owned(),
+        price_cents: Some(1500),
+        ..prep_entry("prep_1", "shopping", "", None)
+    };
+    assert!(rt.state.apply_prep_saved(seq, Ok(saved)));
+    assert!(!rt.state.prep_busy);
+    assert!(rt.state.prep_editing.is_none());
+    let detail = rt.state.detail.ready().expect("detail");
+    let item = detail
+        .prep
+        .iter()
+        .find(|item| item.id == "prep_1")
+        .expect("item");
+    assert_eq!(item.title, "Sonnenblumen groß");
+    assert_eq!(item.price_cents, Some(1500));
+
+    // The first delete press only arms; the second one removes the entry.
+    rt.state.delete_prep("prep_2");
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_2"));
+    rt.state.delete_prep("prep_2");
+    assert!(rt.state.prep_busy);
+    let seq = rt.state.prep_seq;
+    assert!(rt.state.apply_prep_deleted(seq, "prep_2", Ok(())));
+    let detail = rt.state.detail.ready().expect("detail");
+    assert!(detail.prep.iter().all(|item| item.id != "prep_2"));
+}
+
+#[test]
+fn reader_prep_is_read_only_and_without_costs() {
+    let mut state = reader_detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![
+            prep_entry("prep_1", "shopping", "Sonnenblumen", None),
+            prep_entry("prep_2", "location", "Hafen", None),
+        ];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("prep-item-prep_1").is_some());
+    assert!(rt.find("prep-group-location").is_some());
+    for absent in [
+        "prep-editor",
+        "prep-save",
+        "prep-pdf",
+        "prep-edit-prep_1",
+        "prep-delete-prep_1",
+    ] {
+        assert!(
+            rt.find(absent).is_none(),
+            "{absent} must not render for a reader"
+        );
+    }
+    let detail = rt.state.detail.ready().expect("detail");
+    assert!(detail.prep.iter().all(|item| item.price_cents.is_none()));
+}
+
+#[test]
+fn prep_controls_name_their_entry_and_sections_are_headings() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250))];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(
+        element_label(&rt, "prep-edit-prep_1"),
+        "Sonnenblumen bearbeiten"
+    );
+    assert_eq!(
+        element_label(&rt, "prep-delete-prep_1"),
+        "Sonnenblumen löschen"
+    );
+    // The preparation note must not share the name of the idea's note.
+    assert_eq!(element_label(&rt, "prep-note"), "Notiz zum Eintrag");
+    assert_ne!(
+        element_label(&rt, "prep-note"),
+        element_label(&rt, "detail-body")
+    );
+    let heading = element(&rt, "prep-heading");
+    assert_eq!(heading.role, "heading");
+    assert_eq!(heading.level, Some(2));
+}
+
+#[test]
+fn prep_form_fields_carry_visible_captions() {
+    let mut state = detail_state();
+    state.prep_kind = "shopping".to_owned();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for expected in [
+        "Bezeichnung",
+        "Notiz zum Eintrag (optional)",
+        "Menge",
+        "Preis in Euro",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "missing caption {expected}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_prep_draft_shows_an_alert_next_to_the_fields() {
+    let mut state = detail_state();
+    state.prep_title.replace_text("Film");
+    state.prep_quantity.replace_text("0");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    assert_eq!(element(&rt, "prep-draft-error").role, "alert");
+    assert!(rt.elements().into_iter().any(|element| {
+        element.text.as_deref() == Some("Die Menge muss eine Zahl zwischen 1 und 999 sein.")
+    }));
+}
+
+#[test]
+fn prep_deletion_keeps_focus_and_reports_through_the_status_line() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "shopping", "Sonnenblumen", Some(1250))];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prep-delete-prep_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "Erneut drücken löscht „Sonnenblumen“ dauerhaft. Escape bricht ab."
+    );
+
+    // The second press sends the delete: the control stays focusable and the
+    // focus moves to the editor, whose row disappears on success.
+    press_key(&mut rt, Key::Enter);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.prep_busy);
+    assert_eq!(rt.state.prep_delete_busy.as_deref(), Some("prep_1"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("prep-title"));
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "„Sonnenblumen“ wird gelöscht …"
+    );
+    let delete = element(&rt, "prep-delete-prep_1");
+    assert!(delete.focusable, "the busy delete stays focusable");
+    assert!(delete.disabled);
+    assert!(delete.busy);
+
+    let seq = rt.state.prep_seq;
+    assert!(rt.state.apply_prep_deleted(seq, "prep_1", Ok(())));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "prep-status-text"),
+        "Eintrag „Sonnenblumen“ gelöscht."
+    );
+    assert!(rt.find("prep-item-prep_1").is_none());
+}
+
+#[test]
+fn escape_cancels_an_armed_prep_delete() {
+    let mut state = detail_state();
+    if let Load::Ready(detail) = &mut state.detail {
+        detail.prep = vec![prep_entry("prep_1", "prop", "Stuhl", None)];
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prep-delete-prep_1", true));
+    rt.frame(0.0);
+
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.prep_delete_armed.as_deref(), Some("prep_1"));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.prep_delete_armed.is_none());
+    assert_eq!(
+        rt.state.prep_notice.as_deref(),
+        Some("Löschen abgebrochen.")
+    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("prep-delete-prep_1"));
 }

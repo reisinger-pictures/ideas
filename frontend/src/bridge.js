@@ -198,19 +198,35 @@ export function loadDraft(owner) {
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed.title !== 'string' || typeof parsed.url !== 'string') return null;
-      return { title: parsed.title, url: parsed.url, savedAt: Number(parsed.savedAt) || 0 };
+      return {
+        title: parsed.title,
+        url: parsed.url,
+        savedAt: Number(parsed.savedAt) || 0,
+        // Drafts from older shells carry neither field: they stay autosaves.
+        pending: parsed.pending === true,
+        clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
+      };
     } catch (error) {
       return null;
     }
   });
 }
 
-export function saveDraft(owner, title, url, savedAt) {
+export function saveDraft(owner, title, url, savedAt, pending, clientId) {
   try {
-    localStorage.setItem(draftKey(owner), JSON.stringify({ title, url, savedAt }));
+    localStorage.setItem(
+      draftKey(owner),
+      JSON.stringify({ title, url, savedAt, pending: pending === true, clientId: clientId || '' }),
+    );
   } catch (error) {
     // Storage may be full or blocked; the in-memory draft still works.
   }
+}
+
+/// Whether the browser currently reports a connection. The app trusts this at
+/// boot, before the first network change event arrives.
+export function isOnline() {
+  return navigator.onLine !== false;
 }
 
 export function clearDraft(owner) {
@@ -424,6 +440,73 @@ export function pickFile(accept) {
     input.addEventListener('cancel', () => finish(null), { once: true });
     input.click();
   });
+}
+
+// A drop never queues more than a gallery can hold.
+const MAX_DROPPED_FILES = 4;
+
+// Files dropped on the app, waiting for Rust (`takeDroppedFiles`).
+const droppedFiles = [];
+let droppedNotice = '';
+let fileDropsInstalled = false;
+let wakeApp = null;
+
+/// Takes file drops for the app instead of letting the browser open them.
+/// A focused text field keeps Rune's own drop-as-paste behaviour. `wake`
+/// runs a frame so Rust drains the queue.
+export function installFileDrops(wake) {
+  wakeApp = typeof wake === 'function' ? wake : null;
+  if (fileDropsInstalled) return;
+  fileDropsInstalled = true;
+  const editing = () => {
+    const active = document.activeElement;
+    return !!active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT');
+  };
+  window.addEventListener(
+    'dragover',
+    (event) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      if (!editing()) event.dataTransfer.dropEffect = 'copy';
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    'drop',
+    (event) => {
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      // A focused field takes a text drop as a paste (Rune's canvas listener),
+      // but a dropped file always belongs to the app: a field cannot use it.
+      event.preventDefault();
+      for (const file of files) {
+        if (file.type && !file.type.startsWith('image/')) {
+          droppedNotice = 'Nur Bilddateien können eingefügt werden.';
+          continue;
+        }
+        if (droppedFiles.length >= MAX_DROPPED_FILES) {
+          droppedNotice =
+            'Höchstens 4 Dateien auf einmal – die übrigen wurden nicht übernommen.';
+          break;
+        }
+        droppedFiles.push(file);
+      }
+      if (wakeApp) wakeApp();
+    },
+    { capture: true },
+  );
+}
+
+/// Hands the files dropped since the last call to Rust and clears the queue.
+export function takeDroppedFiles() {
+  return droppedFiles.splice(0, droppedFiles.length);
+}
+
+/// The last refused drop's German message for Rust, cleared on read.
+export function takeDropNotice() {
+  const notice = droppedNotice;
+  droppedNotice = '';
+  return notice;
 }
 
 /// A UUID for the idempotent create request.

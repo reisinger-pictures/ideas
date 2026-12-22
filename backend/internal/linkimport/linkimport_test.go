@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/reisinger-pictures/ideas/backend/internal/jobs"
 	"github.com/reisinger-pictures/ideas/backend/internal/media"
 	"github.com/reisinger-pictures/ideas/backend/internal/store"
 )
@@ -203,11 +204,12 @@ func TestJobKeepsSourceWhenFetchFails(t *testing.T) {
 	payload, _ := json.Marshal(JobPayload{IdeaID: idea.ID, URL: "https://example.test/page"})
 	job := store.Job{ID: "job_1", OwnerID: u.ID, Kind: "link-import", Payload: string(payload)}
 
-	if err := h(ctx, job); err == nil {
-		t.Fatalf("the failing fetch must be reported")
+	// A refused target cannot improve on retry: the error is permanent.
+	if err := h(ctx, job); !errors.Is(err, jobs.ErrPermanent) {
+		t.Fatalf("a refused target must end the retries, got %v", err)
 	}
-	if err := h(ctx, job); err == nil {
-		t.Fatalf("the failing fetch must be reported again")
+	if err := h(ctx, job); !errors.Is(err, jobs.ErrPermanent) {
+		t.Fatalf("the failing fetch must be reported again as permanent, got %v", err)
 	}
 	sources, err := st.Sources(ctx, idea.ID)
 	if err != nil {
@@ -215,6 +217,9 @@ func TestJobKeepsSourceWhenFetchFails(t *testing.T) {
 	}
 	if len(sources) != 1 || !strings.Contains(sources[0]["url"], "example.test") {
 		t.Fatalf("the source must be stored exactly once even after failed fetches: %+v", sources)
+	}
+	if sources[0]["status"] != "error" || sources[0]["error"] == "" {
+		t.Fatalf("the refused target must show as an error at once: %+v", sources[0])
 	}
 }
 

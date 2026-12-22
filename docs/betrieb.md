@@ -283,7 +283,7 @@ Job und soll Anfragen kurz halten.
 
 - **GPU im Browser:** Die vollständige Grafikdarstellung braucht WebGPU oder WebGL2. Ohne GPU zeichnet Rune die ersten Frames über den CPU-Pfad oder zeigt eine deutsche Erklärung; der echte GPU-Pfad ist nicht in der Browser-Suite abgedeckt (I15).
 - **Android-Share-Target:** Funktioniert nur mit installierter PWA auf Android; iOS bietet kein vergleichbares Teilen-Ziel.
-- **Kein Background Sync als Garantie:** Offline erfasste Inhalte werden beim nächsten Öffnen synchronisiert; lokale Entwürfe haben Ablauf und Löschoption.
+- **Kein Background Sync als Garantie:** Ausdrücklich abgegebene Erfassungen werden beim nächsten Verbinden genau einmal gesendet (der Idempotenz-Schlüssel verhindert Dubletten); reine Entwürfe werden nur angeboten. Lokale Entwürfe haben Ablauf und Löschoption, Dateien werden offline nicht gesichert.
 - **PDF und Screenshot sind endgültig:** Ein einmal heruntergeladenes PDF oder ein Screenshot lässt sich nach Widerruf nicht zurückholen. Widerruf wirkt nur auf künftige Abrufe über den Dienst.
 - **Ein Dienst, eine Datenbank:** SQLite ist nicht für mehrere parallele Instanzen gedacht.
 - **Modelle werden nicht mitgeliefert:** Transkription braucht ein lokales Whisper-Modell; KI braucht einen erreichbaren Adapter.

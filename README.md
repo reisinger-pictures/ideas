@@ -47,7 +47,9 @@ umgesetzt.
 
 Der künftige Backlog F01–F09 (persönliche Auswahl, visuelle Recherche, Shootingvorbereitung,
 Regie, weitere Gestaltung, Zusammenarbeit, Portal, MCP, weitere Datenquellen) gehört **nicht** zu
-v0.1.0.
+v0.1.0. Aus F08 liegt eine Vorarbeit im Baum: ein lesender MCP-Zugang, eine
+Browser-Erweiterung und ein Desktop-Share-Helfer für die Schnellerfassung
+(siehe [`docs/mcp.md`](docs/mcp.md)).
 
 ## Schnellstart
 

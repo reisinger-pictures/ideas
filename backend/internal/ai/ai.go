@@ -44,11 +44,13 @@ func (c *Client) Enabled() bool { return c != nil && c.BaseURL != "" && c.Model 
 
 // Field describes one allowed answer field.
 type Field struct {
-	Type     string // "string", "strings", "number", "bool"
+	Type     string // "string", "strings", "number", "bool", "objects"
 	Required bool
 	MaxLen   int
 	MaxItems int
 	Enum     []string
+	// Items is the per-item schema of an "objects" field.
+	Items Schema
 }
 
 // Schema is strict: unknown fields are rejected.
@@ -95,6 +97,23 @@ func (s Schema) Validate(v map[string]any) error {
 				}
 				if f.MaxLen > 0 && len([]rune(str)) > f.MaxLen {
 					return fmt.Errorf("field %q has an item that is too long", k)
+				}
+			}
+		case "objects":
+			arr, ok := raw.([]any)
+			if !ok {
+				return fmt.Errorf("field %q must be a list of objects", k)
+			}
+			if f.MaxItems > 0 && len(arr) > f.MaxItems {
+				return fmt.Errorf("field %q has too many items", k)
+			}
+			for _, item := range arr {
+				obj, ok := item.(map[string]any)
+				if !ok {
+					return fmt.Errorf("field %q must be a list of objects", k)
+				}
+				if err := f.Items.Validate(obj); err != nil {
+					return fmt.Errorf("field %q item: %w", k, err)
 				}
 			}
 		case "number":
@@ -280,6 +299,83 @@ func PresentationPrompt(in Input) (string, string) {
 func VariantsPrompt(in Input) (string, string) {
 	return systemPrompt, "Beschreibe drei mögliche Bildvarianten als Stichpunkte.\n" + contextText(in) +
 		"\nAntworte als {\"variants\": [\"...\"]}."
+}
+
+// PlanIdea is one idea of a directing plan prompt. Only text and a picture
+// count reach the model: no asset ids, file names or person links.
+type PlanIdea struct {
+	ID     string
+	Title  string
+	Body   string
+	Tags   []string
+	Images int
+}
+
+// PlanInput is everything the model may see while drafting a directing plan.
+type PlanInput struct {
+	Ideas       []PlanIdea
+	Constraints []string
+	Exclusions  []string
+	Instruction string
+}
+
+const planSystemPrompt = `You help plan a photo series. Answer in German.
+Use only the ideas and IDs the user provides. Never invent ideas, people, places or file names.
+Confirmed requirements and exclusions are binding. If they contradict each other or your suggestion, ask a question instead of changing them.
+Mark every unresolved point as a question.
+Reply with a single JSON object and nothing else.`
+
+// PlanPrompt asks for an order, one description per idea, questions and a
+// checklist. The reference validation happens after the answer, in the
+// directing package.
+func PlanPrompt(in PlanInput) (string, string) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Regieplan für %d Ideen.", len(in.Ideas))
+	for _, idea := range in.Ideas {
+		b.WriteString("\n\nIdee ")
+		b.WriteString(idea.ID)
+		b.WriteString("\nTitel: ")
+		b.WriteString(truncate(idea.Title, 300))
+		b.WriteString("\nNotiz: ")
+		b.WriteString(truncate(idea.Body, 800))
+		if len(idea.Tags) > 0 {
+			b.WriteString("\nTags: ")
+			b.WriteString(strings.Join(idea.Tags, ", "))
+		}
+		fmt.Fprintf(&b, "\nBilder: %d", idea.Images)
+	}
+	if len(in.Constraints) > 0 {
+		b.WriteString("\n\nBestätigte Vorgaben:\n- ")
+		b.WriteString(strings.Join(in.Constraints, "\n- "))
+	}
+	if len(in.Exclusions) > 0 {
+		b.WriteString("\n\nBestätigte Ausschlüsse:\n- ")
+		b.WriteString(strings.Join(in.Exclusions, "\n- "))
+	}
+	if strings.TrimSpace(in.Instruction) != "" {
+		b.WriteString("\n\nWunsch:\n")
+		b.WriteString(truncate(in.Instruction, 2000))
+	}
+	b.WriteString(`
+
+Ordne die Ideen in einer sinnvollen Reihenfolge (order, nur die genannten IDs).
+Schreibe je Idee eine motivgerechte Beschreibung für das Shooting (descriptions).
+Sammle offene Fragen (questions) und eine konkrete Checkliste (checklist).
+Antworte als {"order": ["..."], "descriptions": [{"idea_id": "...", "description": "..."}], "questions": ["..."], "checklist": ["..."]}.`)
+	return planSystemPrompt, b.String()
+}
+
+// PlanSchema is the strict answer shape of a directing plan draft.
+func PlanSchema() Schema {
+	return Schema{
+		"order": {Type: "strings", Required: true, MaxItems: 20, MaxLen: 80},
+		"descriptions": {Type: "objects", MaxItems: 20, Items: Schema{
+			"idea_id":     {Type: "string", Required: true, MaxLen: 80},
+			"description": {Type: "string", Required: true, MaxLen: 600},
+		}},
+		"questions": {Type: "strings", MaxItems: 10, MaxLen: 300},
+		"checklist": {Type: "strings", MaxItems: 20, MaxLen: 200},
+	}
 }
 
 // Schemas of the supported answer kinds.

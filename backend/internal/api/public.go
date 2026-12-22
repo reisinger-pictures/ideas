@@ -69,9 +69,9 @@ type pageView struct {
 	Accent    string
 	AccentCSS template.CSS
 	Intro     string
-	Outro    string
-	PDFURL   string
-	Sections []sectionView
+	Outro     string
+	PDFURL    string
+	Sections  []sectionView
 	// Invite is set on a personal invitation page: the token every selection
 	// form posts back to. The stand page leaves it empty.
 	Invite string
@@ -158,7 +158,9 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 	images := 0
 	for _, sec := range snap.Sections {
 		sv := sectionView{Title: sec.Title}
-		for _, b := range sec.Blocks {
+		blocks := sec.Blocks
+		for i := 0; i < len(blocks); i++ {
+			b := blocks[i]
 			switch b.Kind {
 			case "text":
 				if strings.TrimSpace(b.Text) != "" {
@@ -166,6 +168,25 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 				}
 			case "image":
 				if b.AssetID == "" {
+					continue
+				}
+				if b.Display == "gallery" {
+					// A gallery is a run of image blocks. Only its first picture
+					// carries the caption, so a later caption starts a new
+					// gallery: two galleries in one section keep their own text.
+					j := i
+					for j < len(blocks) && blocks[j].Kind == "image" && blocks[j].Display == "gallery" && blocks[j].AssetID != "" {
+						j++
+					}
+					start := i
+					for k := i + 1; k < j; k++ {
+						if strings.TrimSpace(blocks[k].Text) != "" {
+							appendGallery(&sv, blocks[start:k], mediaURL, &images)
+							start = k
+						}
+					}
+					appendGallery(&sv, blocks[start:j], mediaURL, &images)
+					i = j - 1
 					continue
 				}
 				images++
@@ -187,6 +208,40 @@ func pageViewFor(snap publication.Snapshot, mediaURL func(assetID string) string
 		view.Sections = append(view.Sections, sv)
 	}
 	return view
+}
+
+// appendGallery adds the pictures of one gallery: the caption is the
+// figcaption on the first picture only, while every other member carries it as
+// alt text instead of being nameless. A gallery without a caption numbers its
+// pictures so each one still has a meaningful alt text.
+func appendGallery(sv *sectionView, pictures []publication.Block, mediaURL func(assetID string) string, images *int) {
+	if len(pictures) == 0 {
+		return
+	}
+	shared := strings.TrimSpace(pictures[0].Text)
+	total := len(pictures)
+	for k, picture := range pictures {
+		*images++
+		alt, caption := "", ""
+		switch {
+		case k == 0 && shared != "":
+			caption = picture.Text
+		case shared != "":
+			alt = shared
+		case total > 1:
+			alt = fmt.Sprintf("Galeriebild %d von %d", k+1, total)
+		default:
+			alt = fmt.Sprintf("Bild %d im Moodboard", *images)
+		}
+		sv.Blocks = append(sv.Blocks, blockView{
+			Kind:     "image",
+			Text:     caption,
+			Alt:      alt,
+			ImageURL: mediaURL(picture.AssetID),
+			AssetID:  picture.AssetID,
+			Number:   *images,
+		})
+	}
 }
 
 // templateName keeps the known board templates and falls back to the hero

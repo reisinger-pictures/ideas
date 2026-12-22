@@ -2,14 +2,15 @@
 
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Align, Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, hex, row,
-    text, text_input,
+    Align, Color, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
+    el, hex, row, text, text_input,
 };
 
 use crate::models::{
-    Asset, BOARD_TEMPLATES, Board, COMMENT_FIELDS, Grant, Idea, LinkCandidate, Load, Route,
-    STATUS_EDIT, STATUS_FILTERS, Session, Source, percent_encode, split_tags, status_label,
-    template_label,
+    Asset, BLOCK_DISPLAYS, BOARD_TEMPLATES, Board, COMMENT_FIELDS, DirectingPlan, Grant, Idea,
+    LinkCandidate, Load, PREP_KINDS, PlanQuestion, PrepGroup, PrepItem, Route, STATUS_EDIT,
+    STATUS_FILTERS, Session, Source, format_price_cents, percent_encode, prep_groups, split_tags,
+    status_label, template_label,
 };
 use crate::state::{
     AiPhase, CommentDraft, DictationPhase, DictationTarget, LinkPhase, SaveState, SectionDraft,
@@ -116,7 +117,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if cx.network_status().is_offline() {
         page = page.child(notice(
             "offline-banner",
-            "Offline – neue Anfragen sind erst wieder mit Verbindung möglich.",
+            "Offline – Entwürfe bleiben auf diesem Gerät und werden beim nächsten Verbinden gesendet.",
             t.control_track,
             t.text,
         ));
@@ -173,6 +174,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             let route = match &state.route {
                 Route::Inbox => inbox_view(state, cx, t, dark),
                 Route::Boards => boards_view(state, t, dark),
+                Route::Plan => plan_view(state, t, dark),
                 Route::Idea(_) => idea_view(state, cx, t, dark),
                 Route::Board(_) => board_view(state, cx.env().scale, t, dark),
             };
@@ -257,6 +259,11 @@ fn header(state: &State, t: Theme, dark: bool) -> El {
                     Route::Boards => {
                         s.close_detail();
                         focus_after(tx, "open-boards");
+                    }
+                    Route::Plan => {
+                        s.close_plan();
+                        // The selection stays: the plan reopens from it.
+                        focus_after(tx, "plan-open");
                     }
                     Route::Inbox => {}
                 })
@@ -620,10 +627,50 @@ fn busy_danger_action(
         }))
 }
 
+/// A primary or secondary action that stays focusable while its request
+/// runs: `aria_disabled` tells assistive tech instead of dropping keyboard
+/// focus, and the press handler ignores extra presses.
+fn busy_action(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    busy: bool,
+    primary: bool,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let fill = if !enabled {
+        t.control_off
+    } else if primary {
+        accent(0, dark)
+    } else {
+        t.control_track
+    };
+    let ink = if !enabled {
+        t.text_secondary
+    } else if primary {
+        t.knob
+    } else {
+        t.text
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .aria_disabled(!enabled)
+        .busy(busy)
+        .focusable(true)
+        .press_on_return()
+        .px(14.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(fill)
+        .child(text(label.to_owned()).font(type_::LABEL).color(ink))
+}
+
 /// A primary control that stays focusable while its request runs: like
 /// [`busy_danger_action`] it reports `aria-disabled` and `aria-busy` instead of
 /// dropping keyboard focus, and its handler ignores extra presses.
-fn busy_action(
+fn busy_primary_action(
     key: &str,
     label: &str,
     accessible: &str,
@@ -1381,12 +1428,379 @@ fn selection_bar(state: &State, t: Theme, dark: bool) -> El {
                         s.generate_moodboard();
                         focus_after(tx, "board-title");
                     }),
+                )
+                .child(
+                    action("plan-open", "Regieplan", selected > 0, false, t, dark)
+                        // Focusable while it can act: leaving the plan returns here.
+                        .focusable(selected > 0)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.open_plan();
+                            // The plan replaces the selection bar: focus enters
+                            // its first field.
+                            focus_after(tx, "plan-constraints");
+                        }),
                 ),
         );
     if let Some(error) = &state.moodboard_error {
         card = card.child(error_line(error, dark));
     }
     card
+}
+
+/// The polite status line of the directing plan: running, finished or failed.
+fn plan_status(state: &State) -> String {
+    if state.plan_busy {
+        return "Regieplan wird erstellt …".to_owned();
+    }
+    match &state.plan {
+        Load::Ready(plan) => {
+            let count = |n: usize, one: &str, many: &str| {
+                if n == 1 {
+                    format!("1 {one}")
+                } else {
+                    format!("{n} {many}")
+                }
+            };
+            format!(
+                "Regieplan fertig: {}, {}, {}.",
+                count(plan.steps.len(), "Schritt", "Schritte"),
+                count(plan.questions.len(), "Frage", "Fragen"),
+                count(
+                    plan.checklist.len(),
+                    "Punkt auf der Checkliste",
+                    "Punkte auf der Checkliste",
+                )
+            )
+        }
+        Load::Failed(_) => "Regieplan konnte nicht erstellt werden.".to_owned(),
+        Load::Loading => "Regieplan wird erstellt …".to_owned(),
+        Load::Idle => String::new(),
+    }
+}
+
+/// The directing plan: requirement inputs, then the order with descriptions,
+/// the marked questions and the checklist. The plan is derived on the server
+/// from the current ideas, so it never names a deleted idea or blocked image.
+fn plan_view(state: &State, t: Theme, dark: bool) -> El {
+    let selected = state.selected_ideas.len();
+    let mut page = col().w_full().grow(1.0).shrink().gap(10.0).child(
+        col()
+            .key("plan-form")
+            .w_full()
+            .gap(8.0)
+            .padding(12.0)
+            .radius(12.0)
+            .fill(t.card)
+            .child(
+                text("Regieplan aus der Auswahl")
+                    .key("plan-heading")
+                    .role("heading")
+                    .level(2)
+                    .font(type_::TITLE)
+                    .color(t.text),
+            )
+            .child(
+                text(if selected == 0 {
+                    "Wähle im Posteingang Ideen aus, dann entsteht hier der Regieplan.".to_owned()
+                } else if selected == 1 {
+                    "1 Idee in der Auswahl.".to_owned()
+                } else {
+                    format!("{selected} Ideen in der Auswahl.")
+                })
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+            )
+            .child(caption("Bestätigte Vorgaben (eine pro Zeile)", t))
+            .child(
+                field(
+                    &state.plan_constraints,
+                    "plan-constraints",
+                    "Vorgaben",
+                    "z. B. Goldene Stunde",
+                    false,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.plan_constraints),
+            )
+            .child(caption("Bestätigte Ausschlüsse (eine pro Zeile)", t))
+            .child(
+                field(
+                    &state.plan_exclusions,
+                    "plan-exclusions",
+                    "Ausschlüsse",
+                    "z. B. keine Drohne",
+                    false,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.plan_exclusions),
+            )
+            .child(caption("Wunsch (optional)", t))
+            .child(
+                field(
+                    &state.plan_instruction,
+                    "plan-instruction",
+                    "Wunsch",
+                    "z. B. ruhige Serie",
+                    true,
+                    t,
+                )
+                .on_edit(|s: &mut State| &mut s.plan_instruction),
+            )
+            .child(
+                busy_action(
+                    "plan-create",
+                    if state.plan_busy {
+                        "Plan wird erstellt …"
+                    } else if matches!(&state.plan, Load::Ready(_)) {
+                        "Plan neu erstellen"
+                    } else {
+                        "Regieplan erstellen"
+                    },
+                    selected > 0 && !state.plan_busy,
+                    state.plan_busy,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.generate_plan()),
+            ),
+    );
+    // Persistent: only its text changes, so the finished plan (or a failure)
+    // is announced without losing the region.
+    page = page.child(
+        el().key("plan-status").role("status").w_full().child(
+            text(plan_status(state))
+                .key("plan-status-text")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        ),
+    );
+    page = page.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(match &state.plan {
+                Load::Idle => centered_card(
+                    "plan-idle",
+                    "Noch kein Regieplan",
+                    Some("Vorgaben eintragen und den Plan aus der Auswahl erstellen."),
+                    t,
+                    dark,
+                ),
+                Load::Loading => centered_card(
+                    "plan-loading",
+                    "Regieplan wird erstellt …",
+                    Some(
+                        "Reihenfolge, Beschreibungen, Fragen und Checkliste werden zusammengestellt.",
+                    ),
+                    t,
+                    dark,
+                ),
+                Load::Failed(message) => error_card(
+                    "plan-error",
+                    message,
+                    Some(
+                        action(
+                            "plan-retry",
+                            "Erneut versuchen",
+                            selected > 0,
+                            false,
+                            t,
+                            dark,
+                        )
+                        .on_press(|s: &mut State| s.generate_plan()),
+                    ),
+                    t,
+                    dark,
+                ),
+                Load::Ready(plan) => plan_card(plan, t, dark),
+            }),
+    );
+    page
+}
+
+fn plan_card(plan: &DirectingPlan, t: Theme, dark: bool) -> El {
+    let mut card = col()
+        .key("plan")
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(12.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(plan.title.clone())
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(if plan.ai {
+                        "Mit KI-Vorschlag"
+                    } else {
+                        "Regelbasiert"
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        )
+        .child(
+            text(format!(
+                "{} Schritte · {} Bilder · {} Fragen",
+                plan.steps.len(),
+                plan.image_count(),
+                plan.questions.len()
+            ))
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+        );
+    if !plan.instruction.is_empty() {
+        card = card.child(
+            text(format!("Wunsch: {}", plan.instruction))
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if !plan.warning.is_empty() {
+        card = card.child(alert_line(&plan.warning, t.text_secondary));
+    }
+    if !plan.constraints.is_empty() {
+        card = card.child(requirement_line("Vorgaben", &plan.constraints, t));
+    }
+    if !plan.exclusions.is_empty() {
+        card = card.child(requirement_line("Ausschlüsse", &plan.exclusions, t));
+    }
+    for step in &plan.steps {
+        card = card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .padding(10.0)
+                .radius(10.0)
+                .fill(t.control_track)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("{}.", step.position))
+                                .font(type_::TITLE)
+                                .color(accent(0, dark)),
+                        )
+                        .child(
+                            text(step.title.clone())
+                                .font(type_::TITLE)
+                                .color(t.text)
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("{} Bild(er)", step.image_ids.len()))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    text(step.description.clone())
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+    if !plan.questions.is_empty() {
+        card = card.child(
+            text("Offene Punkte")
+                .key("plan-questions-heading")
+                .role("heading")
+                .level(3)
+                .font(type_::TITLE)
+                .color(t.text),
+        );
+        for question in &plan.questions {
+            card = card.child(question_line(question, t, dark));
+        }
+    }
+    if !plan.checklist.is_empty() {
+        card = card.child(
+            text("Checkliste")
+                .key("plan-checklist-heading")
+                .role("heading")
+                .level(3)
+                .font(type_::TITLE)
+                .color(t.text),
+        );
+        for item in &plan.checklist {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("•".to_owned())
+                            .font(type_::BODY)
+                            .color(accent(0, dark)),
+                    )
+                    .child(
+                        text(item.clone())
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .wrap()
+                            .grow(1.0),
+                    ),
+            );
+        }
+    }
+    card
+}
+
+fn requirement_line(label: &str, lines: &[String], t: Theme) -> El {
+    col().w_full().gap(2.0).child(caption(label, t)).child(
+        text(lines.join(" · "))
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+    )
+}
+
+/// A question is never just a note: the marker names it as open or as an
+/// unresolved contradiction of confirmed requirements.
+fn question_line(question: &PlanQuestion, t: Theme, dark: bool) -> El {
+    let mut line =
+        row()
+            .w_full()
+            .gap(6.0)
+            .child(text(question.label().to_owned()).font(type_::LABEL).color(
+                if question.is_conflict() {
+                    accent(2, dark)
+                } else {
+                    accent(0, dark)
+                },
+            ));
+    if !question.constraints.is_empty() {
+        line = line.child(
+            text(format!("({})", question.constraints.join(" / ")))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    line.child(
+        text(question.text.clone())
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap()
+            .grow(1.0),
+    )
 }
 
 fn idea_list(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
@@ -1751,6 +2165,7 @@ fn idea_view(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
             }
             body = body.child(
                 content
+                    .child(prep_section(state, detail, t, dark))
                     .child(ai_results_section(detail, t, dark))
                     .child(grants_section(state, detail, t, dark))
                     .child(sources_section(detail, t, dark))
@@ -2305,7 +2720,7 @@ fn link_import_card(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
                     .color(t.text_secondary),
             );
         } else {
-            card = card.child(candidate_picker(state, cx, t, dark));
+            card = card.child(candidate_picker(state, cx.env().scale, t, dark));
         }
     }
     card.child(screenshot_row(state, t, dark))
@@ -2342,7 +2757,7 @@ fn source_row(source: &Source, t: Theme) -> El {
     )
 }
 
-fn candidate_picker(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> El {
+fn candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     let mut picker = col()
         .w_full()
         .gap(6.0)
@@ -2357,7 +2772,7 @@ fn candidate_picker(state: &State, cx: &mut Cx<State>, t: Theme, dark: bool) -> 
                 .color(t.text_secondary),
         );
     for (index, candidate) in state.link_candidates.iter().enumerate() {
-        picker = picker.child(candidate_row(state, candidate, index, cx, t, dark));
+        picker = picker.child(candidate_row(state, candidate, index, scale, t, dark));
     }
     picker.child(
         row()
@@ -2386,7 +2801,7 @@ fn candidate_row(
     state: &State,
     candidate: &LinkCandidate,
     index: usize,
-    cx: &mut Cx<State>,
+    scale: f32,
     t: Theme,
     dark: bool,
 ) -> El {
@@ -2410,7 +2825,7 @@ fn candidate_row(
         .fill(if selected { t.control_track } else { t.bg })
         .on_press(move |s: &mut State| s.toggle_link_candidate(&id));
     if let Some(cache) = state.images.as_ref() {
-        let preview = cache.url(&candidate.preview_path(), 56.0, cx.env().scale);
+        let preview = cache.url(&candidate.preview_path(), 56.0, scale);
         row = row.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
     }
     row.child(
@@ -3524,6 +3939,432 @@ fn yellow_approval_row(state: &State, asset: &Asset, t: Theme, dark: bool) -> El
     block
 }
 
+/// The polite status line of the preparation: armed, running, saved, deleted
+/// or cancelled. Only its text changes, so a reader keeps the region.
+fn prep_status(state: &State, detail: &crate::models::IdeaDetail) -> String {
+    if let Some(id) = &state.prep_delete_busy {
+        return match detail.prep.iter().find(|item| &item.id == id) {
+            Some(item) => format!("„{}“ wird gelöscht …", item.title),
+            None => "Eintrag wird gelöscht …".to_owned(),
+        };
+    }
+    if state.prep_busy {
+        return "Eintrag wird gespeichert …".to_owned();
+    }
+    if let Some(id) = &state.prep_delete_armed
+        && let Some(item) = detail.prep.iter().find(|item| &item.id == id)
+    {
+        return format!(
+            "Erneut drücken löscht „{}“ dauerhaft. Escape bricht ab.",
+            item.title
+        );
+    }
+    state.prep_notice.clone().unwrap_or_default()
+}
+
+/// Shooting preparation of an idea. The owner edits every list; a granted
+/// reader sees the same lists without costs and without any control.
+fn prep_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
+    let owner = detail.is_owner();
+    if !owner && detail.prep.is_empty() {
+        return col().gap(0.0);
+    }
+    let mut section = col()
+        .key("prep")
+        .w_full()
+        .gap(6.0)
+        .py(6.0)
+        .child(
+            text("Shootingvorbereitung")
+                .key("prep-heading")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(
+                if owner {
+                    "Requisiten, Einkauf, Outfits, Farben, Locations, Licht und Kamera – alles an der Idee."
+                } else {
+                    "Vorbereitung der Idee – nur lesbar, ohne Kosten."
+                }
+                .to_owned(),
+            )
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+        )
+        // Persistent: announces the armed, running and finished delete
+        // without losing the region.
+        .child(
+            el().key("prep-status").role("status").w_full().child(
+                text(prep_status(state, detail))
+                    .key("prep-status-text")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+    for group in prep_groups(&detail.prep) {
+        if !owner && group.items.is_empty() {
+            continue;
+        }
+        section = section.child(prep_group_card(state, detail, &group, t, dark));
+    }
+    if owner {
+        section = section.child(prep_editor(state, t, dark));
+    }
+    if let Some(error) = &state.prep_error {
+        section = section.child(error_line(error, dark));
+    }
+    section
+}
+
+/// One preparation list. Its card holds the entries and, for the shopping
+/// list of the owner, the total and the PDF action.
+fn prep_group_card(
+    state: &State,
+    detail: &crate::models::IdeaDetail,
+    group: &PrepGroup,
+    t: Theme,
+    dark: bool,
+) -> El {
+    let owner = detail.is_owner();
+    let mut card = col()
+        .key(format!("prep-group-{}", group.kind))
+        .w_full()
+        .gap(4.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(group.label.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(group.items.len().to_string())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    if group.items.is_empty() {
+        card = card.child(
+            text("Noch nichts vorbereitet.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for item in &group.items {
+        card = card.child(prep_item_row(state, item, owner, t, dark));
+    }
+    if group.kind == "shopping" && owner {
+        let pdf_path = format!("/api/ideas/{}/prep/shopping.pdf", detail.idea.id);
+        card = card
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text("Gesamt")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(format_price_cents(group.total_cents()))
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    ),
+            )
+            .child(
+                action("prep-pdf", "Einkaufsliste als PDF", true, false, t, dark).on_press(
+                    move |_s: &mut State, tx: &mut Tx| {
+                        // Same origin, new tab: printing happens in the browser.
+                        let _ = tx.open_url(&pdf_path);
+                    },
+                ),
+            );
+    }
+    card
+}
+
+/// One entry: its amount and title, the note and, for the owner, edit and
+/// delete. The price line only exists when the server sent one.
+fn prep_item_row(state: &State, item: &PrepItem, owner: bool, t: Theme, dark: bool) -> El {
+    let mut line = col()
+        .key(format!("prep-item-{}", item.id))
+        .w_full()
+        .gap(2.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(t.bg)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(if item.kind == "shopping" || item.quantity > 1 {
+                        format!("{} × {}", item.quantity.max(1), item.title)
+                    } else {
+                        item.title.clone()
+                    })
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap()
+                    .grow(1.0),
+                )
+                .child(match item.price_label() {
+                    Some(label) => text(label).font(type_::LABEL).color(t.text_secondary),
+                    None => text(String::new()),
+                }),
+        );
+    if !item.note.trim().is_empty() {
+        line = line.child(
+            text(item.note.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if owner {
+        let name = if item.title.trim().is_empty() {
+            "Eintrag".to_owned()
+        } else {
+            item.title.clone()
+        };
+        let edit_id = item.id.clone();
+        let delete_id = item.id.clone();
+        let cancel_id = item.id.clone();
+        let escape_id = item.id.clone();
+        let armed = state.prep_delete_armed.as_deref() == Some(item.id.as_str());
+        let busy = state.prep_delete_busy.as_deref() == Some(item.id.as_str());
+        let delete_name = if busy {
+            format!("{name}: wird gelöscht")
+        } else if armed {
+            format!("{name}: wirklich löschen")
+        } else {
+            format!("{name} löschen")
+        };
+        let mut actions = row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                action(
+                    &format!("prep-edit-{}", item.id),
+                    "Bearbeiten",
+                    !state.prep_busy,
+                    false,
+                    t,
+                    dark,
+                )
+                .label(format!("{name} bearbeiten"))
+                .on_press(move |s: &mut State| s.begin_prep_edit(&edit_id)),
+            )
+            .child(
+                busy_danger_action(
+                    &format!("prep-delete-{}", item.id),
+                    if busy {
+                        "Wird gelöscht …"
+                    } else if armed {
+                        "Wirklich löschen?"
+                    } else {
+                        "Löschen"
+                    },
+                    delete_name.as_str(),
+                    !state.prep_busy,
+                    busy,
+                    t,
+                    dark,
+                )
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let deleting = s.prep_delete_armed.as_deref() == Some(delete_id.as_str());
+                    s.delete_prep(&delete_id);
+                    if deleting {
+                        // The row leaves on success: park focus in the editor.
+                        focus_after(tx, "prep-title");
+                    }
+                }),
+            );
+        if armed {
+            actions = actions.child(
+                action(
+                    &format!("prep-delete-cancel-{}", item.id),
+                    "Abbrechen",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .focusable(true)
+                .press_on_return()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.cancel_prep_delete(&cancel_id);
+                    focus_after(tx, format!("prep-delete-{cancel_id}"));
+                }),
+            );
+        }
+        // Escape disarms the confirmation, as the Abbrechen button does, and
+        // hands focus back to the delete action.
+        actions = actions.on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape || s.prep_delete_armed.as_deref() != Some(escape_id.as_str()) {
+                return false;
+            }
+            s.cancel_prep_delete(&escape_id);
+            focus_after(tx, format!("prep-delete-{escape_id}"));
+            true
+        });
+        line = line.child(actions);
+    }
+    line
+}
+
+/// The add/edit form of the owner: kind chips, text fields and, for the
+/// shopping list, quantity and price.
+fn prep_editor(state: &State, t: Theme, dark: bool) -> El {
+    let editing = state.prep_editing.is_some();
+    let mut card = col()
+        .key("prep-editor")
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(t.control_track)
+        .child(
+            text(if editing {
+                "Eintrag bearbeiten"
+            } else {
+                "Neuer Eintrag"
+            })
+            .font(type_::LABEL)
+            .color(t.text),
+        );
+    let mut kinds = row().w_full().gap(6.0).flex_wrap();
+    for (kind, label) in PREP_KINDS {
+        let value = kind.to_owned();
+        kinds = kinds.child(
+            chip(
+                &format!("prep-kind-{kind}"),
+                label,
+                state.prep_kind == kind,
+                t,
+                dark,
+            )
+            .on_press(move |s: &mut State| s.prep_kind = value.clone()),
+        );
+    }
+    let quantity_invalid = state.prep_quantity_invalid();
+    let price_invalid = state.prep_price_invalid();
+    let draft_error = state.prep_draft_error();
+    let mut quantity = field(&state.prep_quantity, "prep-quantity", "Menge", "1", true, t)
+        .on_edit(|s: &mut State| &mut s.prep_quantity);
+    if quantity_invalid {
+        quantity = quantity.invalid(true).described_by("prep-draft-error");
+    }
+    card = card
+        .child(kinds)
+        .child(caption("Bezeichnung", t))
+        .child(
+            field(
+                &state.prep_title,
+                "prep-title",
+                "Bezeichnung",
+                "z. B. Sonnenblumen",
+                true,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.prep_title),
+        )
+        .child(caption("Notiz zum Eintrag (optional)", t))
+        .child(
+            field(
+                &state.prep_note,
+                "prep-note",
+                "Notiz zum Eintrag",
+                "Details, Skizze oder Kamerawerte",
+                false,
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.prep_note),
+        );
+    let mut numbers = row().w_full().gap(8.0).flex_wrap().child(
+        col()
+            .gap(2.0)
+            .grow(1.0)
+            .child(caption("Menge", t))
+            .child(quantity),
+    );
+    if state.prep_kind == "shopping" {
+        let mut price = field(
+            &state.prep_price,
+            "prep-price",
+            "Preis (€)",
+            "12,50",
+            true,
+            t,
+        )
+        .on_edit(|s: &mut State| &mut s.prep_price);
+        if price_invalid {
+            price = price.invalid(true).described_by("prep-draft-error");
+        }
+        numbers = numbers.child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .child(caption("Preis in Euro", t))
+                .child(price),
+        );
+    }
+    card = card.child(numbers);
+    if let Some(hint) = draft_error {
+        card = card.child(
+            el().key("prep-draft-error").role("alert").w_full().child(
+                text(hint.to_owned())
+                    .font(type_::LABEL)
+                    .color(accent(2, dark))
+                    .wrap(),
+            ),
+        );
+    }
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                action(
+                    "prep-save",
+                    if state.prep_busy {
+                        "Speichert …"
+                    } else if editing {
+                        "Änderung speichern"
+                    } else {
+                        "Hinzufügen"
+                    },
+                    state.prep_can_save(),
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| s.save_prep()),
+            )
+            .child(
+                action("prep-cancel", "Abbrechen", !state.prep_busy, false, t, dark)
+                    .on_press(|s: &mut State| s.cancel_prep_edit()),
+            ),
+    );
+    card
+}
+
 fn grants_section(state: &State, detail: &crate::models::IdeaDetail, t: Theme, dark: bool) -> El {
     if !detail.is_owner() {
         return col().gap(0.0);
@@ -3942,7 +4783,7 @@ fn branding_card(state: &State, t: Theme, dark: bool) -> El {
         );
     card = card.child(
         row().w_full().gap(8.0).center_y().child(
-            busy_action(
+            busy_primary_action(
                 "branding-save",
                 if state.branding_busy {
                     "Speichert …"
@@ -4198,6 +5039,8 @@ fn section_editor(
 ) -> El {
     let mut card = col()
         .key(format!("section-{index}"))
+        .role("group")
+        .label(format!("Bereich {}", index + 1))
         .w_full()
         .gap(6.0)
         .padding(10.0)
@@ -4206,6 +5049,8 @@ fn section_editor(
         .child({
             let mut head = row().w_full().gap(6.0).center_y().child(
                 text(format!("Bereich {}", index + 1))
+                    .role("heading")
+                    .level(2)
                     .font(type_::TITLE)
                     .color(t.text)
                     .grow(1.0),
@@ -4324,6 +5169,30 @@ fn section_editor(
                 .on_press(move |s: &mut State| {
                     s.add_image_block(index);
                 }),
+            )
+            .child(
+                action(
+                    &format!("block-gallery-{index}"),
+                    "+ Galerie",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .label(format!("Galerieblock zu Bereich {} hinzufügen", index + 1))
+                .on_press(move |s: &mut State| s.add_gallery_block(index)),
+            )
+            .child(
+                action(
+                    &format!("block-link-{index}"),
+                    "+ Link",
+                    true,
+                    false,
+                    t,
+                    dark,
+                )
+                .label(format!("Linkblock zu Bereich {} hinzufügen", index + 1))
+                .on_press(move |s: &mut State| s.add_link_block(index)),
             ),
     )
 }
@@ -4339,9 +5208,49 @@ fn block_editor(
 ) -> El {
     let block = &draft.blocks[index];
     let count = draft.blocks.len();
-    let image = block.kind == "image";
-    let mut head = row().w_full().gap(6.0).center_y().child(
-        text(if image { "Bildblock" } else { "Textblock" })
+    let image = block.is_image();
+    let link = block.kind == "link";
+    let display = block.display.as_str();
+    // While the open link import runs, the block it belongs to does not move
+    // or disappear: its async result lands back on this block.
+    let busy = matches!(state.link_phase, LinkPhase::Importing | LinkPhase::Saving)
+        && state.board_link_block == Some((section, index));
+    let drag_origin = state.board_drag.map(|(_, from)| from);
+    let drag_target = state.board_drag.map(|(s, _)| s) == Some(section)
+        && state.board_drag_target == Some(index)
+        && drag_origin != Some(index);
+    let mut handle = el()
+        .key(format!("block-drag-{section}-{index}"))
+        // Pointer-only affordance: ↑/↓ are the keyboard alternative, so the
+        // handle stays out of the accessibility tree.
+        .a11y_hidden()
+        .px(6.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if drag_target {
+            t.control_track
+        } else {
+            t.control_off
+        })
+        .child(text("⠿").font(type_::BODY).color(t.text_secondary));
+    if !busy {
+        handle = handle.on_drag(
+            move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => s.begin_block_drag(section, index),
+                Phase::Move => s.move_block_drag(d.dy, 56.0),
+                Phase::Up => {
+                    let cancelled = d.cancelled();
+                    let target = s.board_drag_target.unwrap_or(index);
+                    s.end_block_drag(cancelled);
+                    if !cancelled {
+                        tx.focus(format!("block-text-{section}-{target}"), false);
+                    }
+                }
+            },
+        );
+    }
+    let mut head = row().w_full().gap(6.0).center_y().child(handle).child(
+        text(block.kind_label())
             .font(type_::LABEL)
             .color(t.text_secondary)
             .grow(1.0),
@@ -4372,27 +5281,52 @@ fn block_editor(
     head = head
         .child(
             action(
+                &format!("block-text-after-{section}-{index}"),
+                "＋ Text",
+                !busy,
+                false,
+                t,
+                dark,
+            )
+            .label(format!(
+                "Textblock nach Block {} in Bereich {} einfügen",
+                index + 1,
+                section + 1
+            ))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.insert_text_block_at(section, index + 1);
+                tx.focus(format!("block-text-{section}-{}", index + 1), false);
+            }),
+        )
+        .child(
+            action(
                 &format!("block-up-{section}-{index}"),
                 "↑",
-                index > 0,
+                index > 0 && !busy,
                 false,
                 t,
                 dark,
             )
             .label(format!("Block {} nach oben", index + 1))
-            .on_press(move |s: &mut State| s.move_block(section, index, -1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.move_block(section, index, -1);
+                tx.focus(format!("block-text-{section}-{}", index - 1), false);
+            }),
         )
         .child(
             action(
                 &format!("block-down-{section}-{index}"),
                 "↓",
-                index + 1 < count,
+                index + 1 < count && !busy,
                 false,
                 t,
                 dark,
             )
             .label(format!("Block {} nach unten", index + 1))
-            .on_press(move |s: &mut State| s.move_block(section, index, 1)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.move_block(section, index, 1);
+                tx.focus(format!("block-text-{section}-{}", index + 1), false);
+            }),
         )
         .child(
             action(
@@ -4418,59 +5352,342 @@ fn block_editor(
             danger_action(
                 &format!("block-remove-{section}-{index}"),
                 "Entfernen",
-                true,
+                !busy,
                 t,
                 dark,
             )
             .label(format!("Block {} entfernen", index + 1))
-            .on_press(move |s: &mut State| s.remove_block(section, index)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.remove_block(section, index);
+                let focus = match s.board_sections.get(section) {
+                    Some(sec) if !sec.blocks.is_empty() => {
+                        format!("block-text-{section}-{}", index.min(sec.blocks.len() - 1))
+                    }
+                    // The last block is gone: the section's add actions are
+                    // what the user reaches next.
+                    _ => format!("block-text-{section}"),
+                };
+                tx.focus(focus, false);
+            }),
         );
     let mut card = col()
         .key(format!("block-{section}-{index}"))
+        .role("group")
+        .label(format!("Block {}: {}", index + 1, block.kind_label()))
         .w_full()
         .gap(4.0)
         .padding(8.0)
         .radius(8.0)
-        .fill(t.card)
-        .child(head);
-    if image
-        && !block.asset_id.is_empty()
-        && let Some(cache) = state.images.as_ref()
-    {
-        let preview = cache.url(
-            &format!("/api/assets/{}/preview", block.asset_id),
-            56.0,
-            scale,
-        );
-        card = card.child(el().w(56.0).h(56.0).radius(8.0).pixels(preview.pixels()));
-    } else if image {
+        .fill(if drag_target { t.control_track } else { t.card })
+        .on_key(move |s: &mut State, key: &KeyEvent, tx: &mut Tx| {
+            if !s.handle_block_key(section, index, key) {
+                return false;
+            }
+            let last = s
+                .board_sections
+                .get(section)
+                .map_or(index, |sec| sec.blocks.len().saturating_sub(1));
+            let target = match &key.key {
+                Key::Up => index.saturating_sub(1),
+                Key::Down => (index + 1).min(last),
+                _ => index,
+            };
+            tx.focus(format!("block-text-{section}-{target}"), false);
+            true
+        });
+    if drag_target {
+        // Not only the colour: a line and words say where the block lands.
         card = card.child(
-            text("Noch kein Bild – wähle eins unten in der Materialauswahl.")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap(),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().h(3.0).grow(1.0).radius(2.0).fill(accent(0, dark)))
+                .child(
+                    text("Einfügen hier")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
         );
     }
-    card.child(
+    card = card.child(head);
+    if image {
+        // "Nur Text" hides the picture on the stand; a strip here would make
+        // the chip look like a no-op.
+        if display != "text" {
+            let pictures = block.image_ids();
+            if !pictures.is_empty()
+                && let Some(cache) = state.images.as_ref()
+            {
+                let size = if display == "gallery" || block.kind == "gallery" {
+                    44.0
+                } else {
+                    56.0
+                };
+                let mut strip = row().w_full().gap(4.0);
+                for asset_id in pictures.iter().take(4) {
+                    let preview =
+                        cache.url(&format!("/api/assets/{asset_id}/preview"), size, scale);
+                    strip = strip.child(el().w(size).h(size).radius(8.0).pixels(preview.pixels()));
+                }
+                card = card.child(strip);
+            } else {
+                card = card.child(
+                    text("Noch kein Bild – wähle eins unten in der Materialauswahl.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            }
+        }
+        let mut displays = row().w_full().gap(4.0).flex_wrap();
+        for (value, label) in BLOCK_DISPLAYS {
+            let active = if value == "single" {
+                display.is_empty() || display == "single"
+            } else {
+                display == value
+            };
+            displays = displays.child(
+                chip(
+                    &format!("block-display-{section}-{index}-{value}"),
+                    label,
+                    active,
+                    t,
+                    dark,
+                )
+                .label(format!("Darstellung: {label}"))
+                .on_press(move |s: &mut State| s.set_block_display(section, index, value)),
+            );
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .role("group")
+                .label("Darstellung")
+                .child(caption("Darstellung", t))
+                .child(displays),
+        );
+    }
+    card = card.child(
         field(
             &block.text,
             &format!("block-text-{section}-{index}"),
-            if image { "Bildunterschrift" } else { "Text" },
-            if image {
+            if link {
+                "Link"
+            } else if image {
+                "Bildunterschrift"
+            } else {
+                "Text"
+            },
+            if link {
+                "https://…"
+            } else if image {
                 "Beschreibung des Bildes"
             } else {
                 "Text des Blocks"
             },
-            image,
+            image || link,
             t,
         )
         .on_edit(move |s: &mut State| &mut s.board_sections[section].blocks[index].text),
+    );
+    if link {
+        // The visible words are the start of the accessible name (WCAG 2.5.3)
+        // and the name carries the phase, so a reader hears the change.
+        let visible = if busy {
+            "Link abrufen läuft …"
+        } else {
+            "Link abrufen"
+        };
+        card = card.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    action(
+                        &format!("block-link-fetch-{section}-{index}"),
+                        visible,
+                        !busy,
+                        false,
+                        t,
+                        dark,
+                    )
+                    .label(format!(
+                        "{} – Block {}, Bereich {}",
+                        visible,
+                        index + 1,
+                        section + 1
+                    ))
+                    .on_press(move |s: &mut State| s.start_board_link_import(section, index)),
+                )
+                .child(
+                    text("Bilder einzeln oder als Galerie übernehmen.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        );
+        // A status node that exists for the whole life of the link block:
+        // only then does a reader announce the phase changes reliably.
+        let status = if state.board_link_block == Some((section, index)) {
+            match state.link_phase {
+                LinkPhase::Importing => "Link wird abgerufen …",
+                LinkPhase::Saving => "Wird gespeichert …",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        card = card.child(
+            el().key(format!("block-link-status-{section}-{index}"))
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .w_full()
+                .child(
+                    text(status.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+        if state.board_link_block == Some((section, index)) {
+            card = card.child(board_link_panel(state, scale, t, dark));
+        }
+    }
+    card
+}
+
+/// The candidate flow of one board link block: the same preview, accept and
+/// discard steps as the idea's link import, but the accepted pictures become
+/// board blocks.
+fn board_link_panel(state: &State, scale: f32, t: Theme, dark: bool) -> El {
+    let phase = state.link_phase;
+    let mut card = col().key("board-link-import").w_full().gap(6.0);
+    for source in &state.link_sources {
+        card = card.child(source_row(source, t));
+    }
+    if phase == LinkPhase::Importing {
+        card = card.child(
+            row().w_full().gap(8.0).center_y().child(
+                action("board-link-poll", "Erneut prüfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.poll_link_import()),
+            ),
+        );
+    }
+    if let Some(error) = &state.link_error {
+        card = card.child(error_line(error, dark));
+    }
+    if let Some(notice) = &state.link_notice {
+        card = card.child(
+            el().role("status").w_full().child(
+                text(notice.clone())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+        );
+    }
+    if phase == LinkPhase::Ready {
+        if state.link_candidates.is_empty() {
+            if state.link_notice.is_none() {
+                card = card.child(
+                    text("Keine Bilder gefunden. Es wurde kein Block angelegt.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+        } else {
+            card = card.child(board_candidate_picker(state, scale, t, dark));
+        }
+    }
+    card
+}
+
+fn board_candidate_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
+    let selected = state.link_selected.len();
+    let mut picker = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Bilder der Seite")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            text("Wähle aus, welche Bilder ins Moodboard kommen.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    for (index, candidate) in state.link_candidates.iter().enumerate() {
+        picker = picker.child(candidate_row(state, candidate, index, scale, t, dark));
+    }
+    picker = picker.child(
+        el().key("board-gallery-hint").role("note").child(
+            text("Galerie: 2–4 Bilder")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        ),
+    );
+    picker.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                action(
+                    "board-link-import-selected",
+                    &format!("Einzeln übernehmen ({selected})"),
+                    selected > 0,
+                    true,
+                    t,
+                    dark,
+                )
+                .on_press(|s: &mut State| {
+                    s.link_as_gallery = false;
+                    s.import_link_candidates();
+                }),
+            )
+            .child(
+                action(
+                    "board-link-import-gallery",
+                    &format!("Als Galerie übernehmen ({selected})"),
+                    (2..=4).contains(&selected),
+                    false,
+                    t,
+                    dark,
+                )
+                .described_by("board-gallery-hint")
+                .on_press(|s: &mut State| {
+                    s.link_as_gallery = true;
+                    s.import_link_candidates();
+                }),
+            )
+            .child(
+                action("board-link-dismiss", "Alle verwerfen", true, false, t, dark)
+                    .on_press(|s: &mut State| s.dismiss_link_candidates()),
+            ),
     )
 }
 
 /// Adds ideas of the inbox to the target section as image or text blocks.
 fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
     let has_sections = !state.board_sections.is_empty();
+    // A focused gallery shows how full it is: a fifth picture is dropped by
+    // the state, so the picker says the limit instead of failing silently.
+    let gallery_count = state
+        .board_target_block
+        .and_then(|index| {
+            state
+                .board_sections
+                .get(state.board_target)
+                .map(|sec| (sec, index))
+        })
+        .and_then(|(sec, index)| sec.blocks.get(index))
+        .filter(|block| block.kind == "gallery")
+        .map(|block| block.asset_ids.len().min(4));
+    let gallery_full = gallery_count == Some(4);
     let mut card = col()
         .key("board-idea-picker")
         .w_full()
@@ -4536,6 +5753,31 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                         .on_press(|s: &mut State| s.clear_board_block_target()),
                 ),
         );
+        if let Some(count) = gallery_count {
+            card = card.child(
+                el()
+                    .key("gallery-count")
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .w_full()
+                    .child(
+                        text(if gallery_full {
+                            format!(
+                                "Galerie: {count} von 4 Bildern – voll. Entferne ein Bild, um ein weiteres hinzuzufügen."
+                            )
+                        } else {
+                            format!("Galerie: {count} von 4 Bildern")
+                        })
+                        .font(type_::LABEL)
+                        .color(if gallery_full {
+                            t.text
+                        } else {
+                            t.text_secondary
+                        })
+                        .wrap(),
+                    ),
+            );
+        }
     }
     // The picker shares the inbox list: an active filter would hide material
     // without a way back on this page.
@@ -4594,7 +5836,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
             for idea in ideas {
                 let image_id = idea.id.clone();
                 let text_id = idea.id.clone();
-                let has_image = !idea.cover_asset_id.is_empty() && has_sections;
+                let has_image = !idea.cover_asset_id.is_empty() && has_sections && !gallery_full;
                 let mut material = row().w_full().gap(6.0).center_y().padding(4.0);
                 // The material shows its picture: a title alone hides what
                 // the moodboard will actually look like.
@@ -4672,6 +5914,7 @@ fn board_idea_picker(state: &State, scale: f32, t: Theme, dark: bool) -> El {
                             el().key(format!("picker-image-{}-{number}", idea.id))
                                 .role("button")
                                 .label(format!("Bild {} von {} verwenden", number + 1, idea.title))
+                                .disabled(gallery_full)
                                 .w(32.0)
                                 .h(32.0)
                                 .radius(6.0)

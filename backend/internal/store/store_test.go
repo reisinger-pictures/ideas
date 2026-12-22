@@ -65,8 +65,9 @@ func TestMigrationsCreateSchema(t *testing.T) {
 	want := []string{
 		"ai_results", "assets", "blocks", "boards", "idea_assets", "idea_grants",
 		"idea_revisions", "idea_search", "idea_tags", "ideas", "jobs", "layouts", "link_candidates",
-		"organisations", "person_links", "publication_assets", "publications", "schema_migrations",
-		"sections", "selections", "sessions", "share_links", "share_recipients", "sources", "tags", "users",
+		"organisations", "person_links", "prep_items", "publication_assets", "publications",
+		"schema_migrations", "sections", "selections", "sessions", "share_links",
+		"share_recipients", "sources", "tags", "users",
 	}
 	rows, err := st.DB.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
 	if err != nil {
@@ -642,7 +643,7 @@ func TestStaleAttemptCannotTouchANewerRun(t *testing.T) {
 	if err := st.CompleteJob(ctx, job.ID, first.Attempts); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale complete = %v, want ErrLeaseLost", err)
 	}
-	if err := st.FailJob(ctx, job.ID, first.Attempts, "stale failure"); !errors.Is(err, ErrLeaseLost) {
+	if err := st.FailJob(ctx, job.ID, first.Attempts, "stale failure", false); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale fail = %v, want ErrLeaseLost", err)
 	}
 	if err := st.RenewJobLease(ctx, job.ID, first.Attempts, time.Hour); !errors.Is(err, ErrLeaseLost) {

@@ -15,14 +15,17 @@ use rune::{App, AppSpec, ImageCache, Tx, Waker};
 use crate::state::State;
 use crate::views::view;
 
-/// Hands the window waker to the image cache used for asset previews.
+/// Hands the window waker to the image cache used for asset previews and
+/// installs the file drop listener of the board editor.
 fn setup(state: &mut State, waker: Waker) {
     state.images = Some(ImageCache::new(waker));
+    crate::bridge::install_file_drops(state);
 }
 
 /// Per-frame hook: arms and fires the autosave debounce of the detail editor
 /// and clears the short-lived feedback (saved-card highlight, copy note).
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    crate::bridge::poll_file_drops(state);
     let autosave = state.poll_autosave(now, tx);
     let feedback = state.poll_feedback(now, tx);
     autosave || feedback
