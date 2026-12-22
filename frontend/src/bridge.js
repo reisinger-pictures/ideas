@@ -476,8 +476,8 @@ export function installFileDrops(wake) {
     (event) => {
       const files = event.dataTransfer?.files;
       if (!files || files.length === 0) return;
-      // A focused field takes the drop as a paste (Rune's canvas listener).
-      if (editing()) return;
+      // A focused field takes a text drop as a paste (Rune's canvas listener),
+      // but a dropped file always belongs to the app: a field cannot use it.
       event.preventDefault();
       for (const file of files) {
         if (file.type && !file.type.startsWith('image/')) {
