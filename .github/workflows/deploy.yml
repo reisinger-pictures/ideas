@@ -45,7 +45,9 @@ jobs:
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          jq -n --arg stack ideas --arg tag "$IMAGE_TAG" \
+          # The deploy-agent derives the stack from the repository:
+          # <owner>_<repo>, lowercase (never the bare repository name).
+          jq -n --arg stack reisinger-pictures_ideas --arg tag "$IMAGE_TAG" \
             '{stack: $stack} + (if $tag == "" then {} else {image_tag: $tag} end)' \
             > body.json
           # A deploy can take minutes (image pull + up --wait): generous
