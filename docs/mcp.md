@@ -1,8 +1,9 @@
 # MCP and quick capture
 
 This document describes the F08 slice in the tree: a bounded read-only MCP
-surface, a browser extension and a native share helper. It is a backlog
-feature, not part of v0.1.0.
+surface, a browser extension and a native share helper. It is part of the
+0.2.0 scope; the read-only MCP access is implemented, the extension and the
+share helper live next to the web shell.
 
 ## MCP (read-only)
 

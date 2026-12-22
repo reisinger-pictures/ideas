@@ -223,11 +223,13 @@ mod web {
     use crate::bridge;
     use crate::models::{
         AIResult, ActivePublication, Asset, AssetComment, Board, BoardContent, Branding,
-        DirectingPlan, FromJson, Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail,
-        InvitationFeedback, Invited, Job, LayoutSettings, LinkStatus, Me, MoodboardPlan,
-        OrganisationBranding, PendingShare, PlanRequest, PrepItem, Published, Shooting,
-        TRANSCRIPT_KIND, entry, object, to_json,
+        Collection, CollectionImport, DirectingPlan, DuplicateGroup, FromJson, Grant, Handoff,
+        INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, InvitationFeedback, Invited, Job,
+        LayoutSettings, LinkStatus, Me, MoodboardPlan, OrganisationBranding, PendingShare,
+        PlanRequest, PrepItem, Published, Shooting, TRANSCRIPT_KIND, VisualAsset, VisualMatch,
+        entry, object, percent_encode, to_json,
     };
+    use crate::state::VisualOutcome;
     use rune::Tx;
     use rune::rune_json::Value;
 
@@ -309,6 +311,153 @@ mod web {
             Ok(Self {
                 invitations: value
                     .get("invitations")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CollectionsEnvelope {
+        collections: Vec<Collection>,
+    }
+
+    impl FromJson for CollectionsEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                collections: value
+                    .get("collections")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    /// The answer of one archive import: the stored collection and what the
+    /// pipeline did with its entries.
+    #[derive(Default)]
+    struct CollectionImportEnvelope {
+        collection: Collection,
+        imported: usize,
+        rejected: usize,
+        duplicates: i64,
+        truncated: bool,
+    }
+
+    impl FromJson for CollectionImportEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                collection: value
+                    .get("collection")
+                    .map(Collection::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+                imported: value
+                    .get("assets")
+                    .and_then(Value::as_array)
+                    .map(|items| items.len())
+                    .unwrap_or_default(),
+                rejected: value
+                    .get("rejected")
+                    .and_then(Value::as_array)
+                    .map(|items| items.len())
+                    .unwrap_or_default(),
+                duplicates: value
+                    .get("duplicates")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                truncated: value
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CollectionDeletedEnvelope {
+        deleted_assets: i64,
+        kept_assets: i64,
+    }
+
+    impl FromJson for CollectionDeletedEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                deleted_assets: value
+                    .get("deleted_assets")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                kept_assets: value
+                    .get("kept_assets")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct VisualIndexEnvelope {
+        entries: Vec<VisualAsset>,
+    }
+
+    impl FromJson for VisualIndexEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                entries: value
+                    .get("entries")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct VisualMatchesEnvelope {
+        matches: Vec<VisualMatch>,
+    }
+
+    impl FromJson for VisualMatchesEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                matches: value
+                    .get("matches")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct SimilarEnvelope {
+        similar: Vec<VisualAsset>,
+    }
+
+    impl FromJson for SimilarEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                similar: value
+                    .get("similar")
+                    .map(Vec::from_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct DuplicatesEnvelope {
+        groups: Vec<DuplicateGroup>,
+    }
+
+    impl FromJson for DuplicatesEnvelope {
+        fn from_json(value: &Value) -> Result<Self, String> {
+            Ok(Self {
+                groups: value
+                    .get("groups")
                     .map(Vec::from_json)
                     .transpose()?
                     .unwrap_or_default(),
@@ -1095,6 +1244,168 @@ mod web {
                 .await
                 .map(|_| ());
             handle.update_if(move |s, _| s.apply_grant_revoked(seq, &answer_id, result));
+        });
+    }
+
+    // --- collections and visual research ---------------------------------
+
+    pub fn load_collections(state: &mut State, idea_id: &str, seq: u64) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let path = format!("/api/ideas/{idea_id}/collections");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<Vec<Collection>, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<CollectionsEnvelope>(&raw).map(|answer| answer.collections),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_collections(seq, result));
+        });
+    }
+
+    /// Uploads one archive file as a new offline collection of the idea.
+    async fn upload_collection(
+        csrf: &str,
+        idea_id: &str,
+        name: &str,
+        file: JsValue,
+    ) -> Result<CollectionImport, ApiError> {
+        let file: web_sys::File = file.dyn_into().map_err(|_| ApiError::Network)?;
+        let file_name = file.name();
+        let blob: web_sys::Blob = file.unchecked_into();
+        let form = web_sys::FormData::new().map_err(|_| ApiError::Network)?;
+        form.append_with_blob_and_filename("file", &blob, &file_name)
+            .map_err(|_| ApiError::Network)?;
+        if !name.is_empty() {
+            form.append_with_str("name", name)
+                .map_err(|_| ApiError::Network)?;
+        }
+        let raw = send(
+            "POST",
+            &format!("/api/ideas/{idea_id}/collections"),
+            Some(csrf),
+            None,
+            Some(form),
+        )
+        .await?;
+        parse::<CollectionImportEnvelope>(&raw).map(|answer| CollectionImport {
+            collection: answer.collection,
+            imported: answer.imported,
+            rejected: answer.rejected,
+            duplicates: answer.duplicates,
+            truncated: answer.truncated,
+        })
+    }
+
+    pub fn create_collection(state: &mut State, idea_id: &str, name: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let Some(file) = bridge::collection_file_value() else {
+            return;
+        };
+        let seq = state.collection_seq;
+        let idea_id = idea_id.to_owned();
+        let name = name.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = upload_collection(&csrf, &idea_id, &name, file).await;
+            let saved = result.is_ok();
+            handle.update_if(move |s, _| s.apply_collection_created(seq, result));
+            if saved {
+                bridge::clear_collection_file();
+            }
+        });
+    }
+
+    pub fn delete_collection(state: &mut State, collection_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let Some(csrf) = state.csrf() else {
+            return;
+        };
+        let seq = state.collection_delete_seq;
+        let collection_id = collection_id.to_owned();
+        let answer_id = collection_id.clone();
+        let path = format!("/api/collections/{collection_id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<(i64, i64), ApiError> =
+                match send("DELETE", &path, Some(&csrf), None, None).await {
+                    Ok(raw) => parse::<CollectionDeletedEnvelope>(&raw)
+                        .map(|answer| (answer.deleted_assets, answer.kept_assets)),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_collection_deleted(seq, &answer_id, result));
+        });
+    }
+
+    pub fn load_visual_index(state: &mut State) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let seq = state.visual_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<VisualOutcome, ApiError> =
+                match send("GET", "/api/visual-index", None, None, None).await {
+                    Ok(raw) => parse::<VisualIndexEnvelope>(&raw)
+                        .map(|answer| VisualOutcome::Index(answer.entries)),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_visual(seq, result));
+        });
+    }
+
+    pub fn search_visual(state: &mut State, query: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let seq = state.visual_seq;
+        let path = format!("/api/visual-search?q={}", percent_encode(query));
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<VisualOutcome, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<VisualMatchesEnvelope>(&raw)
+                        .map(|answer| VisualOutcome::Matches(answer.matches)),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_visual(seq, result));
+        });
+    }
+
+    pub fn similar_visual(state: &mut State, asset_id: &str) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let seq = state.visual_seq;
+        let path = format!("/api/visual-search?asset={}", percent_encode(asset_id));
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<VisualOutcome, ApiError> =
+                match send("GET", &path, None, None, None).await {
+                    Ok(raw) => parse::<SimilarEnvelope>(&raw)
+                        .map(|answer| VisualOutcome::Similar(answer.similar)),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_visual(seq, result));
+        });
+    }
+
+    pub fn load_duplicates(state: &mut State) {
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let seq = state.visual_seq;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<VisualOutcome, ApiError> =
+                match send("GET", "/api/duplicates", None, None, None).await {
+                    Ok(raw) => parse::<DuplicatesEnvelope>(&raw)
+                        .map(|answer| VisualOutcome::Duplicates(answer.groups)),
+                    Err(err) => Err(err),
+                };
+            handle.update_if(move |s, _| s.apply_visual(seq, result));
         });
     }
 
@@ -1946,15 +2257,16 @@ mod web {
 }
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    accept_share, add_idea_comment, approve_yellow, create_board, create_directing_plan,
-    create_grant, create_idea_shooting, create_invitation, create_moodboard, delete_asset,
-    delete_board, delete_dictation_asset, delete_idea, delete_prep, deliver_handoff,
-    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
-    load_boards, load_branding, load_feedback, load_idea, load_ideas, load_layout, load_me,
-    load_more_ideas, load_publications, poll_link_status_now, prepare_handoff, publish_board,
+    accept_share, add_idea_comment, approve_yellow, create_board, create_collection,
+    create_directing_plan, create_grant, create_idea_shooting, create_invitation, create_moodboard,
+    delete_asset, delete_board, delete_collection, delete_dictation_asset, delete_idea,
+    delete_prep, deliver_handoff, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_branding, load_collections,
+    load_duplicates, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, load_visual_index, poll_link_status_now, prepare_handoff, publish_board,
     request_ai, revoke_grant, revoke_publication, save_board, save_branding, save_capture,
-    save_comment, save_idea, save_layout, save_prep, save_tags, set_finished_asset,
-    set_idea_favorite, start_dictation, start_link_import, unlink_shooting,
+    save_comment, save_idea, save_layout, save_prep, save_tags, search_visual, set_finished_asset,
+    set_idea_favorite, similar_visual, start_dictation, start_link_import, unlink_shooting,
     upload_dropped_board_images, upload_link_screenshot,
 };
 
@@ -1986,6 +2298,13 @@ mod native {
     pub fn approve_yellow(_: &mut State, _: &str) {}
     pub fn create_grant(_: &mut State, _: &str, _: &str, _: &str) {}
     pub fn revoke_grant(_: &mut State, _: &str, _: &str) {}
+    pub fn load_collections(_: &mut State, _: &str, _: u64) {}
+    pub fn create_collection(_: &mut State, _: &str, _: &str) {}
+    pub fn delete_collection(_: &mut State, _: &str) {}
+    pub fn load_visual_index(_: &mut State) {}
+    pub fn search_visual(_: &mut State, _: &str) {}
+    pub fn similar_visual(_: &mut State, _: &str) {}
+    pub fn load_duplicates(_: &mut State) {}
     pub fn create_idea_shooting(_: &mut State, _: &str, _: &str) {}
     pub fn unlink_shooting(_: &mut State, _: &str, _: &str) {}
     pub fn set_finished_asset(_: &mut State, _: &str, _: &str, _: bool) {}
@@ -2018,15 +2337,17 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    accept_share, add_idea_comment, approve_yellow, create_board, create_directing_plan,
-    create_grant, create_idea_shooting, create_invitation, create_moodboard, delete_asset,
-    delete_board, delete_dictation_asset, delete_idea, delete_prep, deliver_handoff,
-    dismiss_link_candidates, forget_asset, forget_share, import_link_candidates, load_board,
-    load_boards, load_branding, load_feedback, load_idea, load_ideas, load_layout, load_me,
-    load_more_ideas, load_publications, poll_link_status_now, prepare_handoff, publish_board,
+    accept_share, add_idea_comment, approve_yellow, create_board, create_collection,
+    create_directing_plan, create_grant, create_idea_shooting, create_invitation, create_moodboard,
+    delete_asset, delete_board, delete_collection, delete_dictation_asset, delete_idea,
+    delete_prep, deliver_handoff, dismiss_link_candidates, forget_asset, forget_share,
+    import_link_candidates, load_board, load_boards, load_branding, load_collections,
+    load_duplicates, load_feedback, load_idea, load_ideas, load_layout, load_me, load_more_ideas,
+    load_publications, load_visual_index, poll_link_status_now, prepare_handoff, publish_board,
     request_ai, revoke_grant, revoke_publication, save_board, save_branding, save_capture,
-    save_comment, save_idea, save_layout, save_prep, save_tags, set_finished_asset,
-    set_idea_favorite, start_dictation, start_link_import, unlink_shooting, upload_link_screenshot,
+    save_comment, save_idea, save_layout, save_prep, save_tags, search_visual, set_finished_asset,
+    set_idea_favorite, similar_visual, start_dictation, start_link_import, unlink_shooting,
+    upload_link_screenshot,
 };
 
 #[cfg(test)]

@@ -98,7 +98,7 @@ func TestPublishedGallerySharesEveryPictureInOrder(t *testing.T) {
 	if n := strings.Count(page, "<figcaption>Galerie</figcaption>"); n != 1 {
 		t.Fatalf("gallery figcaptions = %d, want 1: %s", n, page)
 	}
-	if n := strings.Count(page, `alt="Galerie"`); n != len(want)-1 {
+	if n := strings.Count(page, `alt="Galeriebild `); n != len(want)-1 {
 		t.Fatalf("gallery alt texts = %d, want %d: %s", n, len(want)-1, page)
 	}
 	if n := strings.Count(page, "<img "); n != len(want) {
@@ -161,7 +161,7 @@ func TestAdjacentGalleriesKeepTheirOwnCaptions(t *testing.T) {
 		if n := strings.Count(page, "<figcaption>"+caption+"</figcaption>"); n != 1 {
 			t.Fatalf("%s figcaptions = %d, want 1: %s", caption, n, page)
 		}
-		if n := strings.Count(page, `alt="`+caption+`"`); n != 1 {
+		if n := strings.Count(page, `alt="Galeriebild 2 von 2: `+caption+`"`); n != 1 {
 			t.Fatalf("%s alt texts = %d, want 1: %s", caption, n, page)
 		}
 	}

@@ -28,9 +28,9 @@ func (a *testApp) inviteGuest(u *testUser, publicationID, email string) (string,
 // selectGuest posts one guest decision and returns the redirect response.
 func (a *testApp) selectGuest(c *http.Client, invite, assetID, note string, favorite bool) *http.Response {
 	a.t.Helper()
-	form := url.Values{"asset_id": {assetID}, "note": {note}}
+	form := url.Values{"note-" + assetID: {note}}
 	if favorite {
-		form.Set("favorite", "1")
+		form.Set("favorite-"+assetID, "1")
 	}
 	return a.do(c, http.MethodPost, "/i/"+invite+"/selections",
 		strings.NewReader(form.Encode()), nil, "application/x-www-form-urlencoded")
@@ -64,7 +64,7 @@ func TestInvitationSelectionsArePerRecipient(t *testing.T) {
 	}
 	// The plain share link carries no recipient identity: it has no selection UI.
 	sharePage := body(t, a.do(a.newClient(), http.MethodGet, "/p/"+shareToken, nil, nil, ""))
-	if strings.Contains(sharePage, "Auswahl speichern") {
+	if strings.Contains(sharePage, "Alle Änderungen speichern") {
 		t.Fatalf("share link must not offer personal selections: %s", sharePage)
 	}
 
@@ -218,16 +218,16 @@ func TestInvitationSaveErrorsStayOnThePage(t *testing.T) {
 			t.Fatalf("rejected save misses %q: %s", want, page)
 		}
 	}
-	// Structure: the caption stays the figure's last child, the form follows
-	// the figure, and the privacy footer is outside main.
+	// Structure: one form wraps all pictures, the caption stays the figure's
+	// last child, and the privacy footer is outside main.
+	form := strings.Index(page, `<form class="pick"`)
 	figure := strings.Index(page, `<figure id="bild-`+assetID)
 	caption := strings.Index(page, `<figcaption id="bild-text-`+assetID+`">Strandbild</figcaption>`)
 	figureEnd := strings.Index(page, "</figure>")
-	form := strings.Index(page, `<form class="pick"`)
 	mainEnd := strings.Index(page, "</main>")
 	footer := strings.Index(page, `<footer class="invite-footer">`)
-	if figure < 0 || caption < figure || figureEnd < caption || form < figureEnd {
-		t.Fatalf("figure, caption and form are out of order: %s", page)
+	if form < 0 || figure < form || caption < figure || figureEnd < caption {
+		t.Fatalf("form, figure and caption are out of order: %s", page)
 	}
 	if !strings.Contains(page, "<legend>Strandbild</legend>") {
 		t.Fatalf("the form group misses the picture caption: %s", page)
@@ -243,7 +243,7 @@ func TestInvitationSaveErrorsStayOnThePage(t *testing.T) {
 	}
 	saved := resp.Header.Get("Location")
 	resp.Body.Close()
-	if !strings.Contains(saved, "gespeichert="+assetID) {
+	if !strings.Contains(saved, "gespeichert=alle") {
 		t.Fatalf("save redirect misses the confirmation target: %s", saved)
 	}
 	page = body(t, a.do(guest, http.MethodGet, saved, nil, nil, ""))
@@ -254,6 +254,82 @@ func TestInvitationSaveErrorsStayOnThePage(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Fatalf("saved page misses %q: %s", want, page)
 		}
+	}
+}
+
+// TestInvitationRejectedNoteKeepsTheOtherPictures proves that a rejected save
+// re-renders the whole submitted form: the valid note and favourite of one
+// picture survive while only the offending note is marked invalid.
+func TestInvitationRejectedNoteKeepsTheOtherPictures(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Zwei Bilder")["id"].(string)
+	firstID := decode(t, a.upload(alice, ideaID, "erstes.jpg", testJPEG(t)))["asset"].(map[string]any)["id"].(string)
+	secondID := decode(t, a.upload(alice, ideaID, "zweites.jpg", testJPEGVariant(t, 40)))["asset"].(map[string]any)["id"].(string)
+
+	resp := a.jsonRequest(alice, http.MethodPost, "/api/boards", map[string]string{"title": "Moodboard", "idea_id": ideaID})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create board = %d", resp.StatusCode)
+	}
+	boardID := decode(t, resp)["board"].(map[string]any)["id"].(string)
+	content := map[string]any{"sections": []map[string]any{{
+		"title": "Kapitel",
+		"kind":  "gallery",
+		"blocks": []map[string]any{
+			{"kind": "image", "asset_id": firstID, "text": "Erstes"},
+			{"kind": "image", "asset_id": secondID, "text": "Zweites"},
+		},
+	}}}
+	resp = a.jsonRequest(alice, http.MethodPut, "/api/boards/"+boardID, content)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put board = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = a.jsonRequest(alice, http.MethodPost, "/api/boards/"+boardID+"/publications",
+		map[string]any{"password": "", "expires_in_days": 1})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("publish = %d", resp.StatusCode)
+	}
+	pubID := decode(t, resp)["publication"].(map[string]any)["id"].(string)
+	invite, _ := a.inviteGuest(alice, pubID, "anna@example.test")
+	guest := a.newClient()
+
+	tooLong := strings.Repeat("🌊", 1001)
+	form := url.Values{
+		"note-" + firstID:     {"Warmes Licht"},
+		"favorite-" + firstID: {"1"},
+		"note-" + secondID:    {tooLong},
+	}
+	resp = a.do(guest, http.MethodPost, "/i/"+invite+"/selections",
+		strings.NewReader(form.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("too long note = %d", resp.StatusCode)
+	}
+	page := body(t, resp)
+	if !strings.Contains(page, `data-asset="`+firstID+`" data-favorite="true"`) {
+		t.Fatalf("the valid favourite of the other picture was lost: %s", page)
+	}
+	if !strings.Contains(page, `value="Warmes Licht"`) {
+		t.Fatalf("the valid note of the other picture was lost: %s", page)
+	}
+	if !strings.Contains(page, `value="`+tooLong+`"`) || !strings.Contains(page, `aria-invalid="true"`) {
+		t.Fatalf("the rejected note is not kept and marked: %s", page)
+	}
+	// The summary counts the rendered favourites, not only the stored ones.
+	if !strings.Contains(page, "Deine Favoriten: 1") {
+		t.Fatalf("the submitted favourite is not counted: %s", page)
+	}
+
+	// A body beyond the per-stand limit still answers with the page, never a
+	// raw error or a crash.
+	oversized := url.Values{"note-" + secondID: {strings.Repeat("x", 200<<10)}}
+	resp = a.do(guest, http.MethodPost, "/i/"+invite+"/selections",
+		strings.NewReader(oversized.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized body = %d", resp.StatusCode)
+	}
+	if page := body(t, resp); !strings.Contains(page, "Die Eingabe war zu groß oder ungültig") {
+		t.Fatalf("oversized body misses its German error: %s", page)
 	}
 }
 
@@ -289,7 +365,7 @@ func TestInvitationPasswordUnlock(t *testing.T) {
 	}
 	resp.Body.Close()
 	page = body(t, a.do(guest, http.MethodGet, "/i/"+invite, nil, nil, ""))
-	if !strings.Contains(page, "Auswahl speichern") {
+	if !strings.Contains(page, "Alle Änderungen speichern") {
 		t.Fatalf("unlocked invitation still hides the selection: %s", page)
 	}
 	if resp := a.do(guest, http.MethodGet, "/i/"+invite+"/media/"+assetID, nil, nil, ""); resp.StatusCode != http.StatusOK {

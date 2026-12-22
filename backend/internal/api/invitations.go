@@ -23,12 +23,15 @@ const maxInvitationNote = 2000
 // stopped, or reject what it allowed, depending on the character.
 func noteUnits(note string) int { return len(utf16.Encode([]rune(note))) }
 
-// inviteForm carries a rejected save back into the invitation page: the note
-// stays in its field and the error names what to fix.
+// inviteForm carries a rejected save back into the invitation page: the notes
+// and favourites of every picture are kept, and the error names what to fix.
 type inviteForm struct {
 	AssetID string
-	Note    string
 	Error   string
+	// Notes and Favorites mirror the whole submitted form, not only the
+	// rejected field: one bad note must not drop the edits of the others.
+	Notes     map[string]string
+	Favorites map[string]bool
 }
 
 type invitationRequest struct {
@@ -141,11 +144,11 @@ func (s *Server) renderInvitation(w http.ResponseWriter, r *http.Request, inv st
 	byAsset := make(map[string]store.GuestSelection, len(selections))
 	for _, sel := range selections {
 		byAsset[sel.AssetID] = sel
-		if sel.Favorite {
-			view.Favorites++
-		}
 	}
 	saved := r.URL.Query().Get("gespeichert")
+	// Count what the page actually shows: a rejected save overrides the
+	// stored selection with the submitted form.
+	view.Favorites = 0
 	for si := range view.Sections {
 		for bi := range view.Sections[si].Blocks {
 			block := &view.Sections[si].Blocks[bi]
@@ -156,15 +159,24 @@ func (s *Server) renderInvitation(w http.ResponseWriter, r *http.Request, inv st
 				block.Favorite = sel.Favorite
 				block.Note = sel.Note
 			}
+			// The submitted form wins: a rejected save shows exactly what the
+			// guest had typed and ticked on every picture.
+			if favorite, ok := form.Favorites[block.AssetID]; ok {
+				block.Favorite = favorite
+			}
+			if note, ok := form.Notes[block.AssetID]; ok {
+				block.Note = note
+			}
+			if block.Favorite {
+				view.Favorites++
+			}
 			if form.Error != "" && form.AssetID == block.AssetID {
-				block.Note = form.Note
 				block.NoteInvalid = true
 			}
-			if saved != "" && saved == block.AssetID {
-				block.Saved = true
-				view.Status = fmt.Sprintf("Auswahl gespeichert. Deine Favoriten: %d.", view.Favorites)
-			}
 		}
+	}
+	if saved != "" {
+		view.Status = fmt.Sprintf("Auswahl gespeichert. Deine Favoriten: %d.", view.Favorites)
 	}
 	status := http.StatusOK
 	if form.Error != "" {
@@ -202,48 +214,115 @@ func (s *Server) invitedMedia(w http.ResponseWriter, r *http.Request) {
 	s.servePublicationMedia(w, r, p, r.PathValue("assetID"))
 }
 
-// saveInvitationSelection stores one guest's favourite or note. Identity comes
-// only from the verified invitation token in the path, and the asset must be
-// part of that stand. A rejected save returns the page with the note kept,
-// never a JSON error body.
+// saveInvitationSelection stores a guest's favourites and notes for the whole
+// page in one request, so unsaved choices on other pictures are never lost.
+// Identity comes only from the verified invitation token in the path, and the
+// asset must be part of that stand. A rejected save returns the page with the
+// notes kept, never a JSON error body.
 func (s *Server) saveInvitationSelection(w http.ResponseWriter, r *http.Request) {
 	inv, p, ok := s.invitationTarget(w, r)
 	if !ok {
 		return
 	}
 	invite := r.PathValue("invite")
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	ids, err := publicationAssetIDs(p)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	// Every picture posts one note of up to 2000 UTF-16 units. Worst case
+	// that is 3 UTF-8 bytes per unit, tripled again by form percent-encoding,
+	// plus the field name and the favourite flag: a fixed cap would reject a
+	// large but valid stand.
+	limit := int64(64<<10) + int64(len(ids))*int64(maxInvitationNote*9+512)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := r.ParseForm(); err != nil {
+		// ParseForm stops at the cut before it fills PostForm, so usually
+		// nothing arrived; whatever it did read is still shown on retry.
+		notes := make(map[string]string, len(ids))
+		favorites := make(map[string]bool, len(ids))
+		for _, assetID := range ids {
+			if values, ok := r.PostForm["note-"+assetID]; ok && len(values) > 0 {
+				notes[assetID] = strings.TrimSpace(values[0])
+			}
+			if values, ok := r.PostForm["favorite-"+assetID]; ok && len(values) > 0 {
+				favorites[assetID] = values[0] == "1"
+			}
+		}
 		s.renderInvitation(w, r, inv, p, inviteForm{
-			Error: "Die Eingabe war zu groß oder ungültig. Bitte kürze die Notiz.",
+			Notes:     notes,
+			Favorites: favorites,
+			Error:     "Die Eingabe war zu groß oder ungültig. Bitte kürze die Notiz.",
 		})
 		return
 	}
-	assetID := strings.TrimSpace(r.PostFormValue("asset_id"))
-	note := strings.TrimSpace(r.PostFormValue("note"))
-	if assetID == "" {
-		s.renderInvitation(w, r, inv, p, inviteForm{Error: "Bitte wähle ein Bild aus."})
+	selections, err := s.store.InvitationSelections(r.Context(), inv.ID)
+	if err != nil {
+		s.internal(w, r, err)
 		return
 	}
-	if units := noteUnits(note); units > maxInvitationNote {
+	current := make(map[string]store.GuestSelection, len(selections))
+	for _, sel := range selections {
+		current[sel.AssetID] = sel
+	}
+	// Read every field before the first write: one bad field must not leave
+	// the page half saved, and the rejected page must show all other edits.
+	notes := make(map[string]string, len(ids))
+	favorites := make(map[string]bool, len(ids))
+	invalidID := ""
+	invalidUnits := 0
+	for _, assetID := range ids {
+		note := strings.TrimSpace(r.PostFormValue("note-" + assetID))
+		notes[assetID] = note
+		favorites[assetID] = r.PostFormValue("favorite-"+assetID) == "1"
+		if units := noteUnits(note); units > maxInvitationNote && invalidID == "" {
+			invalidID, invalidUnits = assetID, units
+		}
+	}
+	if invalidID != "" {
 		s.renderInvitation(w, r, inv, p, inviteForm{
-			AssetID: assetID,
-			Note:    note,
+			AssetID:   invalidID,
+			Notes:     notes,
+			Favorites: favorites,
 			Error: fmt.Sprintf(
 				"Die Notiz ist zu lang: %d von höchstens %d Zeichen.",
-				units, maxInvitationNote,
+				invalidUnits, maxInvitationNote,
 			),
 		})
 		return
 	}
-	favorite := r.PostFormValue("favorite") == "1"
-	if err := s.store.UpsertInvitationSelection(r.Context(), inv.ID, p.ID, assetID, favorite, note); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			s.publicNotFound(w, r)
+	for _, assetID := range ids {
+		favorite := favorites[assetID]
+		note := notes[assetID]
+		if sel, ok := current[assetID]; ok && sel.Favorite == favorite && sel.Note == note {
+			continue
+		}
+		if err := s.store.UpsertInvitationSelection(r.Context(), inv.ID, p.ID, assetID, favorite, note); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				s.publicNotFound(w, r)
+				return
+			}
+			s.internal(w, r, err)
 			return
 		}
-		s.internal(w, r, err)
-		return
 	}
-	http.Redirect(w, r, "/i/"+invite+"?gespeichert="+url.QueryEscape(assetID)+"#auswahl-status", http.StatusSeeOther)
+	http.Redirect(w, r, "/i/"+invite+"?gespeichert=alle#auswahl-status", http.StatusSeeOther)
+}
+
+// publicationAssetIDs lists the pictures of a stand in page order: image
+// blocks and the runs that form galleries.
+func publicationAssetIDs(p store.Publication) ([]string, error) {
+	var snap publication.Snapshot
+	if err := json.Unmarshal([]byte(p.Snapshot), &snap); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, 16)
+	for _, section := range snap.Sections {
+		for _, block := range section.Blocks {
+			if block.Kind == "image" && block.AssetID != "" {
+				ids = append(ids, block.AssetID)
+			}
+		}
+	}
+	return ids, nil
 }

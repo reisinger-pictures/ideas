@@ -13,12 +13,12 @@ use crate::api::{self, ApiError, CaptureOutcome, CaptureSubmission, ShareOutcome
 use crate::bridge::{self, MicStart, PickedFile, RecordedAudio};
 use crate::models::{
     AIResult, ActivePublication, Asset, AssetComment, Block, Board, BoardContent, Branding,
-    DirectingPlan, Grant, Handoff, INBOX_PAGE_SIZE, Idea, IdeaComment, IdeaDetail, IdeaFilter,
-    InvitationFeedback, Invited, LayoutSettings, LinkCandidate, LinkStatus, Load, Me,
-    MoodboardPlan, OrganisationBranding, PendingShare, PlanRequest, PrepItem, PrepSubmission,
-    Published, Route, SCREEN_DESKTOP, Section, Session, Shooting, Source, User, expired_at,
-    format_price_cents, parse_price_cents, parse_quantity, screen_class, split_lines, split_tags,
-    status_label,
+    Collection, CollectionImport, DirectingPlan, DuplicateGroup, Grant, Handoff, INBOX_PAGE_SIZE,
+    Idea, IdeaComment, IdeaDetail, IdeaFilter, InvitationFeedback, Invited, LayoutSettings,
+    LinkCandidate, LinkStatus, Load, Me, MoodboardPlan, OrganisationBranding, PendingShare,
+    PlanRequest, PrepItem, PrepSubmission, Published, Route, SCREEN_DESKTOP, Section, Session,
+    Shooting, Source, User, VisualAsset, VisualMatch, expired_at, format_price_cents,
+    parse_price_cents, parse_quantity, screen_class, split_lines, split_tags, status_label,
 };
 use crate::shares::{self, OfflineDraft};
 
@@ -337,6 +337,20 @@ pub const AI_QUOTA_EXCEEDED: &str =
     "Das KI-Kontingent dieses Kontos ist gerade ausgeschöpft. Bitte später erneut versuchen.";
 pub const AI_SETUP_HINT: &str = "Zum Einrichten: Hans oder ein OpenAI-kompatibler Adapter mit IDEAS_AI_BASE_URL und IDEAS_AI_MODEL.";
 
+/// One answer of the visual research surface. The variant decides what the
+/// panel lists; every variant carries only allowed images.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisualOutcome {
+    /// The owner's indexed images.
+    Index(Vec<VisualAsset>),
+    /// Text search matches, grouped by idea.
+    Matches(Vec<VisualMatch>),
+    /// Images similar to one asset.
+    Similar(Vec<VisualAsset>),
+    /// Exact duplicate suggestions, never an automatic deletion.
+    Duplicates(Vec<DuplicateGroup>),
+}
+
 /// Everything one running app instance holds.
 pub struct State {
     /// Handle back into this state; `None` in headless tests.
@@ -386,6 +400,9 @@ pub struct State {
     pub highlight_deadline: Option<f64>,
     pub detail: Load<IdeaDetail>,
     pub detail_seq: u64,
+    /// Sequence of a detail reload that must merge assets and comments into
+    /// the open page instead of replacing its unsaved drafts.
+    pub detail_merge_seq: Option<u64>,
     pub detail_title: TextEdit,
     pub detail_body: TextEdit,
     pub detail_status: String,
@@ -444,6 +461,30 @@ pub struct State {
     pub grant_revoke_busy: Option<String>,
     pub grant_revoke_error: Option<String>,
     pub grant_revoke_seq: u64,
+    /// Collections of the open idea: the imported archive bundles.
+    pub collections: Load<Vec<Collection>>,
+    pub collections_seq: u64,
+    /// Optional name of the next import; empty derives it from the archive.
+    pub collection_name: TextEdit,
+    /// The archive picked for the next import, as metadata.
+    pub collection_file: Option<PickedFile>,
+    pub collection_busy: bool,
+    pub collection_error: Option<String>,
+    /// Last successful import or delete, announced by the section.
+    pub collection_notice: Option<String>,
+    /// The collection whose delete is armed: a second press deletes.
+    pub collection_delete_armed: Option<String>,
+    /// The collection whose delete request runs.
+    pub collection_delete_busy: Option<String>,
+    pub collection_seq: u64,
+    pub collection_delete_seq: u64,
+    /// The visual research panel of the detail is expanded.
+    pub visual_open: bool,
+    pub visual_query: TextEdit,
+    /// The last visual answer: index, text matches, similar images or
+    /// duplicate suggestions. Loading covers the running request.
+    pub visual: Load<VisualOutcome>,
+    pub visual_seq: u64,
     /// Draft and request state of the collaboration comment.
     pub idea_comment_draft: TextEdit,
     pub idea_comment_busy: bool,
@@ -521,6 +562,10 @@ pub struct State {
     pub board_template: String,
     pub board_sections: Vec<SectionDraft>,
     pub board_delete_armed: bool,
+    /// The section whose removal is armed: a populated section asks first.
+    pub board_section_remove_armed: Option<usize>,
+    /// The block whose removal is armed: a populated block asks first.
+    pub board_block_remove_armed: Option<(usize, usize)>,
     /// The destructive board actions stay behind a "Mehr" toggle.
     pub board_more_open: bool,
     pub board_saved: bool,
@@ -676,6 +721,7 @@ impl Default for State {
             highlight_deadline: None,
             detail: Load::Idle,
             detail_seq: 0,
+            detail_merge_seq: None,
             detail_title: TextEdit::new(""),
             detail_body: TextEdit::new(""),
             detail_status: "inbox".to_owned(),
@@ -717,6 +763,21 @@ impl Default for State {
             grant_revoke_busy: None,
             grant_revoke_error: None,
             grant_revoke_seq: 0,
+            collections: Load::Idle,
+            collections_seq: 0,
+            collection_name: TextEdit::new(""),
+            collection_file: None,
+            collection_busy: false,
+            collection_error: None,
+            collection_notice: None,
+            collection_delete_armed: None,
+            collection_delete_busy: None,
+            collection_seq: 0,
+            collection_delete_seq: 0,
+            visual_open: false,
+            visual_query: TextEdit::new(""),
+            visual: Load::Idle,
+            visual_seq: 0,
             idea_comment_draft: TextEdit::new(""),
             idea_comment_busy: false,
             idea_comment_error: None,
@@ -772,6 +833,8 @@ impl Default for State {
             board_template: "hero".to_owned(),
             board_sections: Vec::new(),
             board_delete_armed: false,
+            board_section_remove_armed: None,
+            board_block_remove_armed: None,
             board_more_open: false,
             board_saved: false,
             board_submitted: None,
@@ -1876,25 +1939,12 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
-        self.idea_comment_draft.clear();
-        self.idea_comment_busy = false;
-        self.idea_comment_error = None;
-        self.idea_comment_notice = None;
-        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
-        self.shooting_title.clear();
-        self.portal_busy = None;
-        self.portal_error = None;
-        self.portal_notice = None;
-        self.portal_focus = None;
-        self.portal_seq = Self::next(&mut self.portal_seq);
-        self.cancel_prep_edit();
-        self.prep_busy = false;
-        self.prep_error = None;
-        self.prep_seq = Self::next(&mut self.prep_seq);
-        self.prep_delete_armed = None;
-        self.prep_delete_busy = None;
-        self.prep_notice = None;
-        self.reset_ai();
+        self.reset_detail_panels();
+        bridge::clear_collection_file();
+        // Collections belong to the owner; whether this one is the owner is
+        // only known once the detail arrives, so apply_idea starts the load.
+        self.collections = Load::Idle;
+        self.collections_seq = Self::next(&mut self.collections_seq);
         let seq = Self::next(&mut self.detail_seq);
         api::load_idea(self, id, seq);
     }
@@ -1903,7 +1953,12 @@ impl State {
         if seq != self.detail_seq {
             return false;
         }
+        let merge = self.detail_merge_seq == Some(seq);
+        if merge {
+            self.detail_merge_seq = None;
+        }
         match result {
+            Ok(detail) if merge => self.merge_reloaded_detail(detail),
             Ok(detail) => {
                 self.detail_title.replace_text(detail.idea.title.clone());
                 self.detail_body.replace_text(detail.idea.body.clone());
@@ -1943,12 +1998,58 @@ impl State {
                 {
                     self.dictation_target = DictationTarget::Idea;
                 }
+                // The card in the inbox mirrors the cover and file count of
+                // the detail, also after a collection changed them.
+                self.refresh_inbox_idea(&detail.idea);
+                let owner = detail.is_owner();
+                let idea_id = detail.idea.id.clone();
                 self.detail = Load::Ready(detail);
+                if owner {
+                    // Readers would only get a 404: never ask for them.
+                    if matches!(self.collections, Load::Idle) {
+                        self.collections = Load::Loading;
+                        self.collections_seq = Self::next(&mut self.collections_seq);
+                        api::load_collections(self, &idea_id, self.collections_seq);
+                    }
+                } else {
+                    self.collections = Load::Idle;
+                }
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) if merge => self.collection_error = Some(err.message()),
             Err(err) => self.detail = Load::Failed(err.message()),
         }
         true
+    }
+
+    /// Applies a detail reload that only followed a collection change: the
+    /// server's assets, comments and metadata replace the cached page, while
+    /// every local draft and its in-flight request stay untouched.
+    fn merge_reloaded_detail(&mut self, detail: IdeaDetail) {
+        self.refresh_inbox_idea(&detail.idea);
+        let assets = detail.assets.clone();
+        let comments = detail.comments.clone();
+        // Keep the drafts of pictures that still exist; a gone picture has
+        // nowhere to save its note.
+        self.comment_drafts
+            .retain(|(id, _)| assets.iter().any(|asset| &asset.id == id));
+        for asset in &assets {
+            if self.comment_drafts.iter().any(|(id, _)| id == &asset.id) {
+                continue;
+            }
+            let comment = comments.get(&asset.id).cloned().unwrap_or_default();
+            self.comment_drafts
+                .push((asset.id.clone(), CommentDraft::from_comment(&comment)));
+        }
+        // The selected dictation target may have been removed with the files.
+        if let DictationTarget::Asset(id) = &self.dictation_target
+            && !assets
+                .iter()
+                .any(|asset| &asset.id == id && asset.kind != "audio")
+        {
+            self.dictation_target = DictationTarget::Idea;
+        }
+        self.detail = Load::Ready(detail);
     }
 
     /// Leaves the detail once pending edits are saved. Dirty edits flush first;
@@ -1975,6 +2076,45 @@ impl State {
         self.leave_detail();
     }
 
+    /// Drops the transient panels of one idea (collection, visual research,
+    /// collaboration comment, portal, preparation) without touching the
+    /// route. Opening and leaving share it so no field is forgotten.
+    fn reset_detail_panels(&mut self) {
+        self.detail_merge_seq = None;
+        self.collection_name.clear();
+        self.collection_file = None;
+        self.collection_busy = false;
+        self.collection_error = None;
+        self.collection_notice = None;
+        self.collection_delete_armed = None;
+        self.collection_delete_busy = None;
+        self.collection_seq = Self::next(&mut self.collection_seq);
+        self.collection_delete_seq = Self::next(&mut self.collection_delete_seq);
+        self.visual_open = false;
+        self.visual_query.clear();
+        self.visual = Load::Idle;
+        self.visual_seq = Self::next(&mut self.visual_seq);
+        self.idea_comment_draft.clear();
+        self.idea_comment_busy = false;
+        self.idea_comment_error = None;
+        self.idea_comment_notice = None;
+        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
+        self.shooting_title.clear();
+        self.portal_busy = None;
+        self.portal_error = None;
+        self.portal_notice = None;
+        self.portal_focus = None;
+        self.portal_seq = Self::next(&mut self.portal_seq);
+        self.cancel_prep_edit();
+        self.prep_busy = false;
+        self.prep_error = None;
+        self.prep_seq = Self::next(&mut self.prep_seq);
+        self.prep_delete_armed = None;
+        self.prep_delete_busy = None;
+        self.prep_notice = None;
+        self.reset_ai();
+    }
+
     fn leave_detail(&mut self) {
         self.reset_link_import();
         self.leave_after_save = false;
@@ -1998,28 +2138,13 @@ impl State {
         self.grant_revoke_busy = None;
         self.grant_revoke_error = None;
         self.grant_revoke_seq = Self::next(&mut self.grant_revoke_seq);
-        self.idea_comment_draft.clear();
-        self.idea_comment_busy = false;
-        self.idea_comment_error = None;
-        self.idea_comment_notice = None;
-        self.idea_comment_seq = Self::next(&mut self.idea_comment_seq);
-        self.shooting_title.clear();
-        self.portal_busy = None;
-        self.portal_error = None;
-        self.portal_notice = None;
-        self.portal_focus = None;
-        self.portal_seq = Self::next(&mut self.portal_seq);
-        self.cancel_prep_edit();
-        self.prep_busy = false;
-        self.prep_error = None;
-        self.prep_seq = Self::next(&mut self.prep_seq);
-        self.prep_delete_armed = None;
-        self.prep_delete_busy = None;
-        self.prep_notice = None;
-        self.reset_ai();
+        self.reset_detail_panels();
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
         }
+        // A pending capture waits for the capture screen: back in the inbox
+        // is the moment to send it, not only the network event.
+        self.retry_pending_draft();
     }
 
     /// Drops every unsaved detail draft and returns to the inbox.
@@ -2044,6 +2169,8 @@ impl State {
         self.detail_tags_saved = false;
         self.detail_tags_error = None;
         self.detail_tags_seq = Self::next(&mut self.detail_tags_seq);
+        self.idea_comment_draft.clear();
+        self.cancel_prep_edit();
         if self.dictation != DictationPhase::Idle {
             self.discard_dictation();
         }
@@ -2061,6 +2188,23 @@ impl State {
         }
         if self.detail_tags_dirty() && !self.detail_tags_busy {
             self.save_tags();
+        }
+        // A half-filled preparation entry is a draft too: save it instead of
+        // dropping it on the way out. Invalid input keeps the page open with
+        // its error instead of stalling silently.
+        if !self.prep_title.text.trim().is_empty() && !self.prep_busy {
+            if self.prep_can_save() {
+                self.save_prep();
+            } else if let Some(message) = self.prep_draft_error() {
+                self.prep_error = Some(message.to_owned());
+                self.leave_after_save = false;
+                self.create_board_after_save = false;
+            }
+        }
+        // The collaboration comment has no autosave: it is one of the drafts
+        // the leave guard has to send.
+        if !self.idea_comment_draft.text.trim().is_empty() && !self.idea_comment_busy {
+            self.add_idea_comment();
         }
         let dirty_assets: Vec<String> = self
             .comment_drafts
@@ -2081,6 +2225,13 @@ impl State {
         self.create_board_after_save = false;
     }
 
+    /// Drops a pending leave after its save failed: the draft stays on the
+    /// page and a later completed save must not navigate away unexpectedly.
+    fn cancel_leave_after_failed_save(&mut self) {
+        self.leave_after_save = false;
+        self.create_board_after_save = false;
+    }
+
     /// Leaves once the requested saves are answered and nothing is dirty.
     fn maybe_leave_detail_after_save(&mut self) {
         if !self.leave_after_save {
@@ -2088,6 +2239,8 @@ impl State {
         }
         if self.detail_busy
             || self.detail_tags_busy
+            || self.prep_busy
+            || self.idea_comment_busy
             || self.comment_drafts.iter().any(|(_, draft)| draft.busy)
         {
             return;
@@ -2128,9 +2281,12 @@ impl State {
         })
     }
 
-    /// Unsaved tag or file-note text that no autosave covers.
+    /// Unsaved tag, file-note, comment or preparation text that no autosave
+    /// covers.
     pub fn detail_drafts_dirty(&self) -> bool {
         self.detail_tags_dirty()
+            || !self.idea_comment_draft.text.trim().is_empty()
+            || !self.prep_title.text.trim().is_empty()
             || self
                 .comment_drafts
                 .iter()
@@ -2377,6 +2533,11 @@ impl State {
         self.delete_armed = false;
         self.detail_busy = true;
         api::delete_idea(self, &id);
+    }
+
+    /// Disarms the idea delete confirmation (cancel button or Escape).
+    pub fn cancel_delete_detail(&mut self) {
+        self.delete_armed = false;
     }
 
     pub fn apply_idea_deleted(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
@@ -2843,6 +3004,239 @@ impl State {
         true
     }
 
+    // --- collections and visual research ---------------------------------
+
+    /// Reloads the collections of the open idea.
+    pub fn load_collections(&mut self) {
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.collections_seq = Self::next(&mut self.collections_seq);
+        self.collections = Load::Loading;
+        api::load_collections(self, &idea_id, self.collections_seq);
+    }
+
+    pub fn apply_collections(
+        &mut self,
+        seq: u64,
+        result: Result<Vec<Collection>, ApiError>,
+    ) -> bool {
+        if seq != self.collections_seq {
+            return false;
+        }
+        match result {
+            Ok(collections) => self.collections = Load::Ready(collections),
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.collections = Load::Failed(err.message()),
+        }
+        true
+    }
+
+    pub fn set_collection_file(&mut self, file: Option<PickedFile>) -> bool {
+        if self.collection_file == file {
+            return false;
+        }
+        self.collection_file = file;
+        true
+    }
+
+    pub fn remove_collection_file(&mut self) {
+        if self.collection_file.is_none() {
+            return;
+        }
+        self.collection_file = None;
+        bridge::clear_collection_file();
+    }
+
+    /// Imports the picked archive as a new collection of the open idea.
+    pub fn import_collection(&mut self) {
+        if self.collection_busy {
+            return;
+        }
+        let Some(idea_id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        if self.collection_file.is_none() {
+            self.collection_error = Some("Bitte zuerst ein ZIP-Archiv auswählen.".to_owned());
+            return;
+        }
+        self.collection_busy = true;
+        self.collection_error = None;
+        self.collection_notice = None;
+        self.collection_seq = Self::next(&mut self.collection_seq);
+        let name = self.collection_name.text.trim().to_owned();
+        api::create_collection(self, &idea_id, &name);
+    }
+
+    pub fn apply_collection_created(
+        &mut self,
+        seq: u64,
+        result: Result<CollectionImport, ApiError>,
+    ) -> bool {
+        if seq != self.collection_seq {
+            return false;
+        }
+        self.collection_busy = false;
+        match result {
+            Ok(import) => {
+                match &mut self.collections {
+                    Load::Ready(collections) => {
+                        if !collections
+                            .iter()
+                            .any(|collection| collection.id == import.collection.id)
+                        {
+                            collections.push(import.collection.clone());
+                        }
+                    }
+                    _ => self.collections = Load::Ready(vec![import.collection.clone()]),
+                }
+                self.collection_name.clear();
+                self.collection_file = None;
+                self.collection_error = None;
+                self.collection_notice = Some(import.notice());
+                // The imported files change the asset list and the cover.
+                self.reload_open_idea();
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.collection_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// First press arms the delete, the second deletes the collection.
+    pub fn request_delete_collection(&mut self, id: &str) {
+        if self.collection_delete_busy.is_some() {
+            return;
+        }
+        if self.collection_delete_armed.as_deref() != Some(id) {
+            self.collection_delete_armed = Some(id.to_owned());
+            return;
+        }
+        self.collection_delete_armed = None;
+        self.collection_delete_busy = Some(id.to_owned());
+        self.collection_error = None;
+        self.collection_delete_seq = Self::next(&mut self.collection_delete_seq);
+        api::delete_collection(self, id);
+    }
+
+    pub fn cancel_collection_delete(&mut self, id: &str) {
+        if self.collection_delete_armed.as_deref() == Some(id) {
+            self.collection_delete_armed = None;
+        }
+    }
+
+    pub fn apply_collection_deleted(
+        &mut self,
+        seq: u64,
+        id: &str,
+        result: Result<(i64, i64), ApiError>,
+    ) -> bool {
+        if seq != self.collection_delete_seq {
+            return false;
+        }
+        self.collection_delete_busy = None;
+        match result {
+            Ok((deleted, kept)) => {
+                if let Load::Ready(collections) = &mut self.collections {
+                    collections.retain(|collection| collection.id != id);
+                }
+                self.collection_delete_armed = None;
+                self.collection_error = None;
+                self.collection_notice = Some(format!(
+                    "Sammlung gelöscht: {}, {kept} behalten.",
+                    match deleted {
+                        1 => "1 Datei entfernt".to_owned(),
+                        n => format!("{n} Dateien entfernt"),
+                    }
+                ));
+                // The deleted files change the asset list and the cover.
+                self.reload_open_idea();
+            }
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.collection_error = Some(err.message()),
+        }
+        true
+    }
+
+    /// Reloads the open idea after its files changed: the asset list, the
+    /// cover and the inbox card all come from the server again.
+    fn reload_open_idea(&mut self) {
+        let Some(id) = self.current_idea_id().map(str::to_owned) else {
+            return;
+        };
+        self.detail_seq = Self::next(&mut self.detail_seq);
+        // The answer merges files and comments; unsaved drafts stay local.
+        self.detail_merge_seq = Some(self.detail_seq);
+        api::load_idea(self, &id, self.detail_seq);
+    }
+
+    /// Opens or closes the visual research panel. The first open loads the
+    /// index once instead of leaving an empty panel.
+    pub fn toggle_visual_research(&mut self) {
+        self.visual_open = !self.visual_open;
+        if self.visual_open && matches!(self.visual, Load::Idle) {
+            self.load_visual_index();
+        }
+    }
+
+    fn start_visual(&mut self) -> bool {
+        if self.visual.is_loading() {
+            return false;
+        }
+        self.visual_seq = Self::next(&mut self.visual_seq);
+        self.visual = Load::Loading;
+        true
+    }
+
+    pub fn load_visual_index(&mut self) {
+        if !self.start_visual() {
+            return;
+        }
+        api::load_visual_index(self);
+    }
+
+    /// Text search over the owner's ideas and their allowed images.
+    pub fn search_visual(&mut self) {
+        let query = self.visual_query.text.trim().to_owned();
+        if query.is_empty() {
+            // A running search may not overwrite the hint with its old answer.
+            self.visual_seq = Self::next(&mut self.visual_seq);
+            self.visual = Load::Failed("Bitte einen Suchbegriff eingeben.".to_owned());
+            return;
+        }
+        if !self.start_visual() {
+            return;
+        }
+        api::search_visual(self, &query);
+    }
+
+    /// Similar images to one indexed asset.
+    pub fn similar_visual(&mut self, asset_id: &str) {
+        if asset_id.is_empty() || !self.start_visual() {
+            return;
+        }
+        api::similar_visual(self, asset_id);
+    }
+
+    pub fn check_duplicates(&mut self) {
+        if !self.start_visual() {
+            return;
+        }
+        api::load_duplicates(self);
+    }
+
+    pub fn apply_visual(&mut self, seq: u64, result: Result<VisualOutcome, ApiError>) -> bool {
+        if seq != self.visual_seq {
+            return false;
+        }
+        match result {
+            Ok(outcome) => self.visual = Load::Ready(outcome),
+            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(err) => self.visual = Load::Failed(err.message()),
+        }
+        true
+    }
+
     // --- collaboration comments -------------------------------------------
 
     /// Sends the comment draft when the open detail allows commenting.
@@ -2880,12 +3274,18 @@ impl State {
                 self.idea_comment_error = None;
                 self.idea_comment_notice = Some("Kommentar gespeichert.".to_owned());
             }
-            Err(ApiError::Unauthorized) => self.logged_out(),
+            Err(ApiError::Unauthorized) => {
+                self.cancel_leave_after_failed_save();
+                self.logged_out()
+            }
             Err(err) => {
+                self.cancel_leave_after_failed_save();
                 self.idea_comment_notice = None;
                 self.idea_comment_error = Some(err.message());
             }
         }
+        // A comment sent by the leave guard is the last draft it waited for.
+        self.maybe_leave_detail_after_save();
         true
     }
 
@@ -3327,9 +3727,17 @@ impl State {
                 self.prep_error = None;
                 self.prep_notice = Some("Eintrag gespeichert.".to_owned());
             }
-            Err(ApiError::Unauthorized) => self.logged_out(),
-            Err(err) => self.prep_error = Some(err.message()),
+            Err(ApiError::Unauthorized) => {
+                self.cancel_leave_after_failed_save();
+                self.logged_out()
+            }
+            Err(err) => {
+                self.cancel_leave_after_failed_save();
+                self.prep_error = Some(err.message());
+            }
         }
+        // The leave guard may have saved this entry on the way out.
+        self.maybe_leave_detail_after_save();
         true
     }
 
@@ -4131,6 +4539,8 @@ impl State {
         let Some((section, block)) = self.board_link_block else {
             return;
         };
+        // The inserted blocks shift every later index.
+        self.clear_board_remove_armed();
         let Some(target) = self.board_sections.get_mut(section) else {
             return;
         };
@@ -4736,6 +5146,8 @@ impl State {
             })
             .collect();
         self.board_delete_armed = false;
+        self.board_section_remove_armed = None;
+        self.board_block_remove_armed = None;
         self.board_more_open = false;
         self.board_saved = false;
         if self.board_target >= self.board_sections.len() {
@@ -4881,6 +5293,20 @@ impl State {
         api::delete_board(self, &id);
     }
 
+    /// Disarms the moodboard delete confirmation (cancel button or Escape).
+    pub fn cancel_board_delete(&mut self) {
+        self.board_delete_armed = false;
+    }
+
+    /// Opens or closes the "Mehr" area of the board actions. Closing it
+    /// disarms a pending delete, so a hidden confirmation cannot stay hot.
+    pub fn toggle_board_more(&mut self) {
+        self.board_more_open = !self.board_more_open;
+        if !self.board_more_open {
+            self.board_delete_armed = false;
+        }
+    }
+
     pub fn apply_board_deleted(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
         if seq != self.board_seq {
             return false;
@@ -4957,6 +5383,9 @@ impl State {
         {
             return;
         }
+        // An armed confirmation belongs to the old place, not the block that
+        // slides into its index.
+        self.clear_board_remove_armed();
         self.board_sections.swap(index, target as usize);
         // The open link import follows its section through the swap.
         if let Some((link_section, block)) = self.board_link_block {
@@ -4985,10 +5414,42 @@ impl State {
         self.board_saved = false;
     }
 
+    /// First press on a populated section arms its removal, the second
+    /// removes it. An empty section goes at once: there is nothing to lose.
+    pub fn request_remove_section(&mut self, index: usize) {
+        let Some(section) = self.board_sections.get(index) else {
+            return;
+        };
+        if section.blocks.is_empty() {
+            self.remove_section(index);
+            return;
+        }
+        if self.board_section_remove_armed == Some(index) {
+            self.remove_section(index);
+        } else {
+            self.board_section_remove_armed = Some(index);
+        }
+    }
+
+    /// Disarms the section removal (cancel button or Escape).
+    pub fn cancel_remove_section(&mut self, index: usize) {
+        if self.board_section_remove_armed == Some(index) {
+            self.board_section_remove_armed = None;
+        }
+    }
+
+    /// Forgets an armed removal: its index only fits the exact structure it
+    /// was armed on, and a shifted block would otherwise look confirmed.
+    fn clear_board_remove_armed(&mut self) {
+        self.board_section_remove_armed = None;
+        self.board_block_remove_armed = None;
+    }
+
     pub fn remove_section(&mut self, index: usize) {
         if index >= self.board_sections.len() {
             return;
         }
+        self.clear_board_remove_armed();
         self.board_sections.remove(index);
         if let Some((link_section, block)) = self.board_link_block {
             if link_section == index {
@@ -5012,14 +5473,22 @@ impl State {
 
     /// Moves one block inside its section by `delta` places.
     pub fn move_block(&mut self, section: usize, block: usize, delta: isize) {
-        let Some(draft) = self.board_sections.get_mut(section) else {
+        let Some(len) = self
+            .board_sections
+            .get(section)
+            .map(|draft| draft.blocks.len())
+        else {
             return;
         };
         let target = block as isize + delta;
-        if block >= draft.blocks.len() || target < 0 || target as usize >= draft.blocks.len() {
+        if block >= len || target < 0 || target as usize >= len {
             return;
         }
-        draft.blocks.swap(block, target as usize);
+        // The armed index would point at the block that swapped into it.
+        self.clear_board_remove_armed();
+        self.board_sections[section]
+            .blocks
+            .swap(block, target as usize);
         // The open link import follows its block through the swap.
         self.remap_link_block(section, |place| {
             if place == block {
@@ -5055,16 +5524,23 @@ impl State {
     /// Moves one block to an absolute place in its section; the drag & drop
     /// and the keyboard alternative both land here.
     pub fn move_block_to(&mut self, section: usize, from: usize, to: usize) {
-        let Some(draft) = self.board_sections.get_mut(section) else {
+        let Some(len) = self
+            .board_sections
+            .get(section)
+            .map(|draft| draft.blocks.len())
+        else {
             return;
         };
-        if from >= draft.blocks.len() {
+        if from >= len {
             return;
         }
-        let to = to.min(draft.blocks.len() - 1);
+        let to = to.min(len - 1);
         if from == to {
             return;
         }
+        // The armed index follows neither the moved block nor the shifted run.
+        self.clear_board_remove_armed();
+        let draft = &mut self.board_sections[section];
         let block = draft.blocks.remove(from);
         draft.blocks.insert(to, block);
         // The moved block keeps the open import, the blocks it passed shift.
@@ -5085,10 +5561,17 @@ impl State {
 
     /// Inserts a text block at `index`, so it can sit between two images.
     pub fn insert_text_block_at(&mut self, section: usize, index: usize) {
-        let Some(draft) = self.board_sections.get_mut(section) else {
+        let Some(len) = self
+            .board_sections
+            .get(section)
+            .map(|draft| draft.blocks.len())
+        else {
             return;
         };
-        let index = index.min(draft.blocks.len());
+        // Every block after the insert shifts one place.
+        self.clear_board_remove_armed();
+        let index = index.min(len);
+        let draft = &mut self.board_sections[section];
         draft.blocks.insert(
             index,
             BlockDraft {
@@ -5184,22 +5667,59 @@ impl State {
     }
 
     pub fn remove_block(&mut self, section: usize, block: usize) {
-        let Some(draft) = self.board_sections.get_mut(section) else {
+        let Some(len) = self
+            .board_sections
+            .get(section)
+            .map(|draft| draft.blocks.len())
+        else {
             return;
         };
-        if block < draft.blocks.len() {
-            draft.blocks.remove(block);
-            // A removed link block closes its import; later blocks shift up.
-            self.remap_link_block(section, |place| match place.cmp(&block) {
-                std::cmp::Ordering::Less => Some(place),
-                std::cmp::Ordering::Equal => None,
-                std::cmp::Ordering::Greater => Some(place - 1),
-            });
-            self.board_target_block = None;
-            self.board_saved = false;
+        if block >= len {
+            return;
+        }
+        self.clear_board_remove_armed();
+        let draft = &mut self.board_sections[section];
+        draft.blocks.remove(block);
+        // A removed link block closes its import; later blocks shift up.
+        self.remap_link_block(section, |place| match place.cmp(&block) {
+            std::cmp::Ordering::Less => Some(place),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(place - 1),
+        });
+        self.board_target_block = None;
+        self.board_saved = false;
+    }
+
+    /// First press on a populated block arms its removal, the second removes
+    /// it. An empty block goes at once.
+    pub fn request_remove_block(&mut self, section: usize, block: usize) {
+        let Some(draft) = self.board_sections.get(section) else {
+            return;
+        };
+        let Some(entry) = draft.blocks.get(block) else {
+            return;
+        };
+        let populated = !entry.asset_id.is_empty()
+            || !entry.asset_ids.is_empty()
+            || !entry.idea_id.is_empty()
+            || !entry.text.text.trim().is_empty();
+        if !populated {
+            self.remove_block(section, block);
+            return;
+        }
+        if self.board_block_remove_armed == Some((section, block)) {
+            self.remove_block(section, block);
+        } else {
+            self.board_block_remove_armed = Some((section, block));
         }
     }
 
+    /// Disarms the block removal (cancel button or Escape).
+    pub fn cancel_remove_block(&mut self, section: usize, block: usize) {
+        if self.board_block_remove_armed == Some((section, block)) {
+            self.board_block_remove_armed = None;
+        }
+    }
     pub fn add_text_block(&mut self, section: usize) {
         let Some(section) = self.board_sections.get_mut(section) else {
             return;
@@ -5498,6 +6018,7 @@ impl State {
         self.plan = Load::Idle;
         self.plan_busy = false;
         self.plan_seq = Self::next(&mut self.plan_seq);
+        self.retry_pending_draft();
     }
 
     /// The request of the current selection and the plan inputs, if any idea

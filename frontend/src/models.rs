@@ -323,6 +323,183 @@ impl FromJson for Asset {
     }
 }
 
+/// One explicit offline import bundle of an idea (`GET
+/// /api/ideas/{id}/collections`). Its members are assets; deleting the
+/// collection is the only way to drop the whole bundle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Collection {
+    pub id: String,
+    pub idea_id: String,
+    pub name: String,
+    pub asset_count: i64,
+    pub bytes: i64,
+    pub created_at: String,
+}
+
+impl Collection {
+    /// German count of the member files.
+    pub fn count_label(&self) -> String {
+        match self.asset_count {
+            1 => "1 Datei".to_owned(),
+            n => format!("{n} Dateien"),
+        }
+    }
+
+    /// Size of the member files in a short human form.
+    pub fn size_label(&self) -> String {
+        let bytes = self.bytes.max(0) as f64;
+        if bytes >= 1_048_576.0 {
+            format!("{:.1} MB", bytes / 1_048_576.0).replace('.', ",")
+        } else if bytes >= 1024.0 {
+            format!("{:.0} KB", bytes / 1024.0)
+        } else {
+            format!("{} B", self.bytes.max(0))
+        }
+    }
+}
+
+impl FromJson for Collection {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: string_field(value, "id"),
+            idea_id: string_field(value, "idea_id"),
+            name: string_field(value, "name"),
+            asset_count: i64_field(value, "asset_count"),
+            bytes: i64_field(value, "bytes"),
+            created_at: string_field(value, "created_at"),
+        })
+    }
+}
+
+/// The answer of one archive import: the stored collection and what the
+/// pipeline did with its entries. Built by the transport from the raw answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectionImport {
+    pub collection: Collection,
+    pub imported: usize,
+    pub rejected: usize,
+    pub duplicates: i64,
+    pub truncated: bool,
+}
+
+impl CollectionImport {
+    /// German summary of one import for the status line.
+    pub fn notice(&self) -> String {
+        let mut out = format!(
+            "Sammlung „{}“ importiert: {}.",
+            self.collection.name,
+            self.collection.count_label()
+        );
+        if self.rejected > 0 {
+            out.push_str(&match self.rejected {
+                1 => " 1 Eintrag abgelehnt.".to_owned(),
+                n => format!(" {n} Einträge abgelehnt."),
+            });
+        }
+        if self.duplicates > 0 {
+            out.push_str(&match self.duplicates {
+                1 => " 1 Duplikat erkannt.".to_owned(),
+                n => format!(" {n} Duplikate erkannt."),
+            });
+        }
+        if self.truncated {
+            out.push_str(" Das Archiv war zu groß und wurde gekürzt.");
+        }
+        out
+    }
+}
+
+/// One image of the visual index (`/api/visual-index`, matches and similar
+/// results). It carries no stored path and no original file name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisualAsset {
+    pub asset_id: String,
+    pub idea_id: String,
+    pub title: String,
+    pub width: i32,
+    pub height: i32,
+    /// Rank distance of a similar result; zero for an index entry.
+    pub distance: i32,
+}
+
+impl VisualAsset {
+    /// Short label for lists: the idea title and the shortened asset id.
+    pub fn label(&self) -> String {
+        let title = self.title.trim();
+        let id: String = self.asset_id.chars().take(12).collect();
+        if title.is_empty() {
+            id
+        } else {
+            format!("{title} · {id}")
+        }
+    }
+
+    /// Dimensions in German notation, empty when the index does not know them.
+    pub fn size_label(&self) -> String {
+        if self.width > 0 && self.height > 0 {
+            format!("{}×{}", self.width, self.height)
+        } else {
+            String::new()
+        }
+    }
+}
+
+impl FromJson for VisualAsset {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            asset_id: string_field(value, "asset_id"),
+            idea_id: string_field(value, "idea_id"),
+            title: string_field(value, "title"),
+            width: i32_field(value, "width"),
+            height: i32_field(value, "height"),
+            distance: i32_field(value, "distance"),
+        })
+    }
+}
+
+/// One idea of a visual text search with its allowed images.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisualMatch {
+    pub idea_id: String,
+    pub title: String,
+    pub assets: Vec<VisualAsset>,
+}
+
+impl FromJson for VisualMatch {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            idea_id: string_field(value, "idea_id"),
+            title: string_field(value, "title"),
+            assets: value
+                .get("assets")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// One suggested set of identical images (`/api/duplicates`). It is a hint,
+/// nothing is ever deleted or merged automatically.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub kind: String,
+    pub assets: Vec<VisualAsset>,
+}
+
+impl FromJson for DuplicateGroup {
+    fn from_json(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            kind: string_field(value, "kind"),
+            assets: value
+                .get("assets")
+                .map(Vec::from_json)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+}
+
 /// One read grant of an idea (`grants` of the detail answer).
 ///
 /// Revoked grants stay in the list as an audit entry, so the owner sees them

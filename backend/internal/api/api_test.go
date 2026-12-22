@@ -2118,3 +2118,25 @@ func TestLinkImportRetryKeepsTheSource(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+// The save answer replaces the cached idea in the app, so it carries the
+// cover and image ids like a GET; a missing list would drop the photo card.
+func TestIdeaPatchAnswerKeepsImages(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+	ideaID := a.createIdea(alice, "Mit Bild")["id"].(string)
+	assetID := a.uploadImage(alice, ideaID, "strand.jpg")
+
+	resp := a.jsonRequest(alice, http.MethodPatch, "/api/ideas/"+ideaID, map[string]string{"title": "Neuer Titel"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch idea = %d", resp.StatusCode)
+	}
+	idea := decode(t, resp)["idea"].(map[string]any)
+	if idea["cover_asset_id"] != assetID {
+		t.Fatalf("cover after patch = %v, want %s", idea["cover_asset_id"], assetID)
+	}
+	ids, ok := idea["image_asset_ids"].([]any)
+	if !ok || len(ids) != 1 || ids[0] != assetID {
+		t.Fatalf("image ids after patch = %+v", idea["image_asset_ids"])
+	}
+}

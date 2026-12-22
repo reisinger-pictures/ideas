@@ -14,11 +14,15 @@ func TestCaptureFormSavesThroughTheSession(t *testing.T) {
 	a := newTestApp(t)
 	alice := a.login("alice@example.test")
 
-	if resp := a.do(a.newClient(), http.MethodGet, "/capture", nil, nil, ""); resp.StatusCode != http.StatusUnauthorized {
+	resp := a.do(a.newClient(), http.MethodGet, "/capture", nil, nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("anonymous capture = %d", resp.StatusCode)
 	}
+	if page := body(t, resp); !strings.Contains(page, "Sitzung ist abgelaufen") || !strings.Contains(page, "/auth/login") {
+		t.Fatalf("anonymous capture page = %s", page)
+	}
 
-	resp := a.do(alice.client, http.MethodGet, "/capture?title=Foto&text=Am%20Strand&url=https%3A%2F%2Fexample.test%2Fbild", nil, nil, "")
+	resp = a.do(alice.client, http.MethodGet, "/capture?title=Foto&text=Am%20Strand&url=https%3A%2F%2Fexample.test%2Fbild", nil, nil, "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("capture form = %d", resp.StatusCode)
 	}
@@ -74,6 +78,22 @@ func TestCaptureFormRejectsMissingCSRFAndEmptyInput(t *testing.T) {
 	list := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas", nil))["ideas"].([]any)
 	if len(list) != 0 {
 		t.Fatalf("empty capture created an idea: %+v", list)
+	}
+}
+
+func TestCaptureFormCapsTheBody(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login("alice@example.test")
+
+	huge := url.Values{"csrf": {alice.csrf}, "text": {strings.Repeat("x", 5<<20)}}
+	resp := a.do(alice.client, http.MethodPost, "/capture", strings.NewReader(huge.Encode()), nil, "application/x-www-form-urlencoded")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized capture = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	list := decode(t, a.jsonRequest(alice, http.MethodGet, "/api/ideas", nil))["ideas"].([]any)
+	if len(list) != 0 {
+		t.Fatalf("oversized capture created an idea: %+v", list)
 	}
 }
 

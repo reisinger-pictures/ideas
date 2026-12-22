@@ -1,13 +1,13 @@
 # Betrieb
 
 Installation, Konfiguration, Backup, Upgrade und Fehlerbehebung für Ideas. Das Dokument
-beschreibt den Zielbetrieb von v0.1.0. Wo Bausteine noch fehlen, steht es ausdrücklich dabei.
+beschreibt den Zielbetrieb von v0.2.0. Wo Bausteine noch fehlen, steht es ausdrücklich dabei.
 
 Siehe auch: [Architektur](architecture.md) · [README](../README.md) · [CHANGELOG](../CHANGELOG.md)
 
 > **Stand:** `compose.yaml` (Projektname `ideas`, Dienste `app` und `test`, Volume
-> `ideas-data`), Dockerfile und `.env.example` sind im Baum. Der v0.1.0-Umfang ist noch nicht
-> vollständig; Details führt der Milestone. Offen sind vor allem einzelne Bedienoberflächen
+> `ideas-data`), Dockerfile und `.env.example` sind im Baum. Der 0.2.0-Umfang ist weitgehend
+> umgesetzt; Details führt der Milestone. Offen sind vor allem einzelne Bedienoberflächen
 > (#46–#48), die Abnahme mit einem echten Authentik-IdP, das Share-Target auf einem
 > Android-Gerät, der GPU-Renderpfad und der UI-Review. Dienst- und Volume-Namen unten
 > entsprechen der aktuellen Compose-Datei und werden mit ihr gepflegt (I17).
@@ -239,7 +239,7 @@ Container lauscht der Server immer auf `:8080`.
 | Body-Limit des Proxys | Caddy | mindestens Upload-Limit plus Multipart-Overhead |
 | Lese-/Schreib-Timeouts | Caddy | großzügig für große Bilder und PDF; lange Arbeit läuft als Job |
 
-Es gibt in v0.1.0 kein allgemeines Rate-Limiting in der App; begrenzt sind Passwortversuche auf
+Es gibt in v0.2.0 kein allgemeines Rate-Limiting in der App; begrenzt sind Passwortversuche auf
 Gastseiten und KI-Jobs pro Konto (HTTP 429, Fehlercode `ai_quota_exceeded`, `Retry-After` in
 Sekunden). Beide KI-Grenzen zählen nur KI-Jobs des Kontos: `0` oder ein negativer Wert deaktiviert die jeweilige Grenze,
 die Standards sind bewusst knapp, weil alle Konten denselben Provider-Key nutzen. Der Proxy kann
@@ -253,7 +253,7 @@ Job und soll Anfragen kurz halten.
 - `docker compose logs -f app` zeigt die Ausgabe.
 - Akzeptierte KI-Anfragen stehen als strukturierte Logzeile `ai job accepted` mit `owner_id`,
   `job_id` und `kind` im Log; Prompt und Ideentext werden nie geloggt.
-- Kein Metrik- oder Tracing-Endpunkt in v0.1.0. Zu beobachten sind: Container-Status, freier
+- Kein Metrik- oder Tracing-Endpunkt in v0.2.0. Zu beobachten sind: Container-Status, freier
   Plattenplatz (Medien wachsen), Größe der SQLite-Datei, Job-Fehler in der Datenbank
   (`SELECT status, COUNT(*) FROM jobs GROUP BY status;`).
 - Erledigte und fehlgeschlagene Jobs löscht der Worker nach `IDEAS_JOB_RETENTION`

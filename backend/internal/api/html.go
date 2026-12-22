@@ -73,7 +73,6 @@ const inviteCSS = `
 .pick button { justify-self: start; padding: 8px 14px; font-size: 0.92rem; border: 0; border-radius: 8px; background: var(--fg); color: var(--bg); cursor: pointer; }
 .summary { color: var(--muted); font-size: 0.92rem; margin: 0 0 20px; }
 .status { margin: 0 0 20px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); font-size: 0.92rem; }
-.block .status { margin: 10px 12px; }
 .status:focus { outline: 2px solid currentColor; outline-offset: 2px; }
 .error { margin: 0 0 20px; color: var(--danger); font-size: 0.92rem; }
 main.invite { padding-bottom: 24px; }
@@ -140,6 +139,8 @@ const invitePageHTML = `<!doctype html>
 {{if .Intro}}<p class="intro">{{.Intro}}</p>{{end}}
 {{if .Error}}<p class="error" id="invite-error" role="alert">{{.Error}}</p>{{end}}
 <p class="summary" role="status">Deine Favoriten: {{.Favorites}}</p>
+{{if .Status}}<p class="status" id="auswahl-status" role="status" tabindex="-1" autofocus>{{.Status}}</p>{{end}}
+<form class="pick" method="post" action="/i/{{.Invite}}/selections">
 {{range .Sections}}
 <section>
 <h2>{{.Title}}</h2>
@@ -152,22 +153,19 @@ const invitePageHTML = `<!doctype html>
 <img src="{{.ImageURL}}" alt="{{.Alt}}" loading="lazy">
 {{if .Text}}<figcaption id="bild-text-{{.AssetID}}">{{.Text}}</figcaption>{{end}}
 </figure>
-{{if .Saved}}<p class="status" id="auswahl-status" role="status" tabindex="-1" autofocus>{{$.Status}}</p>{{end}}
-<form class="pick" method="post" action="/i/{{$.Invite}}/selections" data-asset="{{.AssetID}}" data-favorite="{{if .Favorite}}true{{else}}false{{end}}">
-<input type="hidden" name="asset_id" value="{{.AssetID}}">
-<fieldset>
+<fieldset data-asset="{{.AssetID}}" data-favorite="{{if .Favorite}}true{{else}}false{{end}}">
 <legend>{{if .Text}}{{.Text}}{{else}}Bild {{.Number}}{{end}}</legend>
-<label class="check"><input type="checkbox" name="favorite" value="1"{{if .Favorite}} checked{{end}}> Favorit</label>
+<label class="check"><input type="checkbox" name="favorite-{{.AssetID}}" value="1"{{if .Favorite}} checked{{end}}> Favorit</label>
 <label for="notiz-{{.AssetID}}">Notiz</label>
-<input id="notiz-{{.AssetID}}" type="text" name="note" value="{{.Note}}" maxlength="2000" placeholder="Was gefällt dir an diesem Bild?"{{if .NoteInvalid}} aria-invalid="true" aria-describedby="invite-error"{{end}}>
-<button type="submit">Auswahl speichern</button>
+<input id="notiz-{{.AssetID}}" type="text" name="note-{{.AssetID}}" value="{{.Note}}" maxlength="2000" placeholder="Was gefällt dir an diesem Bild?"{{if .NoteInvalid}} aria-invalid="true" aria-describedby="invite-error"{{end}}>
 </fieldset>
-</form>
 </div>
 {{end}}
 {{end}}
 </section>
 {{end}}
+<button type="submit">Alle Änderungen speichern</button>
+</form>
 {{if .Outro}}<p class="outro">{{.Outro}}</p>{{end}}
 </main>
 <footer class="invite-footer">
