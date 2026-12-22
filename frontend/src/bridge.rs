@@ -134,19 +134,25 @@ pub fn load_draft(state: &mut State) {
     }
 }
 
-/// Writes one draft to the browser store.
-pub fn save_draft(account: &str, draft: &OfflineDraft) {
+/// Writes one draft to the browser store; false when the store refused it
+/// (full or blocked), so the caller can say the draft lives in memory only.
+pub fn save_draft(account: &str, draft: &OfflineDraft) -> bool {
     #[cfg(target_arch = "wasm32")]
-    js::save_draft(
-        account,
-        &draft.title,
-        &draft.url,
-        draft.saved_at,
-        draft.pending,
-        &draft.client_id,
-    );
+    {
+        js::save_draft(
+            account,
+            &draft.title,
+            &draft.url,
+            draft.saved_at,
+            draft.pending,
+            &draft.client_id,
+        )
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (account, draft);
+    {
+        let _ = (account, draft);
+        true
+    }
 }
 
 /// Deletes the stored draft of one account.
@@ -417,7 +423,7 @@ mod js {
             saved_at: f64,
             pending: bool,
             client_id: &str,
-        );
+        ) -> bool;
         #[wasm_bindgen(js_name = clearDraft)]
         pub fn clear_draft(owner: &str);
         #[wasm_bindgen(js_name = isOnline)]

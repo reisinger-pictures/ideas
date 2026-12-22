@@ -3,14 +3,13 @@
 Fotoideen festhalten, ordnen und als Moodboard weitergeben – eine installierbare PWA mit
 Rune-Frontend (Rust/WASM) und einem Go-Backend.
 
-> **Status: In Entwicklung, kein Release.** Der Branch enthält Repository-Grundlage,
-> Datenmodell, Backend-Pakete, die Rune-App (Inbox, Ideendetail mit Kommentaren, Bildnotizen,
-> Diktat und KI-Varianten, Moodboards, Freigeben/Widerrufen und PDF), die Web-Shell
-> (PWA-Manifest, Service Worker, Share Target) sowie `compose.yaml`, Dockerfile und
-> `.env.example`. Der v0.1.0-Umfang ist noch nicht vollständig; die Detailstände führt der
-> Milestone. Dieses README und die verlinkten Dokumente beschreiben den **Zielumfang von
-> v0.1.0** und kennzeichnen, was davon bereits vorhanden ist. Die endgültigen Release Notes
-> werden mit Issue I17 abgeschlossen.
+> **Status: 0.2.0 in Vorbereitung, kein Release erstellt.** v0.1.0 ist als Tag vorhanden.
+> Dieser Branch enthält Repository-Grundlage, Datenmodell, Backend-Pakete, die Rune-App,
+> die Web-Shell (PWA-Manifest, Service Worker, Share Target) sowie `compose.yaml`,
+> Dockerfile und `.env.example`. Was 0.2.0 gegenüber v0.1.0 ergänzt, steht im
+> [`CHANGELOG.md`](CHANGELOG.md); die Detailstände führt der Milestone. Dieses README und
+> die verlinkten Dokumente beschreiben den Zielumfang und kennzeichnen in der
+> Stand-Spalte, was davon bereits vorhanden ist.
 
 Architektur: [`docs/architecture.md`](docs/architecture.md) · Betrieb und Installation:
 [`docs/betrieb.md`](docs/betrieb.md) · Änderungen: [`CHANGELOG.md`](CHANGELOG.md)
@@ -26,9 +25,9 @@ FTS5, Medien im lokalen Dateisystem, Hintergrundjobs in der Datenbank. Ein einzi
 
 ## Funktionsumfang
 
-Der folgende Überblick ist der v0.1.0-Umfang. „Im Baum“ heißt: der Code oder das Schema ist in
-diesem Branch nachweisbar vorhanden. „Geplant“ heißt: beschrieben, aber noch nicht vollständig
-umgesetzt.
+Der folgende Überblick beschreibt den Funktionsumfang. „Im Baum“ heißt: der Code oder das
+Schema ist in diesem Branch nachweisbar vorhanden. „Geplant“ heißt: beschrieben, aber noch
+nicht vollständig umgesetzt.
 
 | Bereich | Ziel | Stand |
 | --- | --- | --- |
@@ -45,10 +44,11 @@ umgesetzt.
 | Anmeldung | Authentik per OIDC, getrennte Benutzerkonten, Allowlist | OIDC-Code mit PKCE, Sessions und CSRF im Baum (I04); Abnahme mit echtem Authentik offen |
 | Betrieb | Ein `compose.yaml`, Healthcheck, Backup und Restore | App- und Testprofil mit Healthcheck im Baum; Backup/Restore in ein leeres Volume mit Integritätsprüfung nachgewiesen (I03) |
 
-Der künftige Backlog F01–F09 (persönliche Auswahl, visuelle Recherche, Shootingvorbereitung,
-Regie, weitere Gestaltung, Zusammenarbeit, Portal, MCP, weitere Datenquellen) gehört **nicht** zu
-v0.1.0. Aus F08 liegt eine Vorarbeit im Baum: ein lesender MCP-Zugang, eine
-Browser-Erweiterung und ein Desktop-Share-Helfer für die Schnellerfassung
+Der Backlog F01–F09 (persönliche Auswahl, visuelle Recherche, Shootingvorbereitung,
+Regie, weitere Gestaltung, Zusammenarbeit, Portal, MCP, weitere Datenquellen) ist mit 0.2.0
+weitgehend umgesetzt (siehe [`CHANGELOG.md`](CHANGELOG.md)); offene Bedienoberflächen
+kennzeichnet die Stand-Spalte der Tabelle. Aus F08 sind der lesende MCP-Zugang, eine
+Browser-Erweiterung und ein Desktop-Share-Helfer für die Schnellerfassung enthalten
 (siehe [`docs/mcp.md`](docs/mcp.md)).
 
 ## Schnellstart

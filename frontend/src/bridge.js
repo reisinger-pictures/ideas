@@ -218,8 +218,11 @@ export function saveDraft(owner, title, url, savedAt, pending, clientId) {
       draftKey(owner),
       JSON.stringify({ title, url, savedAt, pending: pending === true, clientId: clientId || '' }),
     );
+    return true;
   } catch (error) {
-    // Storage may be full or blocked; the in-memory draft still works.
+    // Storage may be full or blocked; the in-memory draft still works, but
+    // the app must not claim it is stored.
+    return false;
   }
 }
 

@@ -524,6 +524,9 @@ pub struct State {
     /// The destructive board actions stay behind a "Mehr" toggle.
     pub board_more_open: bool,
     pub board_saved: bool,
+    /// The content sent with the running save, so edits made while it ran
+    /// can be told apart from the answer.
+    pub board_submitted: Option<BoardContent>,
     /// The back action asked first: the board draft has unsaved changes.
     pub board_leave_prompt: bool,
     /// The back action waits for the running board save.
@@ -583,6 +586,9 @@ pub struct State {
     pub plan_instruction: TextEdit,
     pub plan_constraints: TextEdit,
     pub plan_exclusions: TextEdit,
+    /// Whether the plan may ask the configured AI provider for a draft.
+    /// Off by default: idea text leaves the server only on request.
+    pub plan_ai: bool,
     pub publication: Option<Published>,
     pub publication_revoked: bool,
     /// The share settings are expanded; a published board leads with its guest view.
@@ -625,6 +631,9 @@ pub struct State {
     pub draft_restored: bool,
     /// Content last written to the draft store, to avoid repeated writes.
     pub draft_saved: Option<(String, String)>,
+    /// Whether the last draft write reached the browser store. False means
+    /// the draft lives in memory only and is gone when the app closes.
+    pub draft_stored: bool,
     pub banner: Option<String>,
     pub booted: bool,
 }
@@ -765,6 +774,7 @@ impl Default for State {
             board_delete_armed: false,
             board_more_open: false,
             board_saved: false,
+            board_submitted: None,
             board_leave_prompt: false,
             board_leave_after_save: false,
             board_target: 0,
@@ -802,6 +812,7 @@ impl Default for State {
             plan_instruction: TextEdit::new(""),
             plan_constraints: TextEdit::new(""),
             plan_exclusions: TextEdit::new(""),
+            plan_ai: false,
             publication: None,
             publication_revoked: false,
             publication_more_open: false,
@@ -827,6 +838,7 @@ impl Default for State {
             draft: None,
             draft_restored: false,
             draft_saved: None,
+            draft_stored: true,
             banner: None,
             booted: false,
         }
@@ -1034,6 +1046,7 @@ impl State {
         self.plan_instruction.clear();
         self.plan_constraints.clear();
         self.plan_exclusions.clear();
+        self.plan_ai = false;
         self.reset_ai();
         self.reset_board_drafts();
         // The queue and the draft are account-bound: hide them at once. Their
@@ -1359,7 +1372,9 @@ impl State {
                     self.highlighted_idea = None;
                     self.highlight_deadline = None;
                 }
-                self.inbox_has_more = ideas.len() >= INBOX_PAGE_SIZE;
+                // The shared list arrives complete: its endpoint has no
+                // paging, so a long list must not offer "more" of the own one.
+                self.inbox_has_more = !self.shared_inbox && ideas.len() >= INBOX_PAGE_SIZE;
                 self.inbox = Load::Ready(ideas);
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -4594,13 +4609,11 @@ impl State {
         api::revoke_publication(self, id);
     }
 
-    pub fn open_board(&mut self, id: &str) {
-        self.route = Route::Board(id.to_owned());
-        self.board = Load::Loading;
-        self.board_error = None;
-        self.board_saved = false;
-        self.board_leave_prompt = false;
-        self.board_leave_after_save = false;
+    /// Forgets everything that belonged to the share panel of the previous
+    /// board: publication, invitation answers and guest feedback. Every way
+    /// into an editor runs it, so a new board can never inherit the links of
+    /// the last one.
+    fn reset_board_sharing(&mut self) {
         self.publication = None;
         self.publication_more_open = false;
         self.link_copied = false;
@@ -4610,9 +4623,19 @@ impl State {
         self.reset_invitation_answers();
         self.feedback_seq = Self::next(&mut self.feedback_seq);
         self.feedback = Load::Idle;
+        self.load_publications();
+    }
+
+    pub fn open_board(&mut self, id: &str) {
+        self.route = Route::Board(id.to_owned());
+        self.board = Load::Loading;
+        self.board_error = None;
+        self.board_saved = false;
+        self.board_leave_prompt = false;
+        self.board_leave_after_save = false;
+        self.reset_board_sharing();
         self.reset_link_import();
         self.link_as_gallery = false;
-        self.load_publications();
         // The idea picker of the board editor needs the inbox list.
         if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
             self.load_ideas();
@@ -4802,6 +4825,7 @@ impl State {
         self.board_delete_armed = false;
         self.board_more_open = false;
         let content = self.board_content();
+        self.board_submitted = Some(content.clone());
         api::save_board(self, &id, content);
     }
 
@@ -4813,8 +4837,16 @@ impl State {
         match result {
             Ok(board) => {
                 self.board = Load::Ready(board);
-                self.reset_board_drafts();
-                self.board_saved = true;
+                // Edits made while the request ran stay in the draft: only a
+                // draft that still matches what was sent takes the answer.
+                let unchanged = self.board_submitted.take() == Some(self.board_content());
+                if unchanged {
+                    self.reset_board_drafts();
+                    self.board_saved = true;
+                } else {
+                    self.board_saved = false;
+                    self.board_leave_after_save = false;
+                }
                 // The list shows the old title until it is fetched again.
                 self.boards = Load::Idle;
                 if self.board_leave_after_save {
@@ -4823,6 +4855,7 @@ impl State {
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
             Err(err) => {
+                self.board_submitted = None;
                 self.board_leave_after_save = false;
                 self.board_error = Some(err.message());
             }
@@ -5479,7 +5512,13 @@ impl State {
             constraints: split_lines(&self.plan_constraints.text),
             exclusions: split_lines(&self.plan_exclusions.text),
             instruction: self.plan_instruction.text.trim().to_owned(),
+            ai: self.plan_ai,
         })
+    }
+
+    /// Switches the opt-in AI draft of the directing plan.
+    pub fn toggle_plan_ai(&mut self) {
+        self.plan_ai = !self.plan_ai;
     }
 
     /// Asks the server for a plan of the selected ideas.
@@ -5555,6 +5594,8 @@ impl State {
                 self.board_leave_prompt = false;
                 self.board_leave_after_save = false;
                 self.route = Route::Board(id);
+                // A fresh board starts with its own, empty share panel.
+                self.reset_board_sharing();
                 self.boards = Load::Idle;
                 if matches!(self.inbox, Load::Idle) && self.session.is_ready() {
                     self.load_ideas();
@@ -5622,6 +5663,9 @@ impl State {
                 self.publication_revoked = false;
                 self.link_copied = false;
                 self.reset_invitation_answers();
+                // The active-link list must know the fresh stand too, or an
+                // older link silently stays managed by nobody.
+                self.load_publications();
                 self.load_feedback();
             }
             Err(ApiError::Unauthorized) => self.logged_out(),
@@ -5643,23 +5687,28 @@ impl State {
         api::revoke_publication(self, &id);
     }
 
-    pub fn apply_revoked(&mut self, seq: u64, result: Result<(), ApiError>) -> bool {
+    pub fn apply_revoked(&mut self, seq: u64, id: &str, result: Result<(), ApiError>) -> bool {
         if seq != self.board_seq {
             return false;
         }
         self.board_busy = false;
         match result {
             Ok(()) => {
-                let revoked = self.publication.as_ref().map(|p| p.publication.id.clone());
-                self.publication = None;
-                self.link_copied = false;
-                self.publication_revoked = true;
+                // Only the stand that was actually revoked disappears: a
+                // second active link must stay managed.
+                if self.publication.as_ref().map(|p| p.publication.id.as_str()) == Some(id) {
+                    self.publication = None;
+                    self.link_copied = false;
+                    self.publication_revoked = true;
+                }
                 // Drop the revoked link locally: the panel must not target it
                 // while the list reloads.
-                if let (Some(revoked), Load::Ready(list)) = (revoked, &mut self.publications) {
-                    list.retain(|p| p.id != revoked);
+                if let Load::Ready(list) = &mut self.publications {
+                    list.retain(|p| p.id != id);
                 }
-                self.invitation_stand = None;
+                if self.invitation_stand.as_deref() == Some(id) {
+                    self.invitation_stand = None;
+                }
                 self.reset_invitation_answers();
                 self.sync_invitation_stand();
                 self.load_publications();
@@ -5865,7 +5914,7 @@ impl State {
         let mut draft = OfflineDraft::new(&account, &title, &url, now);
         draft.pending = pending;
         draft.client_id = client_id;
-        bridge::save_draft(&account, &draft);
+        self.draft_stored = bridge::save_draft(&account, &draft);
         self.draft_saved = Some((title, url));
         self.draft = Some(draft);
         // The form is now the source of the draft: later edits update it
@@ -5915,7 +5964,7 @@ impl State {
         }
         draft.pending = false;
         draft.client_id = String::new();
-        bridge::save_draft(&account, &draft);
+        self.draft_stored = bridge::save_draft(&account, &draft);
         self.draft = Some(draft);
     }
 

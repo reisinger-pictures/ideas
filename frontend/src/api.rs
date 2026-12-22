@@ -1490,11 +1490,12 @@ mod web {
         };
         let seq = state.board_seq;
         let path = format!("/api/publications/{id}/revoke");
+        let revoked = id.to_owned();
         wasm_bindgen_futures::spawn_local(async move {
             let result = send("POST", &path, Some(&csrf), None, None)
                 .await
                 .map(|_| ());
-            handle.update_if(move |s, _| s.apply_revoked(seq, result));
+            handle.update_if(move |s, _| s.apply_revoked(seq, &revoked, result));
         });
     }
 
