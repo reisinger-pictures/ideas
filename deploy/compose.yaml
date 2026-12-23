@@ -37,6 +37,10 @@ services:
     networks:
       default: {}
       webnet:
+        # Feste Adresse aus dem Projekt-Block (.30-.39): Docker vergibt
+        # dynamisch ab der kleinsten freien Adresse, ein Pin hält die
+        # Identität über Neustarts/Recreates stabil.
+        ipv4_address: 172.18.0.30
         aliases:
           - ideas
 
