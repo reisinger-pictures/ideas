@@ -1,28 +1,25 @@
-# Deploy only: release.yml builds the image and pushes it to GHCR; the
-# deploy-agent on the host pulls the compose file from the host-side mirror
+# Deploy only: auto-deploy.yml triggers this workflow after "Release image"
+# has published the exact immutable tag; deploy.yml itself has no push trigger.
+# The deploy-agent on the host pulls the compose file from the host-side mirror
 # and runs `docker compose up -d --wait`. No SSH key, no long-lived secret.
-# Known limit: a push-triggered run races release.yml, so it may roll out
-# the compose change before the matching image exists; use workflow_dispatch
-# with an explicit image_tag for a deterministic rollout.
+# Manual workflow_dispatch with an explicit image_tag is for deliberate
+# rollouts and rollbacks only.
 name: Deploy
 
 on:
-  push:
-    branches: [main]
-    paths: ['deploy/compose.yaml', '.github/workflows/deploy.yml']
   workflow_dispatch:
     inputs:
       image_tag:
-        description: 'Image tag to deploy (empty = latest)'
-        required: false
-        default: ''
+        description: 'Exact published image tag to deploy (e.g. sha-<full-sha>)'
+        required: true
+        type: string
 
 permissions:
   id-token: write    # OIDC token from GitHub
   contents: read
 
 concurrency:
-  group: deploy-${{ github.repository }}
+  group: deploy-ideas-production
   cancel-in-progress: false
 
 jobs:
@@ -30,10 +27,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Stay silent until the deploy-agent is reachable; the API only accepts main.
-    if: vars.DEPLOY_URL != '' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'reisinger-pictures/ideas' &&
+      vars.DEPLOY_URL != '' &&
+      github.ref == 'refs/heads/main'
     env:
       DEPLOY_URL: ${{ vars.DEPLOY_URL }}
     steps:
+      - name: Validate image tag
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          # Negated glob enforces the Docker tag grammar and excludes newlines
+          # (a newline in the request body would inject YAML on the agent).
+          case "$IMAGE_TAG" in
+            ''|*[!A-Za-z0-9_.-]*)
+              echo '::error::image_tag must match [A-Za-z0-9][A-Za-z0-9_.-]*' >&2
+              exit 1 ;;
+          esac
+          if (( ${#IMAGE_TAG} > 128 )) || [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9] ]]; then
+            echo '::error::image_tag must be <= 128 chars and start alphanumeric' >&2
+            exit 1
+          fi
+          echo "TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
       - name: Request OIDC token
         run: |
           TOKEN=$(curl -sS -f --max-time 30 --retry 2 \
@@ -42,18 +59,21 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "DEPLOY_TOKEN=$TOKEN" >> "$GITHUB_ENV"
       - name: Request deploy
-        env:
-          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
           # The deploy-agent derives the stack from the repository:
           # <owner>_<repo>, lowercase (never the bare repository name).
-          jq -n --arg stack reisinger-pictures_ideas --arg tag "$IMAGE_TAG" \
-            '{stack: $stack} + (if $tag == "" then {} else {image_tag: $tag} end)' \
-            > body.json
+          jq -n --arg stack reisinger-pictures_ideas --arg tag "$TAG" \
+            '{stack: $stack, image_tag: $tag}' > body.json
           # A deploy can take minutes (image pull + up --wait): generous
           # timeout, deliberately NO --retry - an aborted request may have
           # run server-side and a retry would deploy twice.
-          curl -fsS --max-time 600 -X POST "$DEPLOY_URL/v1/deploy" \
+          STATUS=$(curl -sS --max-time 600 -o response.txt -w '%{http_code}' \
+            -X POST "$DEPLOY_URL/v1/deploy" \
             -H "Authorization: Bearer $DEPLOY_TOKEN" \
             -H 'Content-Type: application/json' \
-            --data @body.json
+            --data @body.json)
+          if [[ "$STATUS" != "204" ]]; then
+            echo "::error::deploy-agent returned HTTP $STATUS (expected 204)" >&2
+            cat response.txt >&2 || true
+            exit 1
+          fi
